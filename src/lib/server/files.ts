@@ -1,127 +1,285 @@
+
 import "server-only";
-import { mkdir, readFile, readdir, stat, unlink, writeFile } from "fs/promises";
-import os from "os";
-import path from "path";
 import JSZip from "jszip";
 import { syncOrderToPrintJob } from "./orders";
 
-// Uploaded documents live only in temporary storage and are removed after a
-// successful print (or when the customer removes them).
-const DIR = process.env.TEMP_STORAGE_PATH || path.join(os.tmpdir(), "printbar-uploads");
+const BUCKET = "printbar-documents";
 const UUID = /^[0-9a-f-]{36}$/i;
+const EXTENSIONS = ["pdf", "doc", "docx", "jpg", "jpeg", "png"];
 
-export type FileMeta = { name: string; size: number; pages: number; estimated: boolean; kind: string };
+export type FileMeta = {
+  name: string;
+  size: number;
+  pages: number;
+  estimated: boolean;
+  kind: string;
+};
 
-export async function storeFile(id: string, ext: string, data: Buffer, meta: FileMeta) {
-  await mkdir(DIR, { recursive: true });
-  await writeFile(path.join(DIR, `${id}.${ext}`), data);
-  await writeFile(path.join(DIR, `${id}.meta`), JSON.stringify(meta));
+function config() {
+  const url = process.env.SUPABASE_URL?.replace(/\/+$/, "");
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+  if (!url || !key) {
+    throw new Error("Supabase Storage configuration is missing.");
+  }
+
+  return { url, key };
 }
 
-/** Retrieve the stored file buffer and metadata */
-export async function getStoredFile(id: string): Promise<{ buffer: Buffer; meta: FileMeta; ext: string } | null> {
+function objectUrl(id: string, suffix: string) {
+  const { url } = config();
+  return `${url}/storage/v1/object/${BUCKET}/${id}${suffix}`;
+}
+
+async function requestStorage(
+  url: string,
+  init: RequestInit = {}
+): Promise<Response> {
+  const { key } = config();
+
+  const response = await fetch(url, {
+    ...init,
+    headers: {
+      apikey: key,
+      Authorization: `Bearer ${key}`,
+      ...init.headers,
+    },
+    cache: "no-store",
+  });
+
+  if (!response.ok) {
+    const detail = await response.text().catch(() => "");
+
+    const missing =
+      response.status === 404 ||
+      /object not found|not found/i.test(detail);
+
+    if (missing) return response;
+
+    throw new Error(
+      `Supabase Storage HTTP ${response.status}: ${detail.slice(0, 400)}`
+    );
+  }
+
+  return response;
+}
+
+async function readObject(
+  id: string,
+  suffix: string
+): Promise<Buffer | null> {
+  const response = await requestStorage(
+    objectUrl(id, suffix),
+    { method: "GET" }
+  );
+
+  if (!response.ok) return null;
+
+  return Buffer.from(await response.arrayBuffer());
+}
+
+async function removeObjects(paths: string[]): Promise<void> {
+  if (!paths.length) return;
+
+  const { url, key } = config();
+
+  const response = await fetch(
+    `${url}/storage/v1/object/${BUCKET}`,
+    {
+      method: "DELETE",
+      headers: {
+        apikey: key,
+        Authorization: `Bearer ${key}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ prefixes: paths }),
+      cache: "no-store",
+    }
+  );
+
+  if (!response.ok) {
+    const detail = await response.text().catch(() => "");
+    throw new Error(
+      `Storage deletion failed (${response.status}): ${detail.slice(0, 400)}`
+    );
+  }
+}
+
+export async function storeFile(
+  id: string,
+  ext: string,
+  data: Buffer,
+  meta: FileMeta
+) {
+  if (!UUID.test(id) || !EXTENSIONS.includes(ext.toLowerCase())) {
+    throw new Error("Invalid document ID or extension.");
+  }
+
+  const extension = ext.toLowerCase();
+
+  await requestStorage(objectUrl(id, `.${extension}`), {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/octet-stream",
+      "x-upsert": "true",
+    },
+    body: new Uint8Array(data),
+  });
+
+  try {
+    await requestStorage(objectUrl(id, ".meta"), {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-upsert": "true",
+      },
+      body: JSON.stringify(meta),
+    });
+  } catch (error) {
+    await removeObjects([`${id}.${extension}`]).catch(() => {});
+    throw error;
+  }
+}
+
+export async function readMeta(id: string): Promise<FileMeta | null> {
   if (!UUID.test(id)) return null;
+
+  const raw = await readObject(id, ".meta");
+  if (!raw) return null;
+
+  try {
+    const meta = JSON.parse(raw.toString("utf8")) as FileMeta;
+
+    if (
+      !meta ||
+      typeof meta.name !== "string" ||
+      !Number.isFinite(meta.size) ||
+      !EXTENSIONS.includes(meta.kind)
+    ) {
+      return null;
+    }
+
+    return meta;
+  } catch {
+    return null;
+  }
+}
+
+export async function getStoredFile(
+  id: string
+): Promise<{ buffer: Buffer; meta: FileMeta; ext: string } | null> {
+  if (!UUID.test(id)) return null;
+
   const meta = await readMeta(id);
   if (!meta) return null;
 
-  try {
-    const files = await readdir(DIR);
-    const filename = files.find((f) => f.startsWith(id + ".") && !f.endsWith(".meta"));
-    if (!filename) return null;
-    const buffer = await readFile(path.join(DIR, filename));
-    const ext = filename.split(".").pop()?.toLowerCase() ?? meta.kind;
-    return { buffer, meta, ext };
-  } catch {
-    return null;
+  const extensions =
+    meta.kind === "jpg"
+      ? ["jpg", "jpeg"]
+      : meta.kind === "jpeg"
+        ? ["jpeg", "jpg"]
+        : [meta.kind];
+
+  for (const ext of extensions) {
+    const buffer = await readObject(id, `.${ext}`);
+
+    if (buffer) {
+      return { buffer, meta, ext };
+    }
   }
+
+  return null;
 }
 
-/** Server-side record of an upload. Page counts used for billing always come from here. */
-export async function readMeta(id: string): Promise<FileMeta | null> {
-  if (!UUID.test(id)) return null;
-  try {
-    return JSON.parse(await readFile(path.join(DIR, `${id}.meta`), "utf8")) as FileMeta;
-  } catch {
-    return null;
-  }
+export async function storedFileExists(id: string): Promise<boolean> {
+  return (await getStoredFile(id)) !== null;
 }
 
-export async function deleteStoredFiles(ids: string[]): Promise<boolean> {
-  let allDeleted = true;
+export async function deleteStoredFiles(
+  ids: string[]
+): Promise<boolean> {
   try {
-    const files = await readdir(DIR);
+    const paths: string[] = [];
+
     for (const id of ids) {
       if (!UUID.test(id)) continue;
-      for (const f of files.filter((f) => f.startsWith(id + "."))) {
-        try {
-          await unlink(path.join(DIR, f));
-        } catch {
-          allDeleted = false;
-        }
+
+      for (const ext of EXTENSIONS) {
+        paths.push(`${id}.${ext}`);
+      }
+
+      paths.push(`${id}.meta`);
+    }
+
+    await removeObjects(paths);
+
+    // Verify every object is gone, not just that DELETE returned success.
+    for (const id of ids) {
+      if (!UUID.test(id)) continue;
+
+      for (const suffix of [
+        ...EXTENSIONS.map((ext) => `.${ext}`),
+        ".meta",
+      ]) {
+        const remaining = await readObject(id, suffix);
+        if (remaining !== null) return false;
       }
     }
-  } catch {
-    /* directory may not exist yet */
-  }
-  return allDeleted;
-}
 
-export async function storedFileExists(id: string) {
-  if (!UUID.test(id)) return false;
-  try {
-    const files = await readdir(DIR);
-    const f = files.find((f) => f.startsWith(id + "."));
-    if (!f) return false;
-    await stat(path.join(DIR, f));
     return true;
-  } catch {
+  } catch (error) {
+    console.error("[storage] Document deletion failed:", error);
     return false;
   }
 }
 
 /**
- * Verified cleanup of all documents associated with an order.
- * Updates order record with cleanupStatus ('CLEANED' or 'CLEANUP_FAILED') and timestamp.
+ * Cloud storage does not use local filesystem sweeping.
+ * Expired document cleanup must be handled by an order-aware
+ * retention process, not by deleting files based only on age.
  */
-export async function cleanupOrderFiles(orderId: string): Promise<{ success: boolean; error?: string }> {
+export async function sweepOldFiles(): Promise<{ swept: number }> {
+  return { swept: 0 };
+}
+
+export async function cleanupOrderFiles(
+  orderId: string
+): Promise<{ success: boolean; error?: string }> {
   const { db } = await import("@/db");
   const { orders } = await import("@/db/schema");
   const { eq } = await import("drizzle-orm");
 
   try {
-    const [order] = await db.select().from(orders).where(eq(orders.orderId, orderId));
-    if (!order) return { success: false, error: "Order not found" };
+    const [order] = await db
+      .select()
+      .from(orders)
+      .where(eq(orders.orderId, orderId));
+
+    if (!order) {
+      return { success: false, error: "Order not found." };
+    }
 
     const docs = (order.docs as { id: string }[]) || [];
-    const docIds = docs.map((d) => d.id).filter(Boolean);
+    const ids = docs.map((doc) => doc.id).filter(Boolean);
 
-    if (docIds.length === 0) {
-      await db
-        .update(orders)
-        .set({ filesDeleted: true, filesDeletedAt: new Date(), cleanupStatus: "CLEANED", updatedAt: new Date() })
-        .where(eq(orders.orderId, orderId));
-      await syncOrderToPrintJob(orderId);
-      return { success: true };
-    }
+    if (ids.length > 0) {
+      const deleted = await deleteStoredFiles(ids);
 
-    await deleteStoredFiles(docIds);
+      if (!deleted) {
+        await db
+          .update(orders)
+          .set({
+            cleanupStatus: "CLEANUP_FAILED",
+            cleanupError: "Supabase Storage deletion could not be verified.",
+            updatedAt: new Date(),
+          })
+          .where(eq(orders.orderId, orderId));
 
-    // Verify deletion
-    const remaining = [];
-    for (const id of docIds) {
-      if (await storedFileExists(id)) remaining.push(id);
-    }
-
-    if (remaining.length > 0) {
-      await db
-        .update(orders)
-        .set({
-          cleanupStatus: "CLEANUP_FAILED",
-          cleanupError: `Files still exist after unlink: ${remaining.join(", ")}`,
-          updatedAt: new Date(),
-        })
-        .where(eq(orders.orderId, orderId));
-      return { success: false, error: "Files could not be completely removed." };
+        return {
+          success: false,
+          error: "Document deletion could not be verified.",
+        };
+      }
     }
 
     await db
@@ -138,45 +296,47 @@ export async function cleanupOrderFiles(orderId: string): Promise<{ success: boo
     await syncOrderToPrintJob(orderId);
 
     return { success: true };
-  } catch (err) {
-    return { success: false, error: (err as Error).message };
+  } catch (error) {
+    return {
+      success: false,
+      error: (error as Error).message,
+    };
   }
-}
-
-/** Sweep leftovers older than 24h (best effort). */
-export async function sweepOldFiles(): Promise<{ swept: number }> {
-  let count = 0;
-  try {
-    const files = await readdir(DIR);
-    for (const f of files) {
-      const p = path.join(DIR, f);
-      const s = await stat(p);
-      if (Date.now() - s.mtimeMs > 24 * 3600 * 1000) {
-        await unlink(p).catch(() => {});
-        count++;
-      }
-    }
-  } catch {
-    /* ignore */
-  }
-  return { swept: count };
 }
 
 export function countPdfPages(buf: Buffer): number {
   const text = buf.toString("latin1");
-  const counts = [...text.matchAll(/\/Type\s*\/Pages[\s\S]{0,400}?\/Count\s+(\d+)/g)].map((m) => parseInt(m[1], 10));
-  const counts2 = [...text.matchAll(/\/Count\s+(\d+)[\s\S]{0,200}?\/Type\s*\/Pages/g)].map((m) => parseInt(m[1], 10));
+
+  const counts = [
+    ...text.matchAll(
+      /\/Type\s*\/Pages[\s\S]{0,400}?\/Count\s+(\d+)/g
+    ),
+  ].map((match) => parseInt(match[1], 10));
+
+  const counts2 = [
+    ...text.matchAll(
+      /\/Count\s+(\d+)[\s\S]{0,200}?\/Type\s*\/Pages/g
+    ),
+  ].map((match) => parseInt(match[1], 10));
+
   const best = Math.max(0, ...counts, ...counts2);
+
   if (best > 0) return best;
-  return [...text.matchAll(/\/Type\s*\/Page(?![s\w])/g)].length;
+
+  return [
+    ...text.matchAll(/\/Type\s*\/Page(?![s\w])/g),
+  ].length;
 }
 
-export async function countDocxPages(buf: Buffer): Promise<number> {
+export async function countDocxPages(
+  buf: Buffer
+): Promise<number> {
   try {
     const zip = await JSZip.loadAsync(buf);
     const xml = await zip.file("docProps/app.xml")?.async("string");
-    const m = xml?.match(/<Pages>(\d+)<\/Pages>/);
-    return m ? Math.max(1, parseInt(m[1], 10)) : 0;
+    const match = xml?.match(/<Pages>(\d+)<\/Pages>/);
+
+    return match ? Math.max(1, parseInt(match[1], 10)) : 0;
   } catch {
     return 0;
   }
