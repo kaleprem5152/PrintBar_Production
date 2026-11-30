@@ -889,17 +889,7 @@ export async function findOrderByPin(pin: string): Promise<OrderRow | null> {
       .where(
         and(
           or(eq(orders.pin, pin), eq(orders.pinHash, hashed)),
-          inArray(orders.status, [
-            "paid",
-            "pin_accepted",
-            "queued",
-            "claimed",
-            "processing",
-            "printing",
-            "fallback_pending",
-            "fallback_printing",
-            "failed",
-          ]),
+          eq(orders.status, "paid"),
         ),
       )
       .orderBy(desc(orders.id));
