@@ -117,10 +117,19 @@ export async function storeFile(
 
   const extension = ext.toLowerCase();
 
+    const mimeTypes: Record<string, string> = {
+    pdf: "application/pdf",
+    doc: "application/msword",
+    docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    jpg: "image/jpeg",
+    jpeg: "image/jpeg",
+    png: "image/png",
+  };
+
   await requestStorage(objectUrl(id, `.${extension}`), {
     method: "POST",
     headers: {
-      "Content-Type": "application/octet-stream",
+      "Content-Type": mimeTypes[extension],
       "x-upsert": "true",
     },
     body: new Uint8Array(data),
