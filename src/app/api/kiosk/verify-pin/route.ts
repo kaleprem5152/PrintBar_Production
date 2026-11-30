@@ -8,12 +8,14 @@
  * - Supports hashed PIN comparison with constant-time matching.
  * - Transitions order from 'paid' to 'pin_accepted'.
  */
+import { and, eq } from "drizzle-orm";
+import { db } from "@/db";
+import { orders } from "@/db/schema";
 import {
   findOrderByPin,
-  updateOrderStatus,
   toPublic,
   logAuditEvent,
-  recordFailedPinAttempt,
+  syncOrderToPrintJob,
 } from "@/lib/server/orders";
 
 export const dynamic = "force-dynamic";
@@ -81,19 +83,34 @@ export async function POST(req: Request) {
     );
   }
 
-  // Transition 'paid' → 'pin_accepted'
-  let row = o;
-  if (o.status === "paid") {
-    const updated = await updateOrderStatus(o.orderId, "pin_accepted");
-    if (updated) row = updated;
 
-    await logAuditEvent({
-      eventType: "pin_verified",
-      orderId: o.orderId,
-      ipAddress: clientIp,
-      details: { status: "paid_to_pin_accepted" },
-    });
+    // Atomically accept the PIN only once: paid → pin_accepted
+  const [updated] = await db
+    .update(orders)
+    .set({ status: "pin_accepted", updatedAt: new Date() })
+    .where(
+      and(
+        eq(orders.orderId, o.orderId),
+        eq(orders.status, "paid"),
+      ),
+    )
+    .returning();
+
+  if (!updated) {
+    return Response.json(
+      { error: "This PIN has already been used or the order is no longer available." },
+      { status: 409 },
+    );
   }
 
-  return Response.json(toPublic(row, false));
+  await syncOrderToPrintJob(updated);
+
+  await logAuditEvent({
+    eventType: "pin_verified",
+    orderId: o.orderId,
+    ipAddress: clientIp,
+    details: { status: "paid_to_pin_accepted" },
+  });
+
+  return Response.json(toPublic(updated, false));
 }
