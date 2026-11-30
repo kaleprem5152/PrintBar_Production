@@ -3,7 +3,7 @@
  * POST /api/device/jobs   — Atomically claim a specific job
  */
 import "server-only";
-import { and, eq, inArray, lte } from "drizzle-orm";
+import { and, eq, lte, or, isNull } from "drizzle-orm";
 import { randomBytes } from "crypto";
 import { db } from "@/db";
 import { orders, devicePrintJobs } from "@/db/schema";
@@ -20,7 +20,7 @@ export async function GET(req: Request) {
     return Response.json({ error: auth.error }, { status: 401 });
   }
 
-  // Return paid orders that haven't been claimed yet
+    // Return PIN-verified orders available for this device
   const availableOrders = await db
     .select({
       orderId:      orders.orderId,
@@ -36,8 +36,9 @@ export async function GET(req: Request) {
     .from(orders)
     .where(
       and(
-        eq(orders.status, "paid"),
-        lte(orders.createdAt, new Date()) // Ensure order is properly committed
+        eq(orders.status, "pin_accepted"),
+        or(isNull(orders.deviceId), eq(orders.deviceId, auth.deviceId!)),
+        lte(orders.createdAt, new Date()),
       )
     )
     .limit(5); // Don't expose the full queue to the agent
@@ -70,7 +71,7 @@ export async function POST(req: Request) {
 
   try {
     claimResult = await db.transaction(async (tx) => {
-      // Atomically transition from 'paid' → 'queued' for this specific order
+      // Atomically transition from 'pin_accepted' → 'queued'
       const [claimed] = await tx
         .update(orders)
         .set({
@@ -82,7 +83,8 @@ export async function POST(req: Request) {
         .where(
           and(
             eq(orders.orderId, orderId),
-            eq(orders.status, "paid"),
+            eq(orders.status, "pin_accepted"),
+            or(isNull(orders.deviceId), eq(orders.deviceId, deviceId)),
           )
         )
         .returning();
