@@ -581,6 +581,291 @@ export async function POST(req: Request, ctx: Params) {
   }
 
   // ══════════════════════════════════════════════════════════════════════════
+  // Action: Reconcile (late, independently verified CUPS completion)
+  // This is deliberately separate from normal completion. It only accepts an
+  // exact manual_review attempt and never creates a new print attempt.
+  // ══════════════════════════════════════════════════════════════════════════
+  if (action === "reconcile") {
+    const idem = await checkEventIdempotency(eventId);
+    if (!idem.ok) return idem.response;
+    if (idem.existing) {
+      return Response.json({
+        ok: true,
+        acknowledged: true,
+        eventId,
+        duplicateEvent: true,
+        ...(idem.existing.payload ?? {}),
+      });
+    }
+
+    const attemptId = typeof body.attemptId === "string" ? body.attemptId.trim() : "";
+    const cupsJobId = typeof body.cupsJobId === "string" ? body.cupsJobId.trim().slice(0, 100) : "";
+    const canonicalPrinter = normalizePrinter(body.printer);
+    const pagesPrinted = body.pagesPrinted;
+
+    // The agent must report the exact completed CUPS history record, not merely
+    // an elapsed timeout or a generic "success" state.
+    if (
+      !attemptId ||
+      !cupsJobId ||
+      !canonicalPrinter ||
+      body.cupsVerified !== true ||
+      body.cupsState !== "completed" ||
+      body.evidenceSource !== "cups_completed_history" ||
+      typeof pagesPrinted !== "number" ||
+      !Number.isInteger(pagesPrinted) ||
+      pagesPrinted <= 0
+    ) {
+      return Response.json(
+        {
+          error:
+            "Reconciliation requires attemptId, bound cupsJobId, valid printer, positive integer pagesPrinted, cupsVerified=true, cupsState=completed, and evidenceSource=cups_completed_history.",
+        },
+        { status: 400 }
+      );
+    }
+
+    const [attempt] = await db
+      .select()
+      .from(devicePrintJobs)
+      .where(eq(devicePrintJobs.attemptId, attemptId));
+
+    if (!attempt || attempt.orderId !== orderId || attempt.deviceId !== auth.deviceId!) {
+      return Response.json(
+        { error: `Attempt '${attemptId}' not found for order '${orderId}' on this device.` },
+        { status: 404 }
+      );
+    }
+
+    if (attempt.printerName !== canonicalPrinter) {
+      return Response.json(
+        { error: `Printer mismatch: attempt belongs to '${attempt.printerName}', not '${canonicalPrinter}'.` },
+        { status: 422 }
+      );
+    }
+
+    if (!attempt.cupsJobId || attempt.cupsJobId !== cupsJobId) {
+      return Response.json(
+        { error: `CUPS job ownership mismatch: recorded '${attempt.cupsJobId ?? "none"}', received '${cupsJobId}'.` },
+        { status: 422 }
+      );
+    }
+
+    if (attempt.status !== "manual_review" || order.status !== "requires_manual_review") {
+      return Response.json(
+        {
+          error: `Reconciliation only applies to a manual_review attempt on a requires_manual_review order. Current states: attempt=${attempt.status}, order=${order.status}.`,
+        },
+        { status: 409 }
+      );
+    }
+
+    // This narrow recovery path is for a whole job that CUPS confirms completed.
+    // Partial output must remain in manual review for refund/accounting review.
+    const expectedPages = attempt.pagesAttempted > 0 ? attempt.pagesAttempted : order.pagesToPrint;
+    if (pagesPrinted !== expectedPages || expectedPages !== order.pagesToPrint) {
+      return Response.json(
+        {
+          error: `Only a full-order completion can be reconciled automatically. Expected ${order.pagesToPrint} pages; received ${pagesPrinted}.`,
+        },
+        { status: 409 }
+      );
+    }
+
+    if (
+      (order.refundedAmount ?? 0) > 0 ||
+      !["NOT_REQUIRED", "REFUND_REQUIRES_REVIEW"].includes(order.refundStatus ?? "NOT_REQUIRED")
+    ) {
+      return Response.json(
+        { error: "Order has refund activity or a refund state that requires manual review; automatic reconciliation is blocked." },
+        { status: 409 }
+      );
+    }
+
+    const now = new Date();
+    const pagesPerSheet = Math.max(1, order.pagesPerSheet || 1);
+    const sheetsConsumed = Math.max(1, Math.ceil(pagesPrinted / pagesPerSheet));
+    const isCanon = canonicalPrinter === "canon_gx6170";
+
+    try {
+      await db.transaction(async (tx) => {
+        // Do not combine with the normal complete action. The CAS guarantees
+        // that only one reconciliation request can account for this attempt.
+        const [updatedAttempt] = await tx
+          .update(devicePrintJobs)
+          .set({
+            status: "completed",
+            completedAt: now,
+            failedAt: null,
+            failureReason: null,
+            pagesConfirmed: pagesPrinted,
+            sheetsConfirmed: sheetsConsumed,
+            cupsStatus: "completed",
+            notes: `Reconciled from verified CUPS completed history at ${now.toISOString()}.`,
+          })
+          .where(
+            and(
+              eq(devicePrintJobs.attemptId, attemptId),
+              eq(devicePrintJobs.orderId, orderId),
+              eq(devicePrintJobs.deviceId, auth.deviceId!),
+              eq(devicePrintJobs.printerName, canonicalPrinter),
+              eq(devicePrintJobs.cupsJobId, cupsJobId),
+              eq(devicePrintJobs.status, "manual_review")
+            )
+          )
+          .returning();
+
+        if (!updatedAttempt) {
+          throw new Error("RECONCILIATION_STATE_RACE");
+        }
+
+        // Reject reconciliation if another attempt has already accounted for
+        // output. This avoids double-counting retries/fallbacks.
+        const otherConfirmed = await tx
+          .select({ attemptId: devicePrintJobs.attemptId })
+          .from(devicePrintJobs)
+          .where(eq(devicePrintJobs.orderId, orderId));
+        if (otherConfirmed.some((row) => row.attemptId !== attemptId)) {
+          const allRows = await tx
+            .select()
+            .from(devicePrintJobs)
+            .where(eq(devicePrintJobs.orderId, orderId));
+          if (allRows.some((row) => row.attemptId !== attemptId && ["completed", "partial"].includes(row.status))) {
+            throw new Error("OTHER_ATTEMPT_ALREADY_ACCOUNTED");
+          }
+        }
+
+        await tx.insert(deviceEvents).values({
+          eventId,
+          orderId,
+          deviceId: auth.deviceId!,
+          action: "reconcile",
+          payload: {
+            attemptId,
+            cupsJobId,
+            printer: canonicalPrinter,
+            pagesPrinted,
+            sheetsConsumed,
+            cupsState: "completed",
+            evidenceSource: "cups_completed_history",
+            reconciled: true,
+          },
+        });
+
+        const [updatedOrder] = await tx
+          .update(orders)
+          .set({
+            status: "completed",
+            pagesPrinted,
+            sheetsPrinted: sheetsConsumed,
+            sheetsConfirmed: sheetsConsumed,
+            cupsJobId,
+            printerUsed: canonicalPrinter,
+            completedAt: now,
+            failureReason: null,
+            refundableAmount: 0,
+            refundStatus: "NOT_REQUIRED",
+            pin: null,
+            updatedAt: now,
+            lastReconciledAt: now,
+            reconciliationNotes: `CUPS job ${cupsJobId} verified completed on ${canonicalPrinter}; ${pagesPrinted} pages reconciled by device ${auth.deviceId}.`,
+          })
+          .where(
+            and(
+              eq(orders.orderId, orderId),
+              eq(orders.deviceId, auth.deviceId!),
+              eq(orders.status, "requires_manual_review")
+            )
+          )
+          .returning();
+
+        if (!updatedOrder) {
+          throw new Error("RECONCILIATION_ORDER_STATE_RACE");
+        }
+
+        // Paper deduction occurs in the same transaction and only after the
+        // attempt's manual_review -> completed compare-and-set succeeds.
+        const [dev] = await tx.select().from(devices).where(eq(devices.id, auth.deviceId!));
+        if (!dev) throw new Error("RECONCILIATION_DEVICE_NOT_FOUND");
+
+        await tx
+          .update(devices)
+          .set({
+            kyoceraPaper: isCanon ? (dev.kyoceraPaper ?? 250) : Math.max(0, (dev.kyoceraPaper ?? 250) - sheetsConsumed),
+            canonPaper: isCanon ? Math.max(0, (dev.canonPaper ?? 250) - sheetsConsumed) : (dev.canonPaper ?? 250),
+            paperReady:
+              (isCanon ? (dev.kyoceraPaper ?? 250) : Math.max(0, (dev.kyoceraPaper ?? 250) - sheetsConsumed)) > 0 ||
+              (isCanon ? Math.max(0, (dev.canonPaper ?? 250) - sheetsConsumed) : (dev.canonPaper ?? 250)) > 0,
+            updatedAt: now,
+          })
+          .where(eq(devices.id, auth.deviceId!));
+
+        const allPrns = await tx.select().from(adminPrinters);
+        for (const prn of allPrns) {
+          const prnIsCanon = prn.supportsColor || prn.id.toLowerCase().includes("canon");
+          if ((isCanon && prnIsCanon) || (!isCanon && !prnIsCanon)) {
+            await tx
+              .update(adminPrinters)
+              .set({
+                paperRemaining: Math.max(0, (prn.paperRemaining ?? 250) - sheetsConsumed),
+                paperSource: "estimated",
+                totalPages: (prn.totalPages ?? 0) + pagesPrinted,
+                lastSuccessfulPrintAt: now,
+              })
+              .where(eq(adminPrinters.id, prn.id));
+          }
+        }
+      });
+    } catch (dbErr) {
+      const message = (dbErr as Error).message || "";
+      if (message === "RECONCILIATION_STATE_RACE" || message === "RECONCILIATION_ORDER_STATE_RACE") {
+        return Response.json({ error: "Order or attempt changed concurrently; reconciliation was not applied." }, { status: 409 });
+      }
+      if (message === "OTHER_ATTEMPT_ALREADY_ACCOUNTED") {
+        return Response.json({ error: "Another print attempt has already accounted for output; manual review is required." }, { status: 409 });
+      }
+      console.error(`[jobs] CUPS reconciliation failed for ${attemptId}:`, message);
+      return Response.json({ error: "Database unavailable while reconciling verified CUPS completion." }, { status: 503 });
+    }
+
+    await logAuditEvent({
+      eventType: "reconciliation_matched",
+      orderId,
+      deviceId: auth.deviceId,
+      details: {
+        attemptId,
+        cupsJobId,
+        printer: canonicalPrinter,
+        pagesPrinted,
+        sheetsConsumed,
+        evidenceSource: "cups_completed_history",
+        eventId,
+      },
+    });
+
+    try {
+      await cleanupOrderFiles(orderId);
+    } catch (cleanErr) {
+      console.error(`[jobs] Post-reconciliation cleanup failed for ${orderId}:`, (cleanErr as Error).message);
+    }
+
+    await syncOrderToPrintJob(orderId);
+
+    return Response.json({
+      ok: true,
+      acknowledged: true,
+      reconciled: true,
+      eventId,
+      attemptId,
+      cupsJobId,
+      status: "completed",
+      pagesPrinted,
+      sheetsConsumed,
+      printerUsed: canonicalPrinter,
+    });
+  }
+
+  // ══════════════════════════════════════════════════════════════════════════
   // Action: Complete (Strict attempt-level verification & transactional accounting)
   // ══════════════════════════════════════════════════════════════════════════
   if (action === "complete") {
@@ -1246,7 +1531,7 @@ export async function POST(req: Request, ctx: Params) {
     });
   }
 
-  return Response.json({ error: "Invalid action. Specify action=processing|attempt|bind|complete|fail|fallback" }, { status: 400 });
+  return Response.json({ error: "Invalid action. Specify action=processing|attempt|bind|complete|reconcile|fail|fallback" }, { status: 400 });
 }
 
 void sql;
