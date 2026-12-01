@@ -33,40 +33,89 @@ export function expiryFromNow() {
  * Synchronizes an order row into authoritative admin `printJobs` and `payments` tables.
  * Guarantees zero discrepancy between customer-facing orders and admin control centre.
  */
+
 export async function syncOrderToPrintJob(orderOrId: string | OrderRow): Promise<void> {
   try {
     let o: OrderRow | null = null;
+
     if (typeof orderOrId === "string") {
-      const [row] = await db.select().from(orders).where(eq(orders.orderId, orderOrId));
+      const [row] = await db
+        .select()
+        .from(orders)
+        .where(eq(orders.orderId, orderOrId));
+
       o = row ?? null;
     } else {
       o = orderOrId;
     }
+
     if (!o) return;
 
     const docs = (Array.isArray(o.docs) ? o.docs : []) as OrderDoc[];
     const fileName = docs[0]?.name || "Document.pdf";
     const amountPaise = o.amountPaise ?? Math.round(o.amount * 100);
 
-    let pjStatus = "created";
-    if (o.status === "completed") pjStatus = "completed";
-    else if (o.status === "failed") pjStatus = "failed";
-    else if (o.status === "cancelled") pjStatus = "cancelled";
-    else if (o.status === "printing" || o.status === "fallback_printing") pjStatus = "printing";
-    else if (o.status === "claimed" || o.status === "processing") pjStatus = "claimed";
-    else if (["paid", "pin_accepted", "queued"].includes(o.status)) pjStatus = "queued";
-    else if (o.status === "payment_failed") pjStatus = "failed";
+    // Map every supported order state explicitly.
+    const jobStatusMap: Record<string, string> = {
+      created: "created",
+      pending_payment: "created",
+      paid: "queued",
+      pin_accepted: "queued",
+      queued: "queued",
+      claimed: "claimed",
+      processing: "claimed",
+      printing: "printing",
+      fallback_pending: "queued",
+      fallback_printing: "printing",
+      completed: "completed",
+      failed: "failed",
+      payment_failed: "failed",
+      cancelled: "cancelled",
+      requires_manual_review: "manual_review",
+      refund_pending: "refund_pending",
+      refunded: "refunded",
+    };
 
+    const pjStatus = jobStatusMap[o.status] ?? "manual_review";
+
+    // A manual-review order is not automatically an unpaid order.
+    // Preserve successful payment status unless a refund is confirmed.
     let payStatus = "pending";
-    if (["paid", "pin_accepted", "queued", "claimed", "processing", "printing", "completed"].includes(o.status)) {
+
+    if (
+      o.cashfreePaymentId ||
+      o.paidAt ||
+      [
+        "paid",
+        "pin_accepted",
+        "queued",
+        "claimed",
+        "processing",
+        "printing",
+        "fallback_pending",
+        "fallback_printing",
+        "completed",
+        "requires_manual_review",
+        "refund_pending",
+      ].includes(o.status)
+    ) {
       payStatus = "success";
-    } else if (o.status === "payment_failed") {
+    }
+
+    if (o.status === "payment_failed") {
       payStatus = "failed";
-    } else if (o.status === "refunded") {
+    }
+
+    if (
+      o.status === "refunded" ||
+      o.refundStatus === "REFUNDED"
+    ) {
       payStatus = "refunded";
     }
 
-    const printerId = o.printerUsed || (o.colorMode === "color" ? "canon_gx6170" : "kyocera_pa3500x");
+    const printerId =
+      o.printerUsed ||
+      (o.colorMode === "color" ? "canon_gx6170" : "kyocera_pa3500x");
 
     await db
       .insert(printJobs)
@@ -116,7 +165,8 @@ export async function syncOrderToPrintJob(orderOrId: string | OrderRow): Promise
       });
 
     const cfOrderId = o.cashfreeOrderId || o.orderId;
-    if (payStatus === "success" || o.cashfreePaymentId) {
+
+    if (payStatus !== "pending" || o.cashfreePaymentId) {
       await db
         .insert(payments)
         .values({
@@ -127,10 +177,15 @@ export async function syncOrderToPrintJob(orderOrId: string | OrderRow): Promise
           feePaise: 0,
           method: o.paymentMethod || "upi",
           status: payStatus,
-          refundedPaise: o.refundedAmount ? Math.round(o.refundedAmount * 100) : 0,
+          refundedPaise: o.refundedAmount
+            ? Math.round(o.refundedAmount * 100)
+            : 0,
           failureReason: o.failureReason || null,
           createdAt: o.createdAt || new Date(),
-          paidAt: payStatus === "success" ? (o.paidAt || o.createdAt || new Date()) : null,
+          paidAt:
+            payStatus === "success"
+              ? o.paidAt || o.createdAt || new Date()
+              : null,
         })
         .onConflictDoUpdate({
           target: payments.orderId,
@@ -138,15 +193,24 @@ export async function syncOrderToPrintJob(orderOrId: string | OrderRow): Promise
             transactionId: o.cashfreePaymentId || null,
             amountPaise,
             status: payStatus,
-            refundedPaise: o.refundedAmount ? Math.round(o.refundedAmount * 100) : 0,
-            paidAt: payStatus === "success" ? (o.paidAt || o.createdAt || new Date()) : null,
+            refundedPaise: o.refundedAmount
+              ? Math.round(o.refundedAmount * 100)
+              : 0,
+            paidAt:
+              payStatus === "success"
+                ? o.paidAt || o.createdAt || new Date()
+                : null,
           },
         });
     }
   } catch (err) {
-    console.error(`[syncOrderToPrintJob] Error syncing order:`, err);
+    console.error(
+      "[syncOrderToPrintJob] Error syncing order:",
+      err
+    );
   }
 }
+
 
 // ─── In-Memory Fallback Store (Only for Dev / Isolated Demo) ───────────────────
 
