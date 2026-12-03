@@ -9,6 +9,7 @@ const LINKS = [
   { href: "/#privacy", label: "Privacy" },
   { href: "/#kiosks", label: "Find a Kiosk" },
   { href: "/#help", label: "Help" },
+  { href: "/#contact", label: "Contact" },
 ];
 
 export function SiteHeader() {
