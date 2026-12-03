@@ -226,6 +226,47 @@ export function Faq() {
   );
 }
 
+
+export function ContactSection() {
+  return (
+    <section id="contact" className="relative overflow-hidden bg-ink text-paper">
+      <div className="mx-auto max-w-7xl px-5 py-16 lg:px-8 lg:py-20">
+        <p className="text-[13px] font-semibold uppercase tracking-[0.14em] text-signal">
+          Contact PrintBar
+        </p>
+
+        <h2 className="mt-3 text-4xl font-semibold tracking-tight md:text-5xl">
+          Need help? <span className="font-display italic font-normal text-paper/70">We're here.</span>
+        </h2>
+
+        <p className="mt-4 max-w-2xl text-[16px] leading-relaxed text-paper/70">
+          Have a question or need assistance with printing? Get in touch with our team.
+        </p>
+
+        <div className="mt-8 grid gap-4 sm:grid-cols-2">
+          <a
+            href="tel:9642912613"
+            className="rounded-2xl border border-paper/15 bg-paper/[0.06] p-6 transition hover:border-signal/60 hover:bg-paper/[0.1]"
+          >
+            <span className="block text-sm text-paper/55">Call us</span>
+            <span className="mt-2 block text-2xl font-semibold">9642912613</span>
+          </a>
+
+          <a
+            href="mailto:kj1201577@gmail.com"
+            className="rounded-2xl border border-paper/15 bg-paper/[0.06] p-6 transition hover:border-signal/60 hover:bg-paper/[0.1]"
+          >
+            <span className="block text-sm text-paper/55">Email us</span>
+            <span className="mt-2 block break-all text-xl font-semibold">
+              kj1201577@gmail.com
+            </span>
+          </a>
+        </div>
+      </div>
+    </section>
+  );
+}
+
 export function SiteFooter() {
   return (
     <footer className="border-t border-line bg-paper-2/60">
