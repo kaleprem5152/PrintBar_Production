@@ -1,7 +1,6 @@
 import Link from "next/link";
 import { HeroScene } from "@/components/site/HeroScene";
 import { KioskFinder } from "@/components/site/KioskFinder";
-import { Faq, HowItWorks, PricingSection, PrivacySection, SiteFooter } from "@/components/site/Sections";
 import { SiteHeader } from "@/components/site/SiteHeader";
 import { Icon } from "@/components/ui/Icon";
 import { ContactSection, Faq, HowItWorks, PricingSection, PrivacySection, SiteFooter } from "@/components/site/Sections";
