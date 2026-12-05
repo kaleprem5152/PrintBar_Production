@@ -8,6 +8,7 @@ import "server-only";
 import { randomBytes } from "crypto";
 import { findByToken, generatePin, logAuditEvent, markOrderPaid, toPublic } from "@/lib/server/orders";
 import { verifyCashfreePayment, isCashfreeConfigured } from "@/lib/server/cashfree";
+import { canMarkPaid } from "@/lib/server/security";
 
 export const dynamic = "force-dynamic";
 
@@ -29,7 +30,8 @@ export async function POST(req: Request) {
   }
 
   // Already paid — return current state (idempotent)
-  if (order.status === "paid") {
+  // Anything already paid or further along (printing, completed, refunded...) is never re-verified.
+  if (!canMarkPaid(order.status)) {
     return Response.json(toPublic(order, true));
   }
 

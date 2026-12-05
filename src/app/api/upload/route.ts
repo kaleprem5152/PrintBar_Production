@@ -1,6 +1,7 @@
 import { randomUUID } from "crypto";
+import { PDFDocument } from "pdf-lib";
 import { ALLOWED_EXT, DEVICE_ID, HARDWARE } from "@/lib/config";
-import { countDocxPages, countPdfPages, storeFile, sweepOldFiles } from "@/lib/server/files";
+import { countDocxPages, storeFile, sweepOldFiles } from "@/lib/server/files";
 import { db } from "@/db";
 import { devices } from "@/db/schema";
 import { eq } from "drizzle-orm";
@@ -89,10 +90,21 @@ export async function POST(req: Request) {
     if (buf.subarray(0, 5).toString("latin1") !== "%PDF-") {
       return Response.json({ error: "This does not look like a valid PDF." }, { status: 415 });
     }
-    pages = countPdfPages(buf);
+    // The page count sets the price, so it must come from a real parse on the
+    // server, never from the browser. The old regex counter (countPdfPages) can be
+    // fooled by a decoy page-tree object, and returned 0 for compressed object
+    // streams, at which point the client's hint was trusted. Reject what can't be parsed.
+    try {
+      const doc = await PDFDocument.load(buf, { ignoreEncryption: true, updateMetadata: false });
+      pages = doc.getPageCount();
+    } catch {
+      pages = 0;
+    }
     if (!pages) {
-      const hint = parseInt(String(form.get("pagesHint") ?? ""), 10);
-      pages = hint > 0 && hint < 5000 ? hint : 1;
+      return Response.json(
+        { error: "We couldn't read the pages in this PDF. Please re-save or export it as a new PDF and try again." },
+        { status: 422 },
+      );
     }
   } else if (ext === "docx") {
     pages = await countDocxPages(buf);

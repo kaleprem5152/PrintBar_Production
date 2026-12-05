@@ -15,7 +15,8 @@
  * Documentation: https://docs.cashfree.com/docs/webhook-security
  */
 import "server-only";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
+import { canMarkPaid, PAYABLE_STATUSES } from "@/lib/server/security";
 import { db } from "@/db";
 import { orders, paymentTransactions, refundTransactions } from "@/db/schema";
 import { verifyCashfreeWebhookSignature } from "@/lib/server/cashfree";
@@ -149,9 +150,9 @@ export async function POST(req: Request) {
   }
 
   // ── 8. Idempotency: skip if already processed ─────────────────────────────
-  if (order.status === "paid" || order.status === "queued" ||
-      order.status === "claimed" || order.status === "printing" ||
-      order.status === "completed" || order.status === "refunded") {
+  // Any order already paid or further along (pin_accepted, printing, failed,
+  // refund_pending, manual review, ...) is never touched by a payment event again.
+  if (!canMarkPaid(order.status)) {
     console.log(`[webhook] Order ${internalOrderId} already processed (status: ${order.status}), skipping`);
     return new Response("ok", { status: 200 });
   }
@@ -208,7 +209,8 @@ export async function POST(req: Request) {
             cashfreePaymentId: cfPaymentId,
             updatedAt:         now,
           })
-          .where(eq(orders.id, order.id));
+          // Atomic guard against a concurrent verify/poll that already issued a PIN.
+          .where(and(eq(orders.id, order.id), inArray(orders.status, [...PAYABLE_STATUSES])));
 
         // Record the successful payment transaction
         await tx

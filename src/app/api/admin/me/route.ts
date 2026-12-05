@@ -1,4 +1,5 @@
-import { clearAdminSessionCookie, getAuthenticatedAdmin } from "@/lib/server/admin-auth";
+import { getAuth } from "@/lib/auth";
+import { clearAdminSessionCookie } from "@/lib/server/admin-auth";
 
 export const dynamic = "force-dynamic";
 
@@ -8,9 +9,9 @@ export async function POST() {
 }
 
 export async function GET() {
-  const username = await getAuthenticatedAdmin();
+  const user = await getAuth();
   return Response.json({
-    authenticated: Boolean(username),
-    username: username ?? null,
+    authenticated: Boolean(user),
+    username: user ? user.email || user.name : null,
   });
 }

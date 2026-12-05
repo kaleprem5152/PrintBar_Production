@@ -11,7 +11,11 @@ function hashPassword(password) {
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
 
 async function seed() {
-  const pw = hashPassword('PrintBar@2026');
+  const initial = process.env.ADMIN_BOOTSTRAP_PASSWORD;
+  if (!initial || initial.length < 12) {
+    throw new Error('Set ADMIN_BOOTSTRAP_PASSWORD (12+ chars) before running this script.');
+  }
+  const pw = hashPassword(initial);
   const users = [
     { email: 'super@printbar.in', name: 'Super Admin', role: 'super_admin' },
     { email: 'admin@printbar.in', name: 'System Admin', role: 'super_admin' },

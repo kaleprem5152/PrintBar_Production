@@ -1,11 +1,14 @@
 import { count, eq } from "drizzle-orm";
 import { db } from "@/db";
 import * as s from "@/db/schema";
-import { hashPassword } from "./auth";
+import { hashPassword, verifyPassword } from "./auth";
 import { DEFAULT_PRICING } from "./pricing";
 import { setSetting } from "./settings";
 
-export const DEFAULT_PASSWORD = process.env.ADMIN_BOOTSTRAP_PASSWORD || "PrintBar@2026";
+/** Password for newly created bootstrap accounts. No fallback: unset means no accounts are created. */
+const BOOTSTRAP_PASSWORD = process.env.ADMIN_BOOTSTRAP_PASSWORD || "";
+/** The default that earlier builds shipped publicly. Used only to detect accounts that still use it. */
+const LEGACY_PUBLISHED_PASSWORD = "PrintBar@2026";
 
 export const BOOTSTRAP_USERS = [
   { email: "admin@printbar.in", username: "admin", name: "System Admin", role: "super_admin" },
@@ -29,17 +32,26 @@ let booting: Promise<void> | null = null;
 export function ensureBootstrap(): Promise<void> {
   if (!booting) {
     booting = (async () => {
-      // 1. Ensure Admin Accounts
-      const pw = hashPassword(DEFAULT_PASSWORD);
-      for (const u of BOOTSTRAP_USERS) {
-        await db
-          .insert(s.adminUsers)
-          .values({ ...u, passwordHash: pw, active: true, mustChangePassword: false, failedLogins: 0, lockedUntil: null })
-          .onConflictDoUpdate({
-            target: s.adminUsers.email,
-            set: { username: u.username, active: true, passwordHash: pw, failedLogins: 0, lockedUntil: null },
-          })
-          .catch(() => {});
+      // 1. Admin accounts. Insert-only: never overwrite an existing account's
+      // password, active flag or lockout. New accounts need ADMIN_BOOTSTRAP_PASSWORD
+      // and must change it at first login. There is no built-in default password.
+      if (BOOTSTRAP_PASSWORD) {
+        const pw = hashPassword(BOOTSTRAP_PASSWORD);
+        for (const u of BOOTSTRAP_USERS) {
+          await db
+            .insert(s.adminUsers)
+            .values({ ...u, passwordHash: pw, active: true, mustChangePassword: true, failedLogins: 0, lockedUntil: null })
+            .onConflictDoNothing({ target: s.adminUsers.email })
+            .catch(() => {});
+        }
+      }
+      // Accounts still on the old published default password are flagged so the
+      // dashboard shows the change-password banner until they are rotated.
+      const existing = await db.select({ id: s.adminUsers.id, h: s.adminUsers.passwordHash, m: s.adminUsers.mustChangePassword }).from(s.adminUsers).catch(() => []);
+      for (const row of existing) {
+        if (!row.m && verifyPassword(LEGACY_PUBLISHED_PASSWORD, row.h)) {
+          await db.update(s.adminUsers).set({ mustChangePassword: true }).where(eq(s.adminUsers.id, row.id)).catch(() => {});
+        }
       }
 
       // 2. Ensure Real Single Kiosk: PB-K01 (SGU Foodcourt)

@@ -1,16 +1,14 @@
 import { desc } from "drizzle-orm";
 import { db } from "@/db";
 import { devices, orders } from "@/db/schema";
-import { getAuthenticatedAdmin } from "@/lib/server/admin-auth";
+import { authorizeAdmin } from "@/lib/server/admin-auth";
 import { listRecentOrders, getDevicePrinterStatus } from "@/lib/server/orders";
 
 export const dynamic = "force-dynamic";
 
 export async function GET() {
-  const admin = await getAuthenticatedAdmin();
-  if (!admin) {
-    return Response.json({ error: "Unauthorized" }, { status: 401 });
-  }
+  const authz = await authorizeAdmin("overview.view");
+  if (!authz.ok) return authz.res;
 
   try {
     let allOrders: Array<typeof orders.$inferSelect> = [];

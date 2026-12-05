@@ -1,14 +1,12 @@
 import "server-only";
-import { getAuthenticatedAdmin } from "@/lib/server/admin-auth";
+import { authorizeAdmin } from "@/lib/server/admin-auth";
 import { sweepOldFiles } from "@/lib/server/files";
 
 export const dynamic = "force-dynamic";
 
 export async function POST() {
-  const admin = await getAuthenticatedAdmin();
-  if (!admin) {
-    return Response.json({ error: "Unauthorized" }, { status: 401 });
-  }
+  const authz = await authorizeAdmin("settings.manage");
+  if (!authz.ok) return authz.res;
 
   try {
     const outcome = await sweepOldFiles();

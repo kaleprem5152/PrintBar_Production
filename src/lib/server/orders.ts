@@ -4,6 +4,7 @@ import { and, desc, eq, gt, inArray, or } from "drizzle-orm";
 import { db } from "@/db";
 import { auditEvents, devices, orders, payments, printJobs, type OrderDoc } from "@/db/schema";
 import { PIN_TTL_HOURS } from "@/lib/config";
+import { canMarkPaid, isProduction, PAYABLE_STATUSES } from "@/lib/server/security";
 
 export type OrderRow = typeof orders.$inferSelect;
 
@@ -419,6 +420,12 @@ let seeded = false;
 
 export async function ensureSeed() {
   if (seeded) return;
+  // Never seed demo devices or the demo order (known PIN) into production,
+  // and never load the in-memory demo store there either.
+  if (isProduction()) {
+    seeded = true;
+    return;
+  }
   initMemoryStore();
 
   try {
@@ -848,12 +855,19 @@ export async function markOrderPaid(params: {
         expiresAt,
         updatedAt: now,
       })
-      .where(eq(orders.orderId, params.orderId))
+      // Atomic guard: only an unpaid order can become paid. Webhook, verify,
+      // order polling and reconciliation all call this concurrently; without the
+      // guard each call issued a new PIN, and finished/refunded orders were reset
+      // to `paid` (reprint after refund).
+      .where(and(eq(orders.orderId, params.orderId), inArray(orders.status, [...PAYABLE_STATUSES])))
       .returning();
     if (u) {
       await syncOrderToPrintJob(u);
       return u;
     }
+    // Already paid (or further along): idempotent no-op, keep the existing PIN.
+    const [current] = await db.select().from(orders).where(eq(orders.orderId, params.orderId));
+    if (current) return current;
   } catch (err) {
     if (process.env.NODE_ENV === "production") {
       console.error("[orders] Database error in markOrderPaid:", err);
@@ -862,6 +876,7 @@ export async function markOrderPaid(params: {
   }
 
   const mem = memoryOrders.get(params.orderId);
+  if (mem && !canMarkPaid(mem.status)) return mem;
   if (mem) {
     mem.status = "paid";
     mem.pin = params.pin;
@@ -890,10 +905,13 @@ export async function findOrderByPin(pin: string): Promise<OrderRow | null> {
         and(
           or(eq(orders.pin, pin), eq(orders.pinHash, hashed)),
           eq(orders.status, "paid"),
+          // A demo order (PIN 4827) was seeded into production by earlier builds.
+          isProduction() ? eq(orders.isDemo, false) : undefined,
         ),
       )
       .orderBy(desc(orders.id));
     if (o) return o;
+    if (isProduction()) return null;
   } catch (err) {
     if (process.env.NODE_ENV === "production") {
       console.error("[orders] Database error in findOrderByPin:", err);

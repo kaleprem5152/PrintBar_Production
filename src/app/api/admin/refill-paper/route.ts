@@ -2,16 +2,15 @@ import "server-only";
 import { eq } from "drizzle-orm";
 import { db } from "@/db";
 import { devices } from "@/db/schema";
-import { getAuthenticatedAdmin } from "@/lib/server/admin-auth";
+import { authorizeAdmin } from "@/lib/server/admin-auth";
 import { logAuditEvent } from "@/lib/server/orders";
 
 export const dynamic = "force-dynamic";
 
 export async function POST(req: Request) {
-  const admin = await getAuthenticatedAdmin();
-  if (!admin) {
-    return Response.json({ error: "Unauthorized" }, { status: 401 });
-  }
+  const authz = await authorizeAdmin("inventory.manage");
+  if (!authz.ok) return authz.res;
+  const admin = authz.actor;
 
   const { deviceId = "PB-K01", printer, amount = 250 } = (await req.json().catch(() => ({}))) as {
     deviceId?: string;
