@@ -1,95 +1,156 @@
-# PrintBar Raspberry Pi Agent (PB-K01)
+# PrintBar Raspberry Pi agent
 
-Autonomous hardware control daemon for the PrintBar Self-Service Kiosk at SGU Food Court, Sanjay Ghodawat University, Kolhapur.
+Print daemon, installer, CLI and update/rollback tooling for a PrintBar kiosk (Raspberry Pi 5,
+Raspberry Pi OS 64-bit Bookworm, one Kyocera B&W printer and one Canon colour printer).
 
-## Overview
+Everything marked **UNVERIFIED** depends on real hardware (CUPS, printers, raspi-config, Chromium on
+the Pi desktop, polkit) and has only been checked statically (`bash -n`) and with mock-based unit
+tests. Run the checklist at the end on a real Pi before relying on it.
 
-The agent runs as a background systemd service on a Raspberry Pi 5 (8GB) connected to:
-- **Kyocera ECOSYS PA3500x**: Primary B&W high-volume network printer (Queue: `printbar-kyocera`).
-- **Canon MAXIFY GX6170**: Colour network printer & automatic B&W fallback (Queue: `printbar-canon`).
-- **Campus LAN Switch**: Connects Pi, both printers, and provides internet uplink.
+## Layout on the Pi
 
-## Features
+| Path | Purpose |
+|---|---|
+| `/opt/printbar/releases/<ver>/` | one directory per release, each with its own venv |
+| `/opt/printbar/current`, `previous` | atomic symlinks; `previous` is the rollback target |
+| `/etc/printbar/printbar.env` | secrets and agent settings, **0600 root:root** (read by systemd as root) |
+| `/etc/printbar/kiosk.env` | non-secret kiosk settings (readable by the kiosk user) |
+| `/etc/printbar/update.env` | `PRINTBAR_RELEASE_BASE_URL` for `printbar update` |
+| `/var/lib/printbar/` | `agent.db` (SQLite), `agent.state.json`, `drain` flag |
+| `/run/printbar/jobs/` | customer documents (tmpfs, gone on stop/reboot) |
+| `/var/log/printbar/`, `/var/backups/printbar/` | install/update logs, update backups |
 
-1. **Autonomous Daemon (`agent.py`)**:
-   - Zero-configuration startup validation in `PRODUCTION_MODE=true`.
-   - Real-time hardware telemetry (`psutil` CPU %, RAM %, Thermal Zone °C, Disk %).
-   - Dual-telemetry heartbeats (`/api/device/heartbeat` and `/api/agent/heartbeat`).
-   - Remote command execution via Admin Control Centre (test prints, queue clearing, paper refills, service restarts).
-   - Atomic job claiming with idempotency keys.
-   - Capability-validated pre-flight routing between Kyocera PA3500x and Canon GX6170. Mid-print interruptions are safely flagged for manual review to prevent duplicate printing.
-   - Secure customer document cleanup with file overwrite and reliable unlinking.
-   - Paper inventory enforcement (250-sheet trays per printer).
+Queue names are `PRINTBAR_KYOCERA` and `PRINTBAR_CANON`. Legacy `printbar-kyocera` / `printbar-canon`
+queues are still accepted by the agent.
 
-2. **Unified Printer Monitoring (`printer_monitor.py`)**:
-   - Direct IPP (RFC 8011) attribute queries over HTTP/socket without heavy external libraries.
-   - CUPS queue states via `lpstat` and native bindings.
-   - TCP port 631 & 9100 reachability checks.
-   - 10 distinct hardware states: `READY`, `PRINTING`, `WARNING`, `PAPER_OUT`, `PAPER_JAM`, `COVER_OPEN`, `OFFLINE`, `DISABLED`, `ERROR`, `UNKNOWN`.
+## Fresh install
 
-3. **Durable Local Database (`db.py`)**:
-   - SQLite with Write-Ahead Logging (`WAL` mode) and 5000ms busy timeout.
-   - Foreign key constraints enabled.
-   - Outbox pattern for queueing cloud updates during intermittent campus network drops.
-   - Nonce replay protection with periodic TTL pruning.
-   - Comprehensive print attempt history and execution auditing.
+1. An admin creates a device in the dashboard and issues a **pairing code** (single use).
+2. Flash Raspberry Pi OS (64-bit, desktop), log in as the kiosk user, connect network and printers.
+3. Obtain the release (`printbar-pi-<ver>.tar.gz` from your release host, or copy it by USB) and unpack:
+   `tar -xzf printbar-pi-<ver>.tar.gz && cd printbar-pi-<ver>`
+4. Run:
+   ```bash
+   sudo ./install.sh --server https://YOUR-PRINTBAR-HOST --pairing-code ABCD-EFGH-JKLM \
+        --kyocera-ip 192.168.1.101 --canon-ip 192.168.1.102
+   ```
+   `sudo` strips exported variables: to use the environment, write `sudo PRINTBAR_PAIRING_CODE=... ./install.sh ...`.
+   The printer IPs are optional (discovery is attempted; a missing printer is a warning). The pairing
+   code can also come from `PRINTBAR_PAIRING_CODE` or an interactive prompt. If pairing fails the
+   installer stops with the reason. It never invents a secret.
+5. `printbar status` and `sudo printbar diagnose`. Reboot once and confirm the kiosk comes back.
 
-## Installation on Raspberry Pi 5
+The installer is idempotent: re-running it keeps credentials, config and the database. Known limitation:
+re-running `install.sh` or `printbar repair` does not drain first (CUPS restart, queue changes and the agent
+restart can interrupt an active print): run them when no job is printing. On a legacy install
+(`/opt/printbar/agent`) run the new `install.sh` with a pairing code; the old `/opt/printbar/agent` and
+`/opt/printbar/venv` are left behind and can be deleted after a healthy start.
 
-Run the automated production installer on a clean Raspberry Pi OS 64-bit installation:
+## Environment variables
+
+### Agent (`/etc/printbar/printbar.env`)
+
+| Name | Purpose | Required | Example |
+|---|---|---|---|
+| `CLOUD_API_URL` | backend URL (written by pairing) | yes | `https://printbar.example.com` |
+| `DEVICE_ID` | device id chosen by the admin (written by pairing) | yes | `PB-K01` |
+| `DEVICE_AUTH_SECRET` | per-device secret (written by pairing, never by hand) | yes | (hidden) |
+| `PRINTBAR_AUTH_VERSION` | `2` = per-device pairing auth | yes | `2` |
+| `KYOCERA_QUEUE`, `CANON_QUEUE` | CUPS queue names | no | `PRINTBAR_KYOCERA` |
+| `KYOCERA_IP`, `CANON_IP` | printer addresses (else discovered from CUPS device URI) | no | `192.168.1.101` |
+| `KYOCERA_PORT`, `CANON_PORT` | raw port for reachability checks | no | `9100` |
+| `POLL_INTERVAL_SECONDS`, `HEARTBEAT_INTERVAL_SECONDS`, `COMMAND_POLL_INTERVAL` | loop timing | no | `3`, `30`, `10` |
+| `SHUTDOWN_JOB_WAIT_SECONDS` | wait for an active print on SIGTERM | no | `600` |
+| `OUTBOX_PARK_AFTER` | tries before a backend-rejected outbox event is parked | no | `5` |
+| `HISTORY_RETENTION_DAYS` | SQLite history retention | no | `30` |
+| `LOCAL_DATA_DIR`, `DOCUMENT_STORAGE_DIR` | data and job directories | no | `/var/lib/printbar`, `/run/printbar/jobs` |
+| `PRODUCTION_MODE` | strict validation; missing printers/pairing run DEGRADED, never crash-loop | no | `true` |
+| `LOG_LEVEL` | logging level | no | `INFO` |
+
+### Installer (`install.sh` flags or environment)
+
+| Name / flag | Purpose | Required | Example |
+|---|---|---|---|
+| `--server` / `PRINTBAR_SERVER_URL` | backend URL, no default | yes (unless already paired) | `https://printbar.example.com` |
+| `--pairing-code` / `PRINTBAR_PAIRING_CODE` | admin-issued single-use code (prompted if absent) | yes (unless already paired or `--skip-pairing`) | `ABCD-EFGH-JKLM` |
+| `--kiosk-user` / `KIOSK_USER` | desktop user running the kiosk (default: `$SUDO_USER`, else `pi`) | no | `pi` |
+| `--kyocera-ip`, `--canon-ip` | printer addresses | no | `192.168.1.101` |
+| `--skip-kiosk`, `--skip-printers`, `--skip-pairing` | skip a stage | no | |
+| `--allow-insecure` | pair over plain http (LAN test only) | no | |
+| `PRINTBAR_RELEASE_BASE_URL` | stored in `update.env` for updates | no | `https://releases.example.com/printbar` |
+
+### Updater (`upgrade.sh` / `printbar update`)
+
+`PRINTBAR_RELEASE_BASE_URL` (required, no default; or `--base-url`), `PRINTBAR_DRAIN_WAIT_SECONDS`
+(default 900), `PRINTBAR_ALLOW_INSECURE_UPDATE=1` (LAN test only).
+
+## CLI (`/usr/local/bin/printbar`)
+
+`status [--json]`, `diagnose [--raw]`, `printers [--json|--raw]`, `restart`, `logs [agent|kiosk|cups|update|install] [-f] [-n N]`,
+`update`, `repair [--requeue-parked]`, `test-print`, `pair CODE --server URL`, `version`.
+
+## Updating and rolling back
 
 ```bash
-sudo bash install.sh
+sudo printbar update --check          # compare installed and latest
+sudo printbar update                  # latest;  --version 4.3.0 for a specific one
+sudo printbar update --local-tarball ./printbar-pi-4.3.0.tar.gz --sha256 <hex>   # offline
 ```
 
-The installer will:
-1. Install system packages (`cups`, `python3-venv`, `libcups2-dev`, `chromium-browser`, etc.).
-2. Create dedicated `printbar` system user and group.
-3. Set up the virtual environment in `/opt/printbar/venv`.
-4. Deploy code to `/opt/printbar/agent/`.
-5. Create configuration template at `/etc/printbar/printbar.env`.
-6. Configure sudoers permissions in `/etc/sudoers.d/printbar`.
-7. Install and enable systemd units (`printbar-agent.service` and `printbar-kiosk.service`).
+Sequence: download, **SHA-256 verify (mismatch aborts)**, archive safety check, build the new venv
+beside the running one, back up config and SQLite, **drain** (stop claiming; wait for the active job,
+abandon the update untouched if it does not finish), stop the agent (outbox flushed), migrate the
+database, flip `current`, re-render units, start, **health check**. Any failure rolls back to the
+previous release automatically; the database is restored only if the migration itself failed.
+Credentials and unacknowledged outbox events are never deleted. `SHA256SUMS` from the same host proves
+integrity, not authenticity: use HTTPS and a host you control.
 
-## Network Printer Setup
+Build a release (maintainers): `release/build-release.sh` creates `printbar-pi-<ver>.tar.gz`,
+`SHA256SUMS` and `LATEST` in `release/out/`. Bump `VERSION` first.
 
-Run the interactive printer configuration wizard:
+## Print safety rules (agent)
 
-```bash
-sudo bash configure-printers.sh
-```
-Input the reserved static IPs for the Kyocera PA3500x and Canon GX6170. The wizard configures driverless IPP Everywhere queues:
-- `printbar-kyocera` -> `ipp://<KYOCERA_IP>:631/ipp/print`
-- `printbar-canon` -> `ipp://<CANON_IP>:631/ipp/print`
+- Progress is reported only from measured CUPS/IPP counters; no invented percentages. Completion
+  needs the CUPS job to reach `completed`. CUPS impression counters count pages sent through the
+  filter, not paper physically ejected (documented limit).
+- B&W goes to Kyocera, colour to Canon. B&W may fall back to Canon only **before** printing started.
+  An uncertain or partly printed job is never resubmitted: it goes to manual review.
+- Failures before any print command was accepted use the pre-print refund contract below.
+- Printer status uses lpstat, IPP (ipptool or raw), TCP 631/9100 and lsusb. A queue that exists is not
+  "ready". Measured paper and estimated paper are reported separately.
 
-## Diagnostics & Verification
+### Pre-print failure event (auto-refund contract)
 
-Run the comprehensive system diagnostic tool:
+`POST /api/device/jobs/{orderId}?action=fail` with `manualReview:false`, `pagesPrinted:0`,
+`reason:"PRE_PRINT_FAILURE:<code>: <detail>"`, `failureStage:"pre_print"`, `failureCode:<code>` and
+`attemptId` only when it is a real backend attempt (never an `ATT-LOC-` id). Codes: `invalid_settings`,
+`printers_unavailable`, `printer_unavailable`, `download_failed`, `attempt_unavailable`,
+`submit_rejected`. The reason never contains "uncertain" or "manual_review". The backend's existing
+fail handler already refunds this case; the extra fields are optional.
 
-```bash
-sudo bash doctor.sh
-```
+## Real-Pi verification checklist (all UNVERIFIED until done)
 
-Checks:
-- [x] Raspberry Pi Hardware & Thermal State
-- [x] Internet & Cloud API Connectivity
-- [x] Ethernet reachability for both printer IPs (Ports 631 and 9100)
-- [x] CUPS Daemon & Queue Readiness
-- [x] Agent Python Environment & Code Compilation
-- [x] Security Configuration & Nonce Storage
-- [x] Kiosk Display Browser Daemon
+1. `sudo ./install.sh ...` completes on a clean Bookworm image; re-run it: no errors, same credentials.
+2. `printbar status` shows agent active, version, both printers with a state (not just "queue exists").
+3. Unplug a printer: state becomes offline/unavailable within about 2 minutes; agent stays running.
+4. Open the Canon paper tray / remove paper: `paper-out`/`low-paper` appears, or "unknown" if the
+   printer does not report trays (then only the estimate is shown).
+5. Print a multi-page job: dashboard progress follows `job-impressions-completed`; check what these
+   printers actually report with `printbar printers --raw`.
+6. Cancel a job mid-print from the dashboard; stop the agent mid-print (`systemctl stop`): job is
+   flagged, CUPS job cancelled, no duplicate print after restart.
+7. Pull the network cable during a print; plug back: outbox drains, no duplicate completion.
+8. Power-cycle the Pi mid-print: on boot, leftover `/run/printbar/jobs` is empty, job goes to manual review.
+9. Kill Chromium (`pkill chromium`): kiosk returns within about 15 s. Reboot: kiosk returns by itself
+   (needs desktop autologin: `raspi-config` B4).
+10. `sudo -u printbar systemctl restart cups` works (polkit rule); dashboard "restart print service" works.
+11. `sudo printbar update` to a newer test release; then a deliberately broken release must roll back.
+12. Check the double N-up question: print a 2-up job and compare page count and orientation.
+13. `systemctl show printbar-agent -p WatchdogUSec`; freeze the main loop in a test and confirm restart.
 
-## Upgrades & Maintenance
+## Tests
 
-To deploy an updated agent version without disrupting production credentials:
-
-```bash
-sudo bash upgrade.sh
-```
-
-To view live service logs:
-
-```bash
-sudo journalctl -u printbar-agent -f
-```
-
+Install dev dependencies (`pip install -r requirements-dev.txt`) and run `pytest tests`. The stdlib-only
+suites run without pytest: `python -m unittest tests.test_hardening tests.test_scripts tests.test_pair`.
+`tests/test_scripts.py` runs the real shell scripts with bash (SHA mismatch, missing URL,
+unsafe archive, syntax). Systemd, CUPS and hardware paths are not covered by tests.

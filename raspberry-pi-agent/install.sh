@@ -1,452 +1,395 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# PrintBar Raspberry Pi Production Installer v3.1
-# Target: Raspberry Pi OS 64-bit (Debian Bookworm/Bullseye)
-# Installs to /opt/printbar/agent, config at /etc/printbar/printbar.env
-# Hardened: No 'pi' assumptions, no remote CUPS admin, no --no-sandbox.
+# PrintBar Raspberry Pi installer. Idempotent: safe to re-run on a working install.
+#
+#   sudo ./install.sh --server https://YOUR-PRINTBAR-HOST --pairing-code ABCD-EFGH-JKLM [options]
+#
+# Run it from an extracted release tarball (or the raspberry-pi-agent/ source directory).
+#
+# Options
+#   --server URL            PrintBar backend URL (or env PRINTBAR_SERVER_URL). No default.
+#   --pairing-code CODE     Admin-issued single-use pairing code (or env PRINTBAR_PAIRING_CODE;
+#                           prompted for on a terminal if absent). Not needed if already paired.
+#   --kiosk-user USER       Desktop user that runs the kiosk browser (default: $SUDO_USER or "pi").
+#   --kyocera-ip IP         Kyocera (B&W) printer address (else discovered; warns if not found).
+#   --canon-ip IP           Canon (colour) printer address (else discovered; warns if not found).
+#   --skip-kiosk            Do not install the kiosk browser unit.
+#   --skip-pairing          Install without pairing (agent starts DEGRADED until `printbar pair`).
+#   --skip-printers         Do not touch CUPS queues.
+#   --allow-insecure        Allow pairing over plain http (LAN test only).
+#   --units-only            Re-render and reload the systemd units only (used by `printbar repair`).
+#   -y, --yes               Never prompt.
+#   -h, --help              This text.
+#
+# Hardware-dependent steps (CUPS queues, USB/network printers, raspi-config autologin, Chromium on the
+# Pi desktop) are UNVERIFIED until run on a real Pi: see "Real-Pi verification checklist" in README.md.
 # ==============================================================================
 set -euo pipefail
 
-PRINTBAR_VERSION="3.1.0"
-INSTALL_PREFIX="/opt/printbar"
-AGENT_DIR="${INSTALL_PREFIX}/agent"
-VENV_DIR="${INSTALL_PREFIX}/venv"
-CONFIG_DIR="/etc/printbar"
-CONFIG_FILE="${CONFIG_DIR}/printbar.env"
-DATA_DIR="/var/lib/printbar"
-JOBS_DIR="${DATA_DIR}/jobs"
-LOG_DIR="/var/log/printbar"
-SERVICE_USER="printbar"
-SUDOERS_FILE="/etc/sudoers.d/printbar"
-SYSTEMD_DIR="/etc/systemd/system"
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/common.sh
+source "${SELF_DIR}/lib/common.sh"
 
-RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC='\033[0m'
-pass() { echo -e "${GREEN}[PASS]${NC} $1"; }
-warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
-fail() { echo -e "${RED}[FAIL]${NC} $1"; }
-info() { echo -e "${BLUE}[INFO]${NC} $1"; }
+SERVER_URL="${PRINTBAR_SERVER_URL:-}"
+PAIRING_CODE="${PRINTBAR_PAIRING_CODE:-}"
+KIOSK_USER_ARG="${KIOSK_USER:-}"
+K_IP="${KYOCERA_IP:-}"; C_IP="${CANON_IP:-}"
+SKIP_KIOSK=0; SKIP_PAIRING=0; SKIP_PRINTERS=0; ALLOW_INSECURE=0; UNITS_ONLY=0; ASSUME_YES=0
 
-echo ""
-echo "============================================================"
-echo "   PrintBar Kiosk Installer v${PRINTBAR_VERSION}"
-echo "   Target: PB-K01 — SGU Food Court"
-echo "============================================================"
-echo ""
+usage() { sed -n '2,29p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
-# 1. Root check
-if [[ $EUID -ne 0 ]]; then
-    fail "This installer must be run as root: sudo bash install.sh"
-    exit 1
-fi
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --server)         shift; SERVER_URL="${1:-}" ;;
+        --pairing-code)   shift; PAIRING_CODE="${1:-}" ;;
+        --kiosk-user)     shift; KIOSK_USER_ARG="${1:-}" ;;
+        --kyocera-ip)     shift; K_IP="${1:-}" ;;
+        --canon-ip)       shift; C_IP="${1:-}" ;;
+        --skip-kiosk)     SKIP_KIOSK=1 ;;
+        --skip-pairing)   SKIP_PAIRING=1 ;;
+        --skip-printers)  SKIP_PRINTERS=1 ;;
+        --allow-insecure) ALLOW_INSECURE=1 ;;
+        --units-only)     UNITS_ONLY=1 ;;
+        -y|--yes)         ASSUME_YES=1 ;;
+        -h|--help)        usage; exit 0 ;;
+        *) die "unknown option: $1 (see --help)" ;;
+    esac
+    shift
+done
 
-# 2. Hardware check
-if grep -qi "raspberry pi" /proc/device-tree/model 2>/dev/null; then
-    pass "Running on Raspberry Pi hardware"
-else
-    warn "Not detected as Raspberry Pi — proceeding in generic Linux mode"
-fi
+VERSION_STR="$(release_version "${SELF_DIR}")"
+valid_version "${VERSION_STR}" || die "VERSION file missing or malformed in ${SELF_DIR} (expected X.Y.Z): incomplete release"
 
-# 3. Detect actual desktop kiosk user (never assume 'pi')
-DETECTED_USER="${KIOSK_USER:-${SUDO_USER:-}}"
-if [[ -z "${DETECTED_USER}" || "${DETECTED_USER}" == "root" ]]; then
-    # Find first regular user with UID >= 1000
-    DETECTED_USER=$(awk -F: '$3 >= 1000 && $3 < 60000 {print $1; exit}' /etc/passwd || echo "")
-fi
-if [[ -z "${DETECTED_USER}" ]]; then
-    fail "Could not determine local non-root desktop user. Specify with: KIOSK_USER=username sudo bash install.sh"
-    exit 1
-fi
-USER_HOME=$(getent passwd "${DETECTED_USER}" | cut -d: -f6)
-info "Target display/desktop user: ${DETECTED_USER} (Home: ${USER_HOME})"
+# --- rendering helpers (also used by --units-only) ------------------------------
 
-# 4. System packages installation
-info "[1/8] Installing system dependencies..."
-apt-get update -qq
-apt-get install -y --no-install-recommends \
-    cups cups-client cups-bsd libcups2-dev \
-    python3 python3-pip python3-venv python3-dev \
-    python3-psutil \
-    unclutter curl git jq \
-    openssl
+render_template() {  # render_template SRC DEST AGENT_DIR
+    local src="$1" dest="$2" agent_dir="$3" tmp
+    tmp="$(mktemp "${dest}.XXXXXX")"
+    sed \
+        -e "s|@SERVICE_USER@|${PB_SERVICE_USER}|g" \
+        -e "s|@AGENT_DIR@|${agent_dir}|g" \
+        -e "s|@DATA_DIR@|${PB_DATA_DIR}|g" \
+        -e "s|@LOG_DIR@|${PB_LOG_DIR}|g" \
+        -e "s|@KIOSK_USER@|${KIOSK_USER_RESOLVED:-pi}|g" \
+        -e "s|@KIOSK_HOME@|${KIOSK_HOME_RESOLVED:-/home/pi}|g" \
+        -e "s|@KIOSK_UID@|${KIOSK_UID_RESOLVED:-1000}|g" \
+        "${src}" > "${tmp}"
+    chmod 0644 "${tmp}"
+    mv -f "${tmp}" "${dest}"
+}
 
-# Locate Chromium executable
-CHROMIUM_BIN=$(command -v chromium-browser 2>/dev/null || command -v chromium 2>/dev/null || command -v google-chrome 2>/dev/null || echo "")
-if [[ -z "${CHROMIUM_BIN}" ]]; then
-    info "Installing chromium..."
-    apt-get install -y chromium-browser 2>/dev/null || apt-get install -y chromium 2>/dev/null || true
-    CHROMIUM_BIN=$(command -v chromium-browser 2>/dev/null || command -v chromium 2>/dev/null || echo "")
-fi
-
-if [[ -n "${CHROMIUM_BIN}" ]]; then
-    pass "Chromium binary found: ${CHROMIUM_BIN}"
-else
-    warn "Chromium not found. Kiosk browser service will require manual package installation."
-fi
-
-# 5. Service user setup
-info "[2/8] Creating service user '${SERVICE_USER}'..."
-if id "${SERVICE_USER}" &>/dev/null; then
-    pass "User '${SERVICE_USER}' exists"
-else
-    useradd -r -s /sbin/nologin -d "${DATA_DIR}" "${SERVICE_USER}"
-    pass "Service user '${SERVICE_USER}' created"
-fi
-
-# 6. Install agent code
-info "[3/8] Deploying agent source to ${AGENT_DIR}..."
-mkdir -p "${AGENT_DIR}"
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cp -f "${SCRIPT_DIR}/agent.py"           "${AGENT_DIR}/"
-cp -f "${SCRIPT_DIR}/config.py"          "${AGENT_DIR}/"
-cp -f "${SCRIPT_DIR}/auth.py"            "${AGENT_DIR}/"
-cp -f "${SCRIPT_DIR}/db.py"              "${AGENT_DIR}/"
-cp -f "${SCRIPT_DIR}/cups_manager.py"    "${AGENT_DIR}/"
-cp -f "${SCRIPT_DIR}/printer_monitor.py" "${AGENT_DIR}/"
-cp -f "${SCRIPT_DIR}/requirements.txt"   "${AGENT_DIR}/"
-chown -R root:root "${AGENT_DIR}"
-chmod 755 "${AGENT_DIR}"
-chmod 644 "${AGENT_DIR}"/*.py "${AGENT_DIR}/requirements.txt"
-pass "Agent code deployed"
-
-# 7. Python virtual environment
-info "[4/8] Configuring Python environment..."
-if [[ ! -f "${VENV_DIR}/bin/python" ]]; then
-    python3 -m venv "${VENV_DIR}"
-fi
-"${VENV_DIR}/bin/pip" install --upgrade pip --quiet
-"${VENV_DIR}/bin/pip" install -r "${AGENT_DIR}/requirements.txt" --quiet
-pass "Python environment ready"
-
-# 8. Data directories
-info "[5/8] Initialising data directories & database schema..."
-mkdir -p "${DATA_DIR}" "${JOBS_DIR}" "${LOG_DIR}"
-chown -R "${SERVICE_USER}:${SERVICE_USER}" "${DATA_DIR}" "${LOG_DIR}"
-chmod 750 "${DATA_DIR}" "${LOG_DIR}"
-chmod 700 "${JOBS_DIR}"
-
-# Run database migrations to ensure local SQLite schema is at latest version
-info "Applying local database schema migrations..."
-PYTHONPATH="${AGENT_DIR}" "${VENV_DIR}/bin/python" -c "import db; db.init_db()"
-chown -R "${SERVICE_USER}:${SERVICE_USER}" "${DATA_DIR}"
-pass "Data directories and SQLite database initialized"
-
-# 9. Configuration file
-info "[6/8] Checking configuration..."
-mkdir -p "${CONFIG_DIR}"
-chmod 750 "${CONFIG_DIR}"
-
-if [[ -f "${CONFIG_FILE}" ]]; then
-    pass "Existing configuration preserved at ${CONFIG_FILE} (secrets untouched)"
-else
-    # Resolve secret from environment or local .env if available
-    TARGET_CLOUD_URL="${CLOUD_API_URL:-https://printbarproduction-production.up.railway.app}"
-    TARGET_SECRET="${DEVICE_AUTH_SECRET:-${PRINTBAR_DEVICE_SECRET:-}}"
-
-    if [[ -z "${TARGET_SECRET}" && -f "${SCRIPT_DIR}/.env" ]]; then
-        TARGET_SECRET=$(grep -E '^(DEVICE_AUTH_SECRET|PRINTBAR_DEVICE_SECRET)=' "${SCRIPT_DIR}/.env" | head -n1 | cut -d= -f2- | tr -d '"'\''')
-    fi
-
-    if [[ -z "${TARGET_SECRET}" ]]; then
-        warn "No existing DEVICE_AUTH_SECRET provided in environment. Generating placeholder key."
-        TARGET_SECRET=$(openssl rand -hex 32)
-        warn "ATTENTION: You MUST configure matching DEVICE_AUTH_SECRET in Railway and ${CONFIG_FILE} before production usage!"
+resolve_kiosk_user() {
+    KIOSK_USER_RESOLVED="${KIOSK_USER_ARG:-$(env_get "${PB_KIOSK_ENV_FILE}" KIOSK_USER)}"
+    [[ -n "${KIOSK_USER_RESOLVED}" ]] || KIOSK_USER_RESOLVED="${SUDO_USER:-}"
+    [[ -n "${KIOSK_USER_RESOLVED}" && "${KIOSK_USER_RESOLVED}" != "root" ]] || KIOSK_USER_RESOLVED="pi"
+    if id "${KIOSK_USER_RESOLVED}" >/dev/null 2>&1; then
+        KIOSK_UID_RESOLVED="$(id -u "${KIOSK_USER_RESOLVED}")"
+        KIOSK_HOME_RESOLVED="$(getent passwd "${KIOSK_USER_RESOLVED}" | cut -d: -f6)"
     else
-        pass "Using registered device secret from provisioning environment"
+        KIOSK_UID_RESOLVED=1000; KIOSK_HOME_RESOLVED="/home/${KIOSK_USER_RESOLVED}"
     fi
+}
 
-    cat > "${CONFIG_FILE}" <<EOF
-# PrintBar Agent Production Configuration
-# Installed on $(date -Iseconds)
+install_units() {
+    local agent_dir="${PB_CURRENT}"
+    # --units-only from a source checkout (no /opt/printbar yet) renders against this directory.
+    [[ -e "${PB_CURRENT}" ]] || agent_dir="${SELF_DIR}"
+    render_template "${SELF_DIR}/printbar-agent.service" "${PB_SYSTEMD_DIR}/printbar-agent.service" "${agent_dir}"
+    if [[ ${SKIP_KIOSK} -eq 0 ]]; then
+        resolve_kiosk_user
+        render_template "${SELF_DIR}/printbar-kiosk.service" "${PB_SYSTEMD_DIR}/printbar-kiosk.service" "${agent_dir}"
+    fi
+    systemctl daemon-reload
+    pass "systemd units rendered"
+}
 
-CLOUD_API_URL=${TARGET_CLOUD_URL}
-DEVICE_ID=PB-K01
-DEVICE_AUTH_SECRET=${TARGET_SECRET}
-
-KYOCERA_IP=
-CANON_IP=
-
-KYOCERA_QUEUE=printbar-kyocera
-CANON_QUEUE=printbar-canon
-KYOCERA_PORT=9100
-CANON_PORT=9100
-
-POLL_INTERVAL_SECONDS=3
-HEARTBEAT_INTERVAL_SECONDS=30
-COMMAND_POLL_INTERVAL=10
-PRODUCTION_MODE=true
-LOG_LEVEL=INFO
-
-DOCUMENT_STORAGE_DIR=${JOBS_DIR}
-LOCAL_DATA_DIR=${DATA_DIR}
-KIOSK_URL=${TARGET_CLOUD_URL}/kiosk
-EOF
-    chmod 640 "${CONFIG_FILE}"
-    chown root:"${SERVICE_USER}" "${CONFIG_FILE}"
-    pass "Created configuration at ${CONFIG_FILE}"
+if [[ ${UNITS_ONLY} -eq 1 ]]; then
+    require_root "$@"
+    [[ -e "${PB_SYSTEMD_DIR}/printbar-kiosk.service" ]] || SKIP_KIOSK=1
+    install_units
+    exit 0
 fi
 
-# 10. Minimal Sudoers (No unnecessary lpadmin privileges)
-info "[7/8] Securing sudoers privileges..."
-cat > "${SUDOERS_FILE}" <<'EOF'
-# PrintBar minimal hardware agent permissions (Principle of Least Privilege)
-printbar ALL=(ALL) NOPASSWD: /usr/bin/systemctl restart cups
-printbar ALL=(ALL) NOPASSWD: /usr/sbin/cupsenable
-printbar ALL=(ALL) NOPASSWD: /usr/bin/lpstat
-printbar ALL=(ALL) NOPASSWD: /usr/bin/lp
-printbar ALL=(ALL) NOPASSWD: /usr/bin/cancel
-EOF
-chmod 440 "${SUDOERS_FILE}"
-visudo -c -f "${SUDOERS_FILE}" || { fail "Sudoers syntax check failed"; exit 1; }
-pass "Minimal sudoers established"
+require_root "$@"
 
-# 10. Kiosk Launcher Script
-info "[7/8] Generating kiosk startup script..."
-cat > "${AGENT_DIR}/start-kiosk.sh" <<'EOF'
+# --- logging: everything goes to the install log too ------------------------------
+mkdir -p "${PB_LOG_DIR}"
+INSTALL_LOG="${PB_LOG_DIR}/install.log"
+exec > >(tee -a "${INSTALL_LOG}") 2>&1
+info "PrintBar installer ${VERSION_STR} (log: ${INSTALL_LOG})"
+
+# --- 0. preflight: decide everything that can fail EARLY, before changing the system --------
+command -v apt-get >/dev/null 2>&1 || die "apt-get not found: this installer supports Raspberry Pi OS / Debian only"
+command -v systemctl >/dev/null 2>&1 || die "systemd not found"
+
+ALREADY_PAIRED=0
+if [[ -n "$(env_get "${PB_ENV_FILE}" DEVICE_AUTH_SECRET)" && "$(env_get "${PB_ENV_FILE}" PRINTBAR_AUTH_VERSION)" == "2" ]]; then
+    ALREADY_PAIRED=1
+fi
+
+if [[ -z "${SERVER_URL}" ]]; then
+    SERVER_URL="$(env_get "${PB_ENV_FILE}" CLOUD_API_URL)"
+fi
+
+NEED_PAIRING=0
+if [[ ${ALREADY_PAIRED} -eq 0 && ${SKIP_PAIRING} -eq 0 ]]; then
+    NEED_PAIRING=1
+    [[ -n "${SERVER_URL}" ]] || die "No backend URL. Pass --server https://YOUR-PRINTBAR-HOST or set PRINTBAR_SERVER_URL (there is deliberately no default)."
+    if [[ -z "${PAIRING_CODE}" ]]; then
+        if [[ -t 0 && ${ASSUME_YES} -eq 0 ]]; then
+            read -r -s -p "Pairing code (issued by an admin in the PrintBar dashboard): " PAIRING_CODE
+            echo
+        fi
+    fi
+    [[ -n "${PAIRING_CODE}" ]] || die "No pairing code. Ask an admin to issue one, then pass --pairing-code CODE or set PRINTBAR_PAIRING_CODE. (Use --skip-pairing to install now and run 'sudo printbar pair CODE --server URL' later.)"
+fi
+[[ ${ALREADY_PAIRED} -eq 1 ]] && info "Device already paired: keeping existing credentials (no re-pair)."
+[[ ${SKIP_PAIRING} -eq 1 && ${ALREADY_PAIRED} -eq 0 ]] && warn "Skipping pairing: the agent will run DEGRADED (no cloud calls) until you run: sudo printbar pair CODE --server URL"
+
+resolve_kiosk_user
+if [[ ${SKIP_KIOSK} -eq 0 ]] && ! id "${KIOSK_USER_RESOLVED}" >/dev/null 2>&1; then
+    die "Kiosk user '${KIOSK_USER_RESOLVED}' does not exist. Pass --kiosk-user USER (the desktop login user) or --skip-kiosk."
+fi
+
+# --- 1. packages ----------------------------------------------------------------------------------
+info "Installing system packages (apt)..."
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -y
+PKGS=(python3 python3-venv python3-pip python3-cups cups cups-client cups-ipp-utils cups-filters
+      usbutils avahi-daemon curl ca-certificates sqlite3 polkitd)
+# polkitd is named policykit-1 on older releases: install whichever exists.
+if ! apt-cache show polkitd >/dev/null 2>&1; then
+    PKGS=("${PKGS[@]/polkitd/policykit-1}")
+fi
+if [[ ${SKIP_KIOSK} -eq 0 ]]; then
+    PKGS+=(unclutter)
+    if apt-cache show chromium >/dev/null 2>&1; then PKGS+=(chromium); else PKGS+=(chromium-browser); fi
+fi
+apt-get install -y --no-install-recommends "${PKGS[@]}"
+pass "packages installed"
+
+# --- 2. service user, directories, permissions --------------------------------------------------
+if ! id "${PB_SERVICE_USER}" >/dev/null 2>&1; then
+    useradd --system --home-dir "${PB_DATA_DIR}" --shell /usr/sbin/nologin "${PB_SERVICE_USER}"
+fi
+# lp group: submit/cancel jobs and read CUPS state.
+usermod -aG lp "${PB_SERVICE_USER}"
+getent group lpadmin >/dev/null 2>&1 && usermod -aG lpadmin "${PB_SERVICE_USER}"
+
+install -d -m 0755 -o root -g root "${PB_PREFIX}" "${PB_RELEASES}"
+install -d -m 0755 -o root -g root "${PB_CONFIG_DIR}"
+install -d -m 0750 -o "${PB_SERVICE_USER}" -g "${PB_SERVICE_USER}" "${PB_DATA_DIR}"
+install -d -m 0750 -o "${PB_SERVICE_USER}" -g "${PB_SERVICE_USER}" "${PB_LOG_DIR}"
+install -d -m 0700 -o root -g root "${PB_BACKUP_DIR}"
+pass "user and directories ready"
+
+# --- 3. release: copy, venv, dependencies, import check ----------------------------------------
+REL_DIR="${PB_RELEASES}/${VERSION_STR}"
+RESOLVED_SELF="$(readlink -f "${SELF_DIR}")"
+RESOLVED_REL="$(readlink -f "${REL_DIR}" 2>/dev/null || echo "${REL_DIR}")"
+if [[ "${RESOLVED_SELF}" != "${RESOLVED_REL}" ]]; then
+    info "Copying agent ${VERSION_STR} to ${REL_DIR}"
+    STAGE="${REL_DIR}.staging.$$"
+    rm -rf "${STAGE}"
+    mkdir -p "${STAGE}"
+    # Copy only runtime files: never tests, local data, caches, virtualenvs, or env files.
+    ( cd "${SELF_DIR}" && tar --exclude='./tests' --exclude='./data' --exclude='./venv' \
+          --exclude='__pycache__' --exclude='*.pyc' --exclude='./.env' --exclude='./.pytest_cache' \
+          --exclude='./release/out' -cf - . ) | tar -xf - -C "${STAGE}"
+    # Keep an existing venv of the same version (re-run) to avoid a pointless rebuild.
+    if [[ -d "${REL_DIR}/venv" ]]; then mv "${REL_DIR}/venv" "${STAGE}/venv"; fi
+    rm -rf "${REL_DIR}.old" 2>/dev/null || true
+    [[ -e "${REL_DIR}" ]] && mv "${REL_DIR}" "${REL_DIR}.old"
+    mv "${STAGE}" "${REL_DIR}"
+    rm -rf "${REL_DIR}.old"
+fi
+chown -R root:root "${REL_DIR}"
+find "${REL_DIR}" -type d -exec chmod 0755 {} +
+find "${REL_DIR}" -type f -exec chmod 0644 {} +
+find "${REL_DIR}" -type f \( -name '*.sh' -o -name 'pair.py' -o -name 'kiosk_session.py' -o -path "${REL_DIR}/bin/printbar" \) -exec chmod 0755 {} +
+
+if [[ ! -x "${REL_DIR}/venv/bin/python" ]]; then
+    info "Creating virtualenv (with system site-packages so python3-cups is visible)..."
+    python3 -m venv --system-site-packages "${REL_DIR}/venv"
+fi
+info "Installing Python dependencies..."
+"${REL_DIR}/venv/bin/pip" install --quiet --upgrade pip
+if ! "${REL_DIR}/venv/bin/pip" install --quiet -r "${REL_DIR}/requirements.txt"; then
+    warn "pip install failed (often pycups needing a compiler). Installing build dependencies and retrying..."
+    apt-get install -y --no-install-recommends libcups2-dev python3-dev gcc
+    "${REL_DIR}/venv/bin/pip" install --quiet -r "${REL_DIR}/requirements.txt"         || die "Python dependencies could not be installed (see pip output above)."
+fi
+
+if ! "${REL_DIR}/venv/bin/python" -c "import cups" >/dev/null 2>&1; then
+    warn "'import cups' failed. Trying to build pycups from source (needs a compiler and libcups2-dev)..."
+    apt-get install -y --no-install-recommends libcups2-dev python3-dev gcc
+    "${REL_DIR}/venv/bin/pip" install --quiet "pycups>=2.0.1" \
+        || die "pycups could not be installed. Install the OS package: sudo apt-get install python3-cups"
+fi
+"${REL_DIR}/venv/bin/python" - <<'PY' || die "Dependency check failed: a required Python module cannot be imported (see message above)"
+import importlib, sys
+missing = []
+for m in ("requests", "psutil", "dotenv", "cups"):
+    try:
+        importlib.import_module(m)
+    except Exception as e:  # noqa
+        missing.append(f"{m}: {e}")
+if missing:
+    print("missing modules:\n  " + "\n  ".join(missing), file=sys.stderr)
+    sys.exit(1)
+PY
+pass "release ${VERSION_STR} installed in ${REL_DIR}"
+
+# --- 4. config files (no secrets are ever invented) --------------------------------------------
+[[ -e "${PB_ENV_FILE}" ]] || install -m 0600 -o root -g root /dev/null "${PB_ENV_FILE}"
+chmod 0600 "${PB_ENV_FILE}"; chown root:root "${PB_ENV_FILE}"
+env_set_default "${PB_ENV_FILE}" KYOCERA_QUEUE "${PB_KYOCERA_QUEUE_DEFAULT}"
+env_set_default "${PB_ENV_FILE}" CANON_QUEUE "${PB_CANON_QUEUE_DEFAULT}"
+env_set_default "${PB_ENV_FILE}" LOCAL_DATA_DIR "${PB_DATA_DIR}"
+env_set_default "${PB_ENV_FILE}" DOCUMENT_STORAGE_DIR "/run/printbar/jobs"
+# Legacy installs stored customer documents on the SD card: move them to tmpfs.
+if [[ "$(env_get "${PB_ENV_FILE}" DOCUMENT_STORAGE_DIR)" == "${PB_DATA_DIR}/jobs" ]]; then
+    env_set "${PB_ENV_FILE}" DOCUMENT_STORAGE_DIR "/run/printbar/jobs"
+    warn "DOCUMENT_STORAGE_DIR moved from ${PB_DATA_DIR}/jobs to /run/printbar/jobs (tmpfs)."
+fi
+env_set_default "${PB_ENV_FILE}" PRODUCTION_MODE "true"
+[[ -n "${SERVER_URL}" ]] && env_set "${PB_ENV_FILE}" CLOUD_API_URL "${SERVER_URL%/}"
+[[ -n "${K_IP}" ]] && env_set "${PB_ENV_FILE}" KYOCERA_IP "${K_IP}"
+[[ -n "${C_IP}" ]] && env_set "${PB_ENV_FILE}" CANON_IP "${C_IP}"
+
+# kiosk.env is readable by the kiosk user and holds NO secret.
+[[ -e "${PB_KIOSK_ENV_FILE}" ]] || install -m 0644 -o root -g root /dev/null "${PB_KIOSK_ENV_FILE}"
+chmod 0644 "${PB_KIOSK_ENV_FILE}"
+env_set "${PB_KIOSK_ENV_FILE}" KIOSK_USER "${KIOSK_USER_RESOLVED}"
+# update.env: where `printbar update` fetches releases. Never defaulted to a real-looking URL.
+[[ -e "${PB_UPDATE_ENV_FILE}" ]] || install -m 0600 -o root -g root /dev/null "${PB_UPDATE_ENV_FILE}"
+chmod 0600 "${PB_UPDATE_ENV_FILE}"
+if [[ -n "${PRINTBAR_RELEASE_BASE_URL:-}" ]]; then env_set "${PB_UPDATE_ENV_FILE}" PRINTBAR_RELEASE_BASE_URL "${PRINTBAR_RELEASE_BASE_URL}"; fi
+pass "config files ready (${PB_ENV_FILE} is 0600 root:root)"
+
+# --- 5. activate release (atomic), database init ---------------------------------------------------
+OLD_TARGET=""
+[[ -L "${PB_CURRENT}" ]] && OLD_TARGET="$(readlink -f "${PB_CURRENT}")"
+if [[ -n "${OLD_TARGET}" && "${OLD_TARGET}" != "$(readlink -f "${REL_DIR}")" ]]; then
+    set_symlink "${OLD_TARGET}" "${PB_PREVIOUS}"
+fi
+set_symlink "${REL_DIR}" "${PB_CURRENT}"
+
+info "Initialising / migrating the local database..."
+pb_python_user -c "import db; db.init_db(); print('db schema ok')" \
+    || die "Database initialisation failed (see message above)"
+
+# Install the CLI (launcher falls back to the previous release if current is broken).
+cat > /usr/local/bin/printbar <<'LAUNCHER'
 #!/usr/bin/env bash
-# PrintBar Dynamic Display & Session Launcher
-set -euo pipefail
+for d in /opt/printbar/current /opt/printbar/previous; do
+    if [[ -x "$d/bin/printbar" ]]; then exec "$d/bin/printbar" "$@"; fi
+done
+echo "printbar: no usable release under /opt/printbar (re-run install.sh)" >&2
+exit 1
+LAUNCHER
+chmod 0755 /usr/local/bin/printbar
+pass "CLI installed: /usr/local/bin/printbar"
 
-CONFIG_FILE="/etc/printbar/printbar.env"
-if [[ ! -f "${CONFIG_FILE}" ]]; then
-    echo "[FAIL] Missing configuration file ${CONFIG_FILE}. Kiosk blocked." >&2
-    exit 1
+# --- 6. pairing (fail clearly) ---------------------------------------------------------------------
+if [[ ${NEED_PAIRING} -eq 1 ]]; then
+    info "Pairing this device with ${SERVER_URL} ..."
+    PAIR_ARGS=(--server "${SERVER_URL}" --env-file "${PB_ENV_FILE}")
+    [[ ${ALLOW_INSECURE} -eq 1 ]] && PAIR_ARGS+=(--allow-insecure)
+    PAIR_TMP="$(mktemp -d)"
+    set +e
+    # The code is passed through the environment-free argv of a short-lived child; it is single use.
+    PYTHONPATH="${PB_CURRENT}" LOCAL_DATA_DIR="${PAIR_TMP}" DOCUMENT_STORAGE_DIR="${PAIR_TMP}/jobs" \
+        "${PB_CURRENT}/venv/bin/python" "${PB_CURRENT}/pair.py" "${PAIR_ARGS[@]}" --code "${PAIRING_CODE}"
+    PAIR_RC=$?
+    set -e
+    rm -rf "${PAIR_TMP}"
+    PAIRING_CODE=""
+    case "${PAIR_RC}" in
+        0) pass "paired: credentials saved to ${PB_ENV_FILE} (0600)" ;;
+        2) die "Pairing was REFUSED by the server (wrong, expired or already used code). Ask an admin for a new code and re-run this installer." ;;
+        3) die "The credential was saved but the authenticated test call failed (server unreachable or clock skew?). Fix connectivity, then run: sudo printbar repair" ;;
+        *) die "Pairing failed (exit ${PAIR_RC}): check the URL, network and the message above, then re-run." ;;
+    esac
 fi
+chmod 0600 "${PB_ENV_FILE}"; chown root:root "${PB_ENV_FILE}"
 
-set -a
-source "${CONFIG_FILE}"
-set +a
-
-# 1. Validate device credentials
-SECRET_VAL="${DEVICE_AUTH_SECRET:-}"
-if [[ -z "${SECRET_VAL}" || "${SECRET_VAL}" == *"placeholder"* || ${#SECRET_VAL} -lt 16 ]]; then
-    echo "[FAIL] Missing or invalid DEVICE_AUTH_SECRET in ${CONFIG_FILE}. Kiosk blocked." >&2
-    exit 1
-fi
-
-# 2. Validate CUPS service & queues
-if ! systemctl is-active --quiet cups 2>/dev/null; then
-    echo "[FAIL] CUPS daemon is not running. Kiosk blocked." >&2
-    exit 1
-fi
-
-if ! command -v lpstat &>/dev/null; then
-    echo "[FAIL] lpstat command missing. CUPS client not installed. Kiosk blocked." >&2
-    exit 1
-fi
-
-KYOCERA_Q="${KYOCERA_QUEUE:-printbar-kyocera}"
-CANON_Q="${CANON_QUEUE:-printbar-canon}"
-
-KYOCERA_STATUS=$(lpstat -p "${KYOCERA_Q}" 2>&1 || true)
-CANON_STATUS=$(lpstat -p "${CANON_Q}" 2>&1 || true)
-
-if echo "${KYOCERA_STATUS}" | grep -qiE "unknown destination|disabled"; then
-    echo "[FAIL] CUPS queue '${KYOCERA_Q}' is missing or disabled. Run configure-printers.sh before starting kiosk." >&2
-    exit 1
-fi
-
-if echo "${CANON_STATUS}" | grep -qiE "unknown destination|disabled"; then
-    echo "[FAIL] CUPS queue '${CANON_Q}' is missing or disabled. Run configure-printers.sh before starting kiosk." >&2
-    exit 1
-fi
-
-# 3. Dynamically detect active graphical display or wayland compositor
-if [[ -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
-    if [[ -e "/tmp/.X11-unix/X0" ]]; then
-        export DISPLAY=:0
-    elif [[ -n "$(ls /run/user/$(id -u)/wayland-* 2>/dev/null)" ]]; then
-        export WAYLAND_DISPLAY=$(basename $(ls /run/user/$(id -u)/wayland-* | head -n1))
-    else
-        echo "[FAIL] No graphical display session detected for kiosk. Kiosk blocked." >&2
-        exit 1
-    fi
-fi
-
-if [[ -f "${HOME}/.Xauthority" && -z "${XAUTHORITY:-}" ]]; then
-    export XAUTHORITY="${HOME}/.Xauthority"
-fi
-
-# 4. Validate Chromium browser executable
-CHROMIUM_BIN=$(command -v chromium-browser || command -v chromium || command -v google-chrome || echo "")
-if [[ -z "${CHROMIUM_BIN}" ]]; then
-    echo "[FAIL] Chromium executable not found. Install chromium-browser to run kiosk display." >&2
-    exit 1
-fi
-
-KIOSK_URL="${KIOSK_URL:-https://printbarproduction-production.up.railway.app/kiosk}"
-
-exec "${CHROMIUM_BIN}" \
-    --kiosk \
-    --disable-infobars \
-    --disable-session-crashed-bubble \
-    --disable-restore-session-state \
-    --disable-background-networking \
-    --noerrdialogs \
-    --check-for-update-interval=31536000 \
-    "${KIOSK_URL}"
-EOF
-chmod 755 "${AGENT_DIR}/start-kiosk.sh"
-chown root:root "${AGENT_DIR}/start-kiosk.sh"
-pass "Kiosk dynamic session launcher created"
-
-# 11. Systemd Units
-info "[8/8] Installing systemd units..."
-
-cat > "${SYSTEMD_DIR}/printbar-agent.service" <<EOF
-[Unit]
-Description=PrintBar Hardware & CUPS Daemon (PB-K01)
-After=network-online.target cups.service
-Wants=network-online.target cups.service
-Requires=cups.service
-
-[Service]
-Type=simple
-User=${SERVICE_USER}
-Group=${SERVICE_USER}
-WorkingDirectory=${AGENT_DIR}
-EnvironmentFile=${CONFIG_FILE}
-Environment=PYTHONUNBUFFERED=1
-Environment=PYTHONPATH=${AGENT_DIR}
-ExecStart=${VENV_DIR}/bin/python -u ${AGENT_DIR}/agent.py
-Restart=on-failure
-RestartSec=10
-StartLimitIntervalSec=120
-StartLimitBurst=5
-StandardOutput=journal
-StandardError=journal
-SyslogIdentifier=printbar-agent
-NoNewPrivileges=yes
-ProtectSystem=strict
-ReadWritePaths=${DATA_DIR} ${LOG_DIR}
-PrivateTmp=yes
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-cat > "${SYSTEMD_DIR}/printbar-kiosk.service" <<EOF
-[Unit]
-Description=PrintBar Kiosk Fullscreen Browser
-After=graphical.target network-online.target printbar-agent.service
-Wants=graphical.target
-
-[Service]
-Type=simple
-User=${DETECTED_USER}
-EnvironmentFile=${CONFIG_FILE}
-ExecStartPre=/bin/sleep 3
-ExecStart=${AGENT_DIR}/start-kiosk.sh
-Restart=on-failure
-RestartSec=5
-StandardOutput=journal
-StandardError=journal
-SyslogIdentifier=printbar-kiosk
-
-[Install]
-WantedBy=graphical.target
-EOF
-
-systemctl daemon-reload
-systemctl enable cups
-systemctl start cups || true
-systemctl enable printbar-agent.service
-pass "Agent daemon and CUPS service enabled"
-
-# 12. Preflight Installation Verification
-info "Running installer preflight verification..."
-PREFLIGHT_OK=true
-
-# Check 1: Config file & secret credentials
-if [[ -f "${CONFIG_FILE}" ]]; then
-    pass "Configuration file exists: ${CONFIG_FILE}"
-    SECRET_VAL=$(grep -E "^DEVICE_AUTH_SECRET=" "${CONFIG_FILE}" | cut -d= -f2- || echo "")
-    if [[ -z "${SECRET_VAL}" || "${SECRET_VAL}" == *"placeholder"* || ${#SECRET_VAL} -lt 16 ]]; then
-        warn "DEVICE_AUTH_SECRET is empty, placeholder, or too short in ${CONFIG_FILE}"
-        PREFLIGHT_OK=false
-    else
-        pass "DEVICE_AUTH_SECRET is valid and configured"
+# --- 7. CUPS and printers ---------------------------------------------------------------------------
+if [[ ${SKIP_PRINTERS} -eq 0 ]]; then
+    systemctl enable --now cups >/dev/null 2>&1 || warn "could not enable/start cups"
+    # Job files must not linger on the SD card, and the Pi must not be an open print server.
+    cupsctl PreserveJobFiles=No --no-share-printers --no-remote-admin --no-remote-any \
+        || warn "cupsctl failed: check /etc/cups/cupsd.conf manually (UNVERIFIED on this OS release)"
+    CP_ARGS=(--auto)
+    [[ -n "${K_IP}" ]] && CP_ARGS+=(--kyocera-ip "${K_IP}")
+    [[ -n "${C_IP}" ]] && CP_ARGS+=(--canon-ip "${C_IP}")
+    if ! bash "${PB_CURRENT}/configure-printers.sh" "${CP_ARGS[@]}"; then
+        warn "Printer configuration did not complete. The agent still starts; run 'sudo printbar repair' once the printers are online."
     fi
 else
-    fail "Configuration file missing: ${CONFIG_FILE}"
-    PREFLIGHT_OK=false
+    info "Skipping printer configuration (--skip-printers)"
 fi
 
-# Check 2: CUPS daemon active
-if systemctl is-active --quiet cups 2>/dev/null; then
-    pass "CUPS daemon is running"
+# The agent restarts CUPS through polkit (NoNewPrivileges blocks sudo). Remove the old sudoers rule.
+install -d -m 0755 /etc/polkit-1/rules.d
+install -m 0644 -o root -g root "${PB_CURRENT}/packaging/50-printbar-cups.rules" /etc/polkit-1/rules.d/50-printbar-cups.rules
+rm -f /etc/sudoers.d/printbar-cups /etc/sudoers.d/printbar
+
+# --- 8. logging config ------------------------------------------------------------------------------
+install -m 0644 -o root -g root "${PB_CURRENT}/packaging/printbar.logrotate" /etc/logrotate.d/printbar
+install -d -m 0755 /etc/systemd/journald.conf.d
+install -m 0644 -o root -g root "${PB_CURRENT}/packaging/journald-printbar.conf" /etc/systemd/journald.conf.d/printbar.conf
+systemctl restart systemd-journald >/dev/null 2>&1 || true
+
+# --- 9. systemd units, start agent -----------------------------------------------------------------------
+install_units
+systemctl enable printbar-agent.service >/dev/null
+START_TS="$(date +%s)"
+systemctl restart printbar-agent.service
+info "Waiting for the agent to report healthy (up to 90 s)..."
+HEALTHY=0
+for _ in $(seq 1 45); do
+    if systemctl is-active --quiet printbar-agent.service \
+       && [[ "$(state_field version)" == "${VERSION_STR}" ]]; then
+        ts="$(state_field ts)"; ts="${ts%.*}"
+        if [[ "${ts}" =~ ^[0-9]+$ && ${ts} -ge ${START_TS} ]]; then HEALTHY=1; break; fi
+    fi
+    sleep 2
+done
+if [[ ${HEALTHY} -eq 1 ]]; then
+    pass "agent ${VERSION_STR} is running"
+    [[ "$(state_field degraded)" == "True" || "$(state_field degraded)" == "true" ]] && warn "agent is DEGRADED (see: printbar status). Usually: not paired, or weak secret."
 else
-    warn "CUPS daemon is not currently active"
-    PREFLIGHT_OK=false
+    fail "agent did not become healthy. Last log lines:"
+    journalctl -u printbar-agent -n 25 --no-pager || true
+    die "Installation incomplete. Fix the error above, then re-run this installer (it is safe to re-run)."
 fi
 
-# Check 3: CUPS queues exist and are enabled
-KYOCERA_STATUS=$(lpstat -p printbar-kyocera 2>&1 || true)
-CANON_STATUS=$(lpstat -p printbar-canon 2>&1 || true)
-if echo "${KYOCERA_STATUS}" | grep -q "printbar-kyocera" && ! echo "${KYOCERA_STATUS}" | grep -qi "disabled"; then
-    pass "CUPS queue printbar-kyocera is registered and enabled"
+# --- 10. kiosk -----------------------------------------------------------------------------------------------
+if [[ ${SKIP_KIOSK} -eq 0 ]]; then
+    install -d -m 0755 /etc/chromium/policies/managed
+    install -m 0644 -o root -g root "${PB_CURRENT}/packaging/chromium-policy-printbar.json" /etc/chromium/policies/managed/printbar.json
+    # Snap/other layouts read /etc/chromium-browser/policies too: link, never fail on it.
+    if [[ -d /etc/chromium-browser ]]; then
+        install -d -m 0755 /etc/chromium-browser/policies/managed
+        install -m 0644 -o root -g root "${PB_CURRENT}/packaging/chromium-policy-printbar.json" /etc/chromium-browser/policies/managed/printbar.json
+    fi
+    if command -v raspi-config >/dev/null 2>&1; then
+        # B4 = Desktop Autologin (so the kiosk survives a power cut). UNVERIFIED on this Pi OS release.
+        raspi-config nonint do_boot_behaviour B4 >/dev/null 2>&1 \
+            || warn "could not enable desktop autologin: run 'sudo raspi-config' -> System -> Boot -> Desktop Autologin"
+    else
+        warn "raspi-config not found: enable desktop autologin for '${KIOSK_USER_RESOLVED}' manually, or the kiosk will not appear after a reboot."
+    fi
+    systemctl set-default graphical.target >/dev/null 2>&1 || true
+    systemctl enable printbar-kiosk.service >/dev/null
+    systemctl restart printbar-kiosk.service || warn "kiosk unit did not start now (no desktop session yet?). It will start after a reboot: sudo reboot"
+    pass "kiosk unit installed for user ${KIOSK_USER_RESOLVED}"
 else
-    warn "CUPS queue printbar-kyocera is missing or disabled"
-    PREFLIGHT_OK=false
+    info "Skipping kiosk (--skip-kiosk)"
 fi
 
-if echo "${CANON_STATUS}" | grep -q "printbar-canon" && ! echo "${CANON_STATUS}" | grep -qi "disabled"; then
-    pass "CUPS queue printbar-canon is registered and enabled"
-else
-    warn "CUPS queue printbar-canon is missing or disabled"
-    PREFLIGHT_OK=false
-fi
-
-# Check 4: Chromium browser binary
-if [[ -n "${CHROMIUM_BIN}" ]]; then
-    pass "Chromium browser available: ${CHROMIUM_BIN}"
-else
-    warn "Chromium browser not installed; kiosk display cannot start"
-    PREFLIGHT_OK=false
-fi
-
-# Check 5: Display session availability
-HAS_DISPLAY=false
-if [[ -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" || -e "/tmp/.X11-unix/X0" || -n "$(ls /run/user/${UID:-1000}/wayland-* 2>/dev/null || true)" ]]; then
-    HAS_DISPLAY=true
-    pass "Graphical display session available"
-else
-    warn "No graphical display session detected (desktop environment may need restart)"
-    PREFLIGHT_OK=false
-fi
-
-# Check 6: Cloud backend reachability
-CLOUD_TARGET="${CLOUD_API_URL:-https://printbarproduction-production.up.railway.app}"
-if curl -s -m 5 "${CLOUD_TARGET}/api/health" &>/dev/null; then
-    pass "Cloud backend reachable: ${CLOUD_TARGET}"
-else
-    warn "Cloud backend not directly reachable at ${CLOUD_TARGET} (check network connectivity)"
-fi
-
-echo ""
-echo "============================================================"
-# Start agent service unconditionally so telemetry & diagnostics remain available
-systemctl start printbar-agent.service || true
-pass "Agent daemon started (telemetry & remote diagnostics active)"
-
-if [[ "${PREFLIGHT_OK}" == "true" ]]; then
-    systemctl enable printbar-kiosk.service
-    systemctl start printbar-kiosk.service || true
-    echo -e "${GREEN}   Installation & Preflight Completed Successfully${NC}"
-    echo "   Kiosk service enabled and started."
-    echo "============================================================"
-else
-    # Block kiosk startup and disable on boot until issues are fixed
-    systemctl disable printbar-kiosk.service 2>/dev/null || true
-    systemctl stop printbar-kiosk.service 2>/dev/null || true
-    echo -e "${YELLOW}   Kiosk Startup Blocked — Preflight Requirements Incomplete${NC}"
-    echo "   Customer-facing display will NOT launch until resolved."
-    echo "============================================================"
-    echo " Agent diagnostics and cloud reporting remain fully operational."
-fi
-
-echo " Next steps:"
-echo " 1. Configure printer static IPs in ${CONFIG_FILE}"
-echo " 2. Run 'sudo bash configure-printers.sh' to establish CUPS queues"
-echo " 3. Verify complete diagnostic status with 'sudo bash doctor.sh'"
-echo " 4. Once preflight checks pass, enable kiosk with: 'sudo systemctl enable --now printbar-kiosk'"
-echo ""
+echo
+pass "PrintBar ${VERSION_STR} installation finished"
+info "Check:  printbar status      Detail: printbar diagnose      Logs: printbar logs"
+info "Printers missing? Connect/power them, then: sudo printbar repair"

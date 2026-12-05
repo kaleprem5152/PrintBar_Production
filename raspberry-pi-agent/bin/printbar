@@ -1,0 +1,347 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# printbar - management CLI for a PrintBar kiosk Pi.
+#   printbar status | diagnose | printers | restart | logs | update | repair |
+#            test-print | pair | version | help
+# Installed as /usr/local/bin/printbar (a launcher that execs the current release).
+# ==============================================================================
+set -uo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+REL_DIR="$(cd "$(dirname "${SELF}")/.." && pwd)"
+# shellcheck source=../lib/common.sh
+source "${REL_DIR}/lib/common.sh"
+
+usage() {
+    cat <<EOF
+printbar $(release_version "${REL_DIR}")  -  PrintBar kiosk management
+
+  printbar status [--json]            versions, services, pairing, active job, outbox, printers
+  printbar diagnose [--raw]           full health check (doctor) + saved report; --raw adds IPP dumps
+  printbar printers [--json|--raw]    live state of both printers (all detection methods)
+  printbar restart [agent|kiosk|cups|all] [--force]
+  printbar logs [agent|kiosk|cups|update|install] [-f] [-n LINES]
+  printbar update [--check] [--version X.Y.Z] [--base-url URL] [--force]
+                                      versioned, checksum-verified update with automatic rollback
+  printbar repair [--requeue-parked]  fix permissions/units/queues/venv, restart agent
+  printbar test-print [kyocera|canon] print a test page through the real CUPS queue
+  printbar pair [CODE] [--server URL] pair with an admin-issued pairing code
+  printbar version                    installed releases and component versions
+
+Most subcommands need root: use sudo.
+EOF
+}
+
+need_root() { [[ ${EUID} -eq 0 ]] || die "'printbar $1' needs root: sudo printbar $*"; }
+
+svc_state() { systemctl is-active "$1" 2>/dev/null || true; }
+
+is_paired() {
+    local s v
+    s=$(env_get "${PB_ENV_FILE}" DEVICE_AUTH_SECRET)
+    v=$(env_get "${PB_ENV_FILE}" PRINTBAR_AUTH_VERSION)
+    [[ -n "${s}" && "${v}" == "2" ]]
+}
+
+# ------------------------------------------------------------------------------
+cmd_version() {
+    echo "printbar CLI release : $(release_version "${REL_DIR}")"
+    local cur="" prev=""
+    [[ -L "${PB_CURRENT}" ]] && cur=$(readlink -f "${PB_CURRENT}")
+    [[ -L "${PB_PREVIOUS}" ]] && prev=$(readlink -f "${PB_PREVIOUS}")
+    echo "current release      : ${cur:-none} ($(release_version "${cur}"))"
+    echo "previous release     : ${prev:-none} ($(release_version "${prev}"))"
+    if [[ -d "${PB_RELEASES}" ]]; then
+        echo "installed releases   : $(ls -1 "${PB_RELEASES}" 2>/dev/null | tr '\n' ' ')"
+    fi
+    local running
+    running=$(state_field version)
+    echo "running agent version: ${running:-unknown (agent not reporting)}"
+    echo "python               : $("${PB_CURRENT}/venv/bin/python" --version 2>&1 || echo missing)"
+    echo "cups                 : $(lpstat -r 2>&1 | head -n1)"
+}
+
+cmd_status() {
+    local json=0
+    [[ "${1:-}" == "--json" ]] && json=1
+    local paired=no; is_paired && paired=yes
+    local age; age=$(state_age_seconds)
+    if [[ ${json} -eq 1 ]]; then
+        python3 - "${PB_STATE_FILE}" "$(release_version "${REL_DIR}")" "${paired}" "$(svc_state printbar-agent)" \
+                  "$(svc_state printbar-kiosk)" "$(svc_state cups)" "${age}" <<'PY'
+import json, sys
+state = {}
+try:
+    state = json.load(open(sys.argv[1]))
+except Exception:
+    pass
+print(json.dumps({"release": sys.argv[2], "paired": sys.argv[3] == "yes",
+                  "services": {"printbar-agent": sys.argv[4], "printbar-kiosk": sys.argv[5], "cups": sys.argv[6]},
+                  "state_age_seconds": int(sys.argv[7]), "agent": state}, indent=2))
+PY
+        return 0
+    fi
+    echo "PrintBar status"
+    echo "  release        : $(release_version "${REL_DIR}")"
+    echo "  device id      : $(env_get "${PB_ENV_FILE}" DEVICE_ID)"
+    echo "  paired         : ${paired}"
+    echo "  services       : agent=$(svc_state printbar-agent) kiosk=$(svc_state printbar-kiosk) cups=$(svc_state cups)"
+    if [[ -r "${PB_STATE_FILE}" ]]; then
+        echo "  agent state    : updated ${age}s ago, version $(state_field version)"
+        [[ "$(state_field degraded)" == "True" ]] && fail "  agent is DEGRADED: $(state_field config_errors)"
+        echo "  active job     : $(state_field active_job | sed 's/^$/none/')"
+        echo "  draining       : $(state_field draining)"
+        echo "  outbox pending : $(state_field pending_outbox)   parked: $(state_field parked_outbox)"
+        local parked; parked=$(state_field parked_outbox)
+        [[ "${parked}" =~ ^[0-9]+$ && "${parked}" -gt 0 ]] && warn "  ${parked} outbox event(s) are PARKED (backend keeps rejecting them): printbar repair --requeue-parked after fixing the cause"
+        [[ "${age}" -gt 120 ]] && warn "  agent state is stale: the agent may be hung or stopped"
+        echo "  printers       : $(state_field printers)"
+    else
+        warn "  no agent state file yet (agent never ran?)"
+    fi
+    echo "  temperature    : $(awk '{printf "%.1f C", $1/1000}' /sys/class/thermal/thermal_zone0/temp 2>/dev/null || echo n/a)"
+    echo "  disk /var/lib  : $(df -h "${PB_DATA_DIR}" 2>/dev/null | awk 'NR==2{print $5 " used"}')"
+}
+
+cmd_diagnose() {
+    need_root diagnose "$@"
+    local raw=0; [[ "${1:-}" == "--raw" ]] && raw=1
+    mkdir -p "${PB_LOG_DIR}"
+    local report="${PB_LOG_DIR}/diagnose-$(date +%Y%m%d-%H%M%S).txt"
+    {
+        echo "== printbar diagnose $(date -Is) release $(release_version "${REL_DIR}") =="
+        bash "${REL_DIR}/doctor.sh" || true
+        echo; echo "== status =="; cmd_status
+        echo; echo "== printers =="; cmd_printers
+        echo; echo "== recent agent log =="; journalctl -u printbar-agent -n 60 --no-pager 2>&1 | sed -E 's/(secret|token|code)=[^ ]+/\1=<redacted>/Ig'
+        if [[ ${raw} -eq 1 ]]; then
+            echo; echo "== raw IPP =="; cmd_printers --raw
+        fi
+    } 2>&1 | tee "${report}"
+    chmod 0640 "${report}"
+    echo; info "Report saved: ${report} (secrets are never printed)"
+}
+
+cmd_printers() {
+    local mode="text"
+    case "${1:-}" in --json) mode=json;; --raw) mode=raw;; esac
+    if [[ "${mode}" == "raw" ]]; then
+        command -v ipptool >/dev/null || die "ipptool not installed (apt install cups-ipp-utils)"
+        local tmp; tmp=$(mktemp)
+        cat > "${tmp}" <<'IPP'
+{
+  NAME "printbar raw printer attributes"
+  OPERATION Get-Printer-Attributes
+  GROUP operation-attributes-tag
+  ATTR charset attributes-charset utf-8
+  ATTR language attributes-natural-language en
+  ATTR uri printer-uri $uri
+  ATTR keyword requested-attributes all
+}
+IPP
+        local ip
+        for who in KYOCERA CANON; do
+            ip=$(env_get "${PB_ENV_FILE}" "${who}_IP")
+            echo "== ${who} ${ip:-<no ip configured>} =="
+            [[ -n "${ip}" ]] && ipptool -tv "ipp://${ip}:631/ipp/print" "${tmp}" 2>&1 | head -n 120
+        done
+        rm -f "${tmp}"
+        return 0
+    fi
+    pb_python_user - "${mode}" <<'PY'
+import json, sys
+from printer_monitor import PrinterMonitor
+from config import KYOCERA_IP, CANON_IP, KYOCERA_QUEUE, CANON_QUEUE
+res = PrinterMonitor(KYOCERA_IP, CANON_IP, KYOCERA_QUEUE, CANON_QUEUE).get_all_printer_status()
+if sys.argv[1] == "json":
+    print(json.dumps(res, indent=2, default=str))
+    sys.exit(0)
+for name, st in res.items():
+    m = st.get("methods", {})
+    paper = (st.get("paper") or {}).get("measured")
+    print(f"{name.upper():8} state={st['state']:<12} queue={st['queue']} ip={st.get('ip') or '-'}")
+    print(f"         reason : {st.get('reason') or '-'}")
+    print(f"         methods: cups={m.get('cups')} tcp631={m.get('tcp631')} tcp9100={m.get('tcp9100')} ipp={m.get('ipp')} usb={m.get('usb')}")
+    print(f"         paper  : measured={paper['sheets'] if paper else 'not reported by printer'}  (estimated count lives in the cloud)")
+    print(f"         toner  : {st.get('toner_pct') if st.get('toner_pct') is not None else 'not reported'}")
+PY
+}
+
+cmd_restart() {
+    need_root restart "$@"
+    local what="${1:-agent}" force=0
+    [[ "${*}" == *--force* ]] && force=1
+    local active; active=$(agent_active_job)
+    if [[ -n "${active}" && ${force} -eq 0 && ( "${what}" == agent || "${what}" == all || "${what}" == cups ) ]]; then
+        die "A print job (${active}) is in progress. Wait for it, or use --force (the job will go to manual review)."
+    fi
+    case "${what}" in
+        agent) systemctl restart printbar-agent ;;
+        kiosk) systemctl restart printbar-kiosk ;;
+        cups)  systemctl restart cups ;;
+        all)   systemctl restart cups && systemctl restart printbar-agent && systemctl restart printbar-kiosk ;;
+        --force) systemctl restart printbar-agent ;;
+        *) die "unknown target '${what}' (agent|kiosk|cups|all)" ;;
+    esac
+    pass "restarted ${what}"
+}
+
+cmd_logs() {
+    local what="agent" follow=0 lines=100
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            agent|kiosk|cups|update|install) what="$1" ;;
+            -f|--follow) follow=1 ;;
+            -n) shift; lines="${1:-100}" ;;
+            *) die "unknown logs option '$1'" ;;
+        esac
+        shift
+    done
+    case "${what}" in
+        agent|kiosk|cups)
+            local unit="printbar-${what}"; [[ "${what}" == cups ]] && unit=cups
+            if [[ ${follow} -eq 1 ]]; then journalctl -u "${unit}" -n "${lines}" -f; else journalctl -u "${unit}" -n "${lines}" --no-pager; fi ;;
+        update|install)
+            local f="${PB_LOG_DIR}/${what}.log"
+            [[ -r "${f}" ]] || die "no ${what} log yet (${f})"
+            if [[ ${follow} -eq 1 ]]; then tail -n "${lines}" -f "${f}"; else tail -n "${lines}" "${f}"; fi ;;
+    esac
+}
+
+cmd_update() {
+    need_root update "$@"
+    exec bash "${REL_DIR}/upgrade.sh" "$@"
+}
+
+cmd_repair() {
+    need_root repair "$@"
+    local requeue=0; [[ "${1:-}" == "--requeue-parked" ]] && requeue=1
+    local ok=1
+    info "Repairing PrintBar installation (release $(release_version "${REL_DIR}"))"
+
+    id "${PB_SERVICE_USER}" >/dev/null 2>&1 || { fail "service user '${PB_SERVICE_USER}' is missing: re-run install.sh"; return 1; }
+
+    # permissions (secrets 0600 root:root; data owned by the service user)
+    mkdir -p "${PB_CONFIG_DIR}" "${PB_DATA_DIR}/jobs" "${PB_LOG_DIR}" "${PB_BACKUP_DIR}"
+    [[ -f "${PB_ENV_FILE}" ]] && chmod 0600 "${PB_ENV_FILE}" && chown root:root "${PB_ENV_FILE}" && pass "env file 0600 root:root"
+    chmod 0644 "${PB_KIOSK_ENV_FILE}" 2>/dev/null || true
+    chown -R "${PB_SERVICE_USER}:${PB_SERVICE_USER}" "${PB_DATA_DIR}" "${PB_LOG_DIR}"
+    chmod 0750 "${PB_DATA_DIR}" "${PB_LOG_DIR}"; chmod 0700 "${PB_DATA_DIR}/jobs"
+    pass "data/log directory ownership"
+
+    # stale drain flag from an interrupted update
+    if [[ -e "${PB_DRAIN_FILE}" ]]; then rm -f "${PB_DRAIN_FILE}"; pass "removed stale drain flag"; fi
+
+    # venv sanity
+    if ! "${PB_CURRENT}/venv/bin/python" -c 'import requests, dotenv, cups' 2>/dev/null; then
+        warn "venv is missing modules; rebuilding"
+        python3 -m venv --system-site-packages "${PB_CURRENT}/venv" \
+          && "${PB_CURRENT}/venv/bin/pip" install --disable-pip-version-check -q -r "${PB_CURRENT}/requirements.txt" \
+          && pass "venv rebuilt" || { fail "venv rebuild failed (network?)"; ok=0; }
+    else
+        pass "python modules import OK (requests, dotenv, cups)"
+    fi
+
+    # units
+    bash "${REL_DIR}/install.sh" --units-only && pass "systemd units re-rendered" || { fail "unit install failed"; ok=0; }
+
+    # CUPS + queues (never fatal if a printer is missing)
+    systemctl enable --now cups >/dev/null 2>&1 || true
+    bash "${REL_DIR}/configure-printers.sh" --auto || warn "printer configuration reported problems (see above)"
+
+    if [[ ${requeue} -eq 1 ]]; then
+        local n
+        n=$(pb_python_user -c 'import db; print(db.requeue_parked_outbox())' 2>/dev/null || echo "?")
+        pass "requeued ${n} parked outbox event(s)"
+    fi
+
+    if ! is_paired; then
+        fail "this kiosk is not paired: run  sudo printbar pair CODE --server URL"
+        ok=0
+    fi
+
+    systemctl restart printbar-agent && pass "agent restarted" || { fail "agent failed to restart"; ok=0; }
+    [[ ${ok} -eq 1 ]] && pass "repair finished" || { fail "repair finished with problems"; return 1; }
+}
+
+cmd_test_print() {
+    need_root test-print "$@"
+    local which="${1:-kyocera}"
+    case "${which}" in kyocera|canon) ;; *) die "usage: printbar test-print [kyocera|canon]";; esac
+    pb_python_user - "${which}" <<'PY'
+import sys, time
+from cups_manager import CupsManager
+from printer_monitor import PrinterMonitor
+from config import KYOCERA_IP, CANON_IP, KYOCERA_QUEUE, CANON_QUEUE
+which = sys.argv[1]
+queue = KYOCERA_QUEUE if which == "kyocera" else CANON_QUEUE
+mon = PrinterMonitor(KYOCERA_IP, CANON_IP, KYOCERA_QUEUE, CANON_QUEUE)
+ready, reason = mon.is_printer_ready(which)
+print(f"printer {which}: ready={ready} ({reason or 'ok'})")
+if not ready:
+    print("refusing to print: the printer is not verified ready. Run: printbar printers")
+    sys.exit(2)
+cups = CupsManager()
+ok, job, err = cups.print_test_page(queue)
+if not ok:
+    print(f"submission failed: {err}")
+    sys.exit(1)
+print(f"submitted CUPS job {job}; watching (submission alone is NOT proof of paper output)...")
+last = None
+for _ in range(40):
+    prog = cups.get_job_progress(job)
+    line = (prog["state"], prog["impressions_completed"], prog["sheets_completed"], prog["source"])
+    if line != last:
+        print(f"  state={prog['state']} impressions={prog['impressions_completed']} sheets={prog['sheets_completed']} via {prog['source']}")
+        last = line
+    if prog["state"] in ("completed", "canceled", "aborted", "stopped"):
+        break
+    time.sleep(3)
+print("Now check the physical output tray. If impressions stayed 'None', this printer/CUPS does not report progress: the kiosk will show 'printing' without a percentage.")
+sys.exit(0 if (last and last[0] == "completed") else 3)
+PY
+}
+
+cmd_pair() {
+    need_root pair "$@"
+    local code="" server=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --server) shift; server="${1:-}" ;;
+            --*) die "unknown option $1" ;;
+            *) code="$1" ;;
+        esac
+        shift
+    done
+    code="${code:-${PRINTBAR_PAIRING_CODE:-}}"
+    server="${server:-${PRINTBAR_SERVER_URL:-$(env_get "${PB_ENV_FILE}" CLOUD_API_URL)}}"
+    [[ -n "${server}" ]] || die "server URL required: --server https://your-backend (or PRINTBAR_SERVER_URL)"
+    if [[ -z "${code}" ]]; then
+        [[ -t 0 ]] || die "pairing code required (argument or PRINTBAR_PAIRING_CODE)"
+        read -r -p "Pairing code (from the admin panel): " code
+    fi
+    local tmpdata; tmpdata=$(mktemp -d)
+    PYTHONPATH="${PB_CURRENT}" LOCAL_DATA_DIR="${tmpdata}" DOCUMENT_STORAGE_DIR="${tmpdata}/jobs" \
+        "${PB_CURRENT}/venv/bin/python" "${PB_CURRENT}/pair.py" --server "${server}" --code "${code}" --env-file "${PB_ENV_FILE}"
+    local rc=$?
+    rm -rf "${tmpdata}"
+    [[ ${rc} -eq 0 ]] || die "pairing failed (exit ${rc}); see message above"
+    systemctl restart printbar-agent && pass "agent restarted with the new credential"
+}
+
+# ------------------------------------------------------------------------------
+sub="${1:-help}"; shift || true
+case "${sub}" in
+    status)      cmd_status "$@" ;;
+    diagnose)    cmd_diagnose "$@" ;;
+    printers)    cmd_printers "$@" ;;
+    restart)     cmd_restart "$@" ;;
+    logs)        cmd_logs "$@" ;;
+    update|upgrade) cmd_update "$@" ;;
+    repair)      cmd_repair "$@" ;;
+    test-print)  cmd_test_print "$@" ;;
+    pair)        cmd_pair "$@" ;;
+    version|--version|-V) cmd_version ;;
+    help|-h|--help) usage ;;
+    *) usage; exit 2 ;;
+esac

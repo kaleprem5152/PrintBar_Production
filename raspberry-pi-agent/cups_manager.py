@@ -16,7 +16,8 @@ import tempfile
 import time
 import logging
 from typing import Dict, Any, Optional, Tuple, List
-from config import KYOCERA_QUEUE, CANON_QUEUE
+from config import KYOCERA_QUEUE, CANON_QUEUE, queue_aliases
+import ipp_query
 
 logger = logging.getLogger("printbar.cups")
 
@@ -25,6 +26,36 @@ class CupsManager:
     def __init__(self):
         self.kyocera_queue = KYOCERA_QUEUE
         self.canon_queue = CANON_QUEUE
+        self._queue_cache: Dict[str, Tuple[float, str]] = {}
+
+    def installed_queues(self) -> List[str]:
+        """Names of all CUPS queues (from `lpstat -v`). Empty list if CUPS is unavailable."""
+        try:
+            res = subprocess.run(["lpstat", "-v"], capture_output=True, text=True, timeout=5)
+            if res.returncode != 0:
+                return []
+            return re.findall(r"^device for ([^:\s]+):", res.stdout or "", re.MULTILINE)
+        except Exception:
+            return []
+
+    def resolve_queue(self, queue: str) -> str:
+        """
+        Map a canonical queue name (PRINTBAR_KYOCERA / PRINTBAR_CANON) to the queue that
+        actually exists on this Pi, accepting the legacy lowercase aliases
+        (printbar-kyocera, ...). Falls back to the name given.
+        """
+        now = time.time()
+        cached = self._queue_cache.get(queue)
+        if cached and now - cached[0] < 60:
+            return cached[1]
+        installed = {q.lower(): q for q in self.installed_queues()}
+        resolved = queue
+        for cand in queue_aliases(queue):
+            if cand.lower() in installed:
+                resolved = installed[cand.lower()]
+                break
+        self._queue_cache[queue] = (now, resolved)
+        return resolved
 
     def check_printer_status(self) -> Dict[str, Any]:
         """
@@ -87,6 +118,7 @@ class CupsManager:
                 f"Queue '{printer_queue}' is monochrome only and does not support colour printing.",
             )
 
+        printer_queue = self.resolve_queue(printer_queue)
         cmd = ["lp", "-d", printer_queue]
 
         # Copies
@@ -113,7 +145,8 @@ class CupsManager:
         else:
             cmd.extend(["-o", "print-color-mode=monochrome"])
 
-        # N-up (pages per sheet)
+        # N-up (pages per sheet). The PrintBar backend imposes N-up into the PDF it serves,
+        # so the agent passes number_up=1. Passing it here as well would impose twice.
         if number_up and number_up > 1:
             if number_up in (2, 4, 6, 9, 16):
                 cmd.extend(["-o", f"number-up={number_up}"])
@@ -152,9 +185,10 @@ class CupsManager:
             logger.critical(err)
             return False, None, err
         except subprocess.TimeoutExpired:
-            err = "CUPS submission (lp) timed out after 15s"
+            # lp may have created the job before timing out: the outcome is UNCERTAIN, never "nothing printed".
+            err = "CUPS submission (lp) timed out after 15s; job may or may not exist"
             logger.error(err)
-            return False, None, err
+            return False, "UNKNOWN/RECONCILIATION_REQUIRED", err
         except Exception as e:
             logger.error(f"Exception during print submission: {e}")
             return False, None, str(e)
@@ -238,20 +272,20 @@ class CupsManager:
 
     def restart_cups(self) -> Tuple[bool, str]:
         """
-        Restart the local CUPS service via systemctl.
+        Restart CUPS. The agent unit sets NoNewPrivileges, so `sudo` cannot work; the installer
+        ships a polkit rule that lets the printbar user manage cups.service via plain systemctl.
+        `sudo -n` is kept only as a fallback for hand-installed setups. (UNVERIFIED on a real Pi.)
         """
-        try:
-            res = subprocess.run(
-                ["sudo", "systemctl", "restart", "cups"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if res.returncode == 0:
-                return True, "CUPS service restarted successfully."
-            return False, res.stderr.strip() or f"systemctl exited with {res.returncode}"
-        except Exception as e:
-            return False, str(e)
+        last_err = ""
+        for cmd in (["systemctl", "restart", "cups"], ["sudo", "-n", "systemctl", "restart", "cups"]):
+            try:
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+                if res.returncode == 0:
+                    return True, "CUPS service restarted successfully."
+                last_err = res.stderr.strip() or f"{cmd[0]} exited with {res.returncode}"
+            except Exception as e:
+                last_err = str(e)
+        return False, last_err
 
     def cancel_job(self, cups_job_id: str) -> bool:
         """Cancel a CUPS job by ID"""
@@ -263,62 +297,55 @@ class CupsManager:
 
     def get_job_progress(self, cups_job_id: str) -> Dict[str, Any]:
         """
-        Query CUPS for authentic job progress attributes:
-        - job-impressions-completed: printed sides / logical impressions
-        - job-media-sheets-completed: physical sheets passed through
-        - job-state: pending (3), processing (5), stopped (6), canceled (7), aborted (8), completed (9)
+        Honest job progress. Query order: pycups -> ipptool (ipp://localhost/jobs/N) -> lpstat.
+
+        Keys:
+          state                  pending|held|processing|stopped|canceled|aborted|completed|unknown
+          impressions_completed  int, or None when CUPS/the printer does not report it (NEVER 0 by default)
+          sheets_completed       int, or None when not reported
+          progress_available     True only if impressions_completed is a measured value
+          is_active              job still in a non-terminal state
+          verified               the state itself came from CUPS (not guessed)
+          source                 pycups | ipptool | lpstat | none
+        A caller must not turn progress_available=False into a percentage.
         """
-        result = {
+        result: Dict[str, Any] = {
             "state": "unknown",
-            "impressions_completed": 0,
-            "sheets_completed": 0,
+            "impressions_completed": None,
+            "sheets_completed": None,
+            "progress_available": False,
             "is_active": True,
             "verified": False,
+            "source": "none",
         }
 
-        if not cups_job_id or cups_job_id == "unknown_job_id":
+        if not cups_job_id or cups_job_id in ("unknown_job_id", "UNKNOWN/RECONCILIATION_REQUIRED"):
             return result
 
-        # 1. Try PyCUPS if installed
-        try:
-            import importlib
-            cups = importlib.import_module("cups")
-            conn = cups.Connection()
-            job_num = int(cups_job_id.split("-")[-1]) if "-" in cups_job_id else int(cups_job_id)
-            attrs = conn.getJobAttributes(job_num)
+        # 1 + 2: structured IPP attributes (pycups first, then ipptool)
+        for fetch in (ipp_query.job_attributes_pycups, ipp_query.job_attributes_ipptool):
+            attrs = fetch(cups_job_id)
             if attrs:
-                state_code = attrs.get("job-state", 0)
-                impr = attrs.get("job-impressions-completed", 0)
-                sheets = attrs.get("job-media-sheets-completed", 0)
-
-                state_map = {
-                    3: "pending",
-                    4: "held",
-                    5: "processing",
-                    6: "stopped",
-                    7: "canceled",
-                    8: "aborted",
-                    9: "completed",
-                }
-                result["state"] = state_map.get(state_code, "processing")
-                result["impressions_completed"] = int(impr)
-                result["sheets_completed"] = int(sheets)
-                result["is_active"] = state_code in (3, 4, 5)
+                result["state"] = attrs["state"]
+                result["impressions_completed"] = attrs["impressions_completed"]
+                result["sheets_completed"] = attrs["sheets_completed"]
+                result["progress_available"] = attrs["impressions_completed"] is not None
+                result["is_active"] = attrs["state_code"] in (3, 4, 5)
                 result["verified"] = True
+                result["source"] = attrs["method"]
                 return result
-        except (ImportError, ValueError, Exception):
-            pass
 
-        # 2. Check via lpstat CLI
+        # 3: lpstat text (never reports impressions on stock CUPS; parsed if a build does)
         try:
             res = subprocess.run(
                 ["lpstat", "-l", cups_job_id], capture_output=True, text=True, timeout=5
             )
-            if res.returncode == 0:
+            if res.returncode == 0 and (res.stdout or "").strip():
                 output = res.stdout.lower()
                 impr_match = re.search(r"job-impressions-completed[:=]\s*(\d+)", output)
                 if impr_match:
                     result["impressions_completed"] = int(impr_match.group(1))
+                    result["progress_available"] = True
 
                 sheets_match = re.search(r"job-media-sheets-completed[:=]\s*(\d+)", output)
                 if sheets_match:
@@ -342,20 +369,22 @@ class CupsManager:
                     result["is_active"] = True
 
                 result["verified"] = True
+                result["source"] = "lpstat"
                 return result
-            else:
-                # Job not in active list — check completed history
-                comp_res = subprocess.run(
-                    ["lpstat", "-W", "completed", "-l", cups_job_id],
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                )
-                if comp_res.returncode == 0 and comp_res.stdout:
-                    result["state"] = "completed"
-                    result["is_active"] = False
-                    result["verified"] = True
-                    return result
+
+            # Not in the active list: look in the completed history.
+            comp_res = subprocess.run(
+                ["lpstat", "-W", "completed", "-l", cups_job_id],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if comp_res.returncode == 0 and (comp_res.stdout or "").strip():
+                result["state"] = "completed"
+                result["is_active"] = False
+                result["verified"] = True
+                result["source"] = "lpstat"
+                return result
         except FileNotFoundError:
             result["state"] = "unknown"
             result["is_active"] = False

@@ -19,6 +19,8 @@ from printer_monitor import (
     STATE_OFFLINE,
     STATE_DISABLED,
     STATE_ERROR,
+    STATE_UNAVAILABLE,
+    STATE_ONLINE,
 )
 
 
@@ -27,8 +29,8 @@ def monitor():
     return PrinterMonitor(
         kyocera_ip="192.168.1.101",
         canon_ip="192.168.1.102",
-        kyocera_queue="printbar-kyocera",
-        canon_queue="printbar-canon",
+        kyocera_queue="PRINTBAR_KYOCERA",
+        canon_queue="PRINTBAR_CANON",
     )
 
 
@@ -46,7 +48,7 @@ def test_classify_ipp_reasons(monitor):
 def test_get_unified_status_offline(monitor):
     with patch.object(monitor, "_check_cups_queue", return_value={"state": "idle", "reason": ""}):
         with patch.object(monitor, "_check_tcp", return_value=False):
-            st = monitor.get_unified_status("kyocera", "192.168.1.101", "printbar-kyocera")
+            st = monitor.get_unified_status("kyocera", "192.168.1.101", "PRINTBAR_KYOCERA")
             assert st["state"] == STATE_OFFLINE
             assert st["reachable"] is False
 
@@ -56,19 +58,23 @@ def test_get_unified_status_missing_queue_never_ready(monitor):
     with patch.object(monitor, "_check_cups_queue", return_value={"state": "missing"}):
         with patch.object(monitor, "_check_tcp", return_value=True):
             with patch.object(monitor, "_check_ipp_status", return_value={"success": True, "printer_state": 3}):
-                st = monitor.get_unified_status("kyocera", "192.168.1.101", "printbar-kyocera")
-                assert st["state"] == STATE_ERROR
+                st = monitor.get_unified_status("kyocera", "192.168.1.101", "PRINTBAR_KYOCERA")
+                assert st["state"] == STATE_UNAVAILABLE
                 assert "does not exist" in st["reason"]
 
 
-def test_get_unified_status_ready_cups(monitor):
+def test_queue_exists_but_printer_status_unreadable_is_online_not_ready(monitor):
     with patch.object(monitor, "_check_cups_queue", return_value={"state": "idle", "reason": ""}):
         with patch.object(monitor, "_check_tcp", return_value=True):
             with patch.object(monitor, "_check_ipp_status", return_value={"success": False}):
-                st = monitor.get_unified_status("kyocera", "192.168.1.101", "printbar-kyocera")
-                assert st["state"] == STATE_READY
+                st = monitor.get_unified_status("kyocera", "192.168.1.101", "PRINTBAR_KYOCERA")
+                assert st["state"] == STATE_ONLINE          # reachable, but NOT verified ready
+                assert st["state"] != STATE_READY
                 assert st["reachable"] is True
-                assert st["source"] == "cups"
+                assert st["methods"]["ipp"] == "failed"
+        with patch.object(monitor, "get_unified_status", return_value=st):
+            ready, _ = monitor.is_printer_ready("kyocera")
+            assert ready is False
 
 
 def test_is_printer_ready_helper(monitor):
@@ -123,7 +129,7 @@ def test_get_unified_status_on_ipp_parse_error(monitor):
     with patch.object(monitor, "_check_cups_queue", return_value={"state": "idle", "reason": ""}):
         with patch.object(monitor, "_check_tcp", return_value=True):
             with patch.object(monitor, "_check_ipp_status", return_value={"success": False, "parse_error": True}):
-                st = monitor.get_unified_status("kyocera", "192.168.1.101", "printbar-kyocera")
+                st = monitor.get_unified_status("kyocera", "192.168.1.101", "PRINTBAR_KYOCERA")
                 assert st["state"] == STATE_UNKNOWN
                 assert st["source"] == "ipp_parse_error"
                 assert "Malformed or truncated IPP response" in st["reason"]

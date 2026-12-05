@@ -1,0 +1,15 @@
+{
+  "DeveloperToolsAvailability": 2,
+  "TranslateEnabled": false,
+  "PasswordManagerEnabled": false,
+  "BrowserSignin": 0,
+  "SyncDisabled": true,
+  "SpellcheckEnabled": false,
+  "DefaultBrowserSettingEnabled": false,
+  "MetricsReportingEnabled": false,
+  "AutofillAddressEnabled": false,
+  "AutofillCreditCardEnabled": false,
+  "BookmarkBarEnabled": false,
+  "PrintingEnabled": false,
+  "ShowFullUrlsInAddressBar": false
+}

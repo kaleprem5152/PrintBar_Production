@@ -24,11 +24,11 @@ def test_schema_v4_tables_and_columns(fresh_db):
 def test_idempotent_job_claim_preserves_progress(fresh_db):
     db = fresh_db
     # Initial claim
-    db.record_job_claimed("ORD-IDEMP", "JR-1", "printbar-kyocera", 10, "bw", 1, {})
+    db.record_job_claimed("ORD-IDEMP", "JR-1", "PRINTBAR_KYOCERA", 10, "bw", 1, {})
     db.update_job_progress("ORD-IDEMP", pages_printed=4, status="printing")
 
     # Re-claim should NOT reset pages_printed to 0 or status to claimed!
-    db.record_job_claimed("ORD-IDEMP", "JR-1", "printbar-kyocera", 10, "bw", 1, {})
+    db.record_job_claimed("ORD-IDEMP", "JR-1", "PRINTBAR_KYOCERA", 10, "bw", 1, {})
     with db.get_connection() as conn:
         row = conn.execute("SELECT status, pages_printed FROM local_jobs WHERE order_id = 'ORD-IDEMP'").fetchone()
 
@@ -60,8 +60,8 @@ def test_outbox_stats(fresh_db):
 
 def test_print_attempt_lifecycle(fresh_db):
     db = fresh_db
-    db.record_job_claimed("ORD-ATT", "JR-ATT", "printbar-kyocera", 5, "bw", 1, {})
-    att_id = db.record_print_attempt("ORD-ATT", 1, "printbar-kyocera", "kyocera-99")
+    db.record_job_claimed("ORD-ATT", "JR-ATT", "PRINTBAR_KYOCERA", 5, "bw", 1, {})
+    att_id = db.record_print_attempt("ORD-ATT", 1, "PRINTBAR_KYOCERA", "kyocera-99")
     db.update_print_attempt(att_id, cups_state="completed", pages_printed=5, result="completed", ended=True)
 
     with db.get_connection() as conn:

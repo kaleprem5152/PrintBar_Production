@@ -20,8 +20,8 @@ def cups():
 
 
 def test_init(cups):
-    assert cups.kyocera_queue == "printbar-kyocera"
-    assert cups.canon_queue == "printbar-canon"
+    assert cups.kyocera_queue == "PRINTBAR_KYOCERA"
+    assert cups.canon_queue == "PRINTBAR_CANON"
 
 
 def test_print_file_missing_file(cups):
@@ -40,7 +40,7 @@ def test_print_file_success(cups, tmp_path):
 
     mock_res = MagicMock()
     mock_res.returncode = 0
-    mock_res.stdout = "request id is printbar-kyocera-101 (1 file(s))\n"
+    mock_res.stdout = "request id is PRINTBAR_KYOCERA-101 (1 file(s))\n"
     mock_res.stderr = ""
 
     with patch("subprocess.run", return_value=mock_res) as mock_run:
@@ -55,7 +55,7 @@ def test_print_file_success(cups, tmp_path):
             page_range="2-5",
         )
         assert success is True
-        assert job_id == "printbar-kyocera-101"
+        assert job_id == "PRINTBAR_KYOCERA-101"
         assert err is None
 
         # Verify command arguments passed to lp
@@ -112,23 +112,23 @@ def test_cancel_job(cups):
     mock_res = MagicMock()
     mock_res.returncode = 0
     with patch("subprocess.run", return_value=mock_res) as mock_run:
-        ok = cups.cancel_job("printbar-kyocera-101")
+        ok = cups.cancel_job("PRINTBAR_KYOCERA-101")
         assert ok is True
         args = mock_run.call_args[0][0]
-        assert args == ["cancel", "printbar-kyocera-101"]
+        assert args == ["cancel", "PRINTBAR_KYOCERA-101"]
 
 
 def test_get_job_progress_lpstat(cups):
     mock_res = MagicMock()
     mock_res.returncode = 0
     mock_res.stdout = """
-printbar-kyocera-101 root 1024 Mon Nov 09 18:00:00 2026
+PRINTBAR_KYOCERA-101 root 1024 Mon Nov 09 18:00:00 2026
         job-impressions-completed: 4
         job-media-sheets-completed: 2
         Status: processing
     """
     with patch("subprocess.run", return_value=mock_res):
-        prog = cups.get_job_progress("printbar-kyocera-101")
+        prog = cups.get_job_progress("PRINTBAR_KYOCERA-101")
         assert prog["verified"] is True
         assert prog["impressions_completed"] == 4
         assert prog["sheets_completed"] == 2

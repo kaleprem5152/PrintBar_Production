@@ -82,6 +82,8 @@ export async function GET(req: Request, ctx: Params) {
           "Content-Disposition": `attachment; filename="${encodeURIComponent(stored.meta.name.replace(/\.[^/.]+$/, ""))}.pdf"`,
           "Content-Length":       String(imposed.pdfBytes.length),
           "Cache-Control":       "no-store, no-cache, must-revalidate",
+          // Tells the Pi agent the N-up layout is already applied (it must not apply it again).
+          "X-PrintBar-Imposed":  "1",
         },
       });
     }
@@ -99,6 +101,8 @@ export async function GET(req: Request, ctx: Params) {
       "Content-Disposition": `attachment; filename="${encodeURIComponent(stored.meta.name)}"`,
       "Content-Length":       String(stored.buffer.length),
       "Cache-Control":       "no-store, no-cache, must-revalidate",
+      // Original file, no imposition applied: the agent may apply N-up itself.
+      "X-PrintBar-Imposed":  "0",
     },
   });
 }

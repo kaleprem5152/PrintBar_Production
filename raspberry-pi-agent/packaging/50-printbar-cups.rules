@@ -1,0 +1,11 @@
+// Installed to /etc/polkit-1/rules.d/50-printbar-cups.rules by install.sh.
+// The agent unit runs with NoNewPrivileges, so `sudo systemctl restart cups` can never work.
+// This lets ONLY the printbar user restart ONLY cups.service (admin command "restart_print_service").
+// UNVERIFIED on a real Pi: check with `sudo -u printbar systemctl restart cups`.
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        action.lookup("unit") == "cups.service" &&
+        subject.user == "printbar") {
+        return polkit.Result.YES;
+    }
+});

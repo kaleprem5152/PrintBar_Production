@@ -25,11 +25,27 @@ from config import SQLITE_DB_PATH, DEVICE_ID
 
 logger = logging.getLogger("printbar.db")
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
+
+# Outbox status that is never retried automatically and never pruned.
+PARKED = "parked"
+# HTTP statuses that mean "the backend will keep rejecting this event" (see schedule_outbox_retry).
+PARKABLE_STATUS_CODES = (400, 404, 409, 410, 422)
+
+
+class _ClosingConnection(sqlite3.Connection):
+    """`with get_connection() as conn:` commits/rolls back AND closes (plain sqlite3 only commits,
+    which leaks one file handle per call in a long-running daemon)."""
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            return super().__exit__(exc_type, exc, tb)
+        finally:
+            self.close()
 
 
 def get_connection() -> sqlite3.Connection:
-    conn = sqlite3.connect(str(SQLITE_DB_PATH), timeout=10)
+    conn = sqlite3.connect(str(SQLITE_DB_PATH), timeout=10, factory=_ClosingConnection)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
@@ -198,6 +214,20 @@ def init_db() -> None:
                 except Exception:
                     pass
             _set_schema_version(conn, 6)
+
+        if current < 7:
+            logger.info("Applying schema migration v7: parked outbox events, retention indexes")
+            for stmt in (
+                "ALTER TABLE outbox_events ADD COLUMN parked_at TIMESTAMP",
+                "CREATE INDEX IF NOT EXISTS idx_outbox_synced ON outbox_events(synced, synced_at)",
+                "CREATE INDEX IF NOT EXISTS idx_outbox_job ON outbox_events(job_id)",
+                "CREATE INDEX IF NOT EXISTS idx_psh_recorded ON printer_state_history(recorded_at)",
+            ):
+                try:
+                    conn.execute(stmt)
+                except Exception:
+                    pass
+            _set_schema_version(conn, 7)
 
         conn.commit()
     logger.info("Database initialized at schema version %d", SCHEMA_VERSION)
@@ -462,6 +492,7 @@ def get_pending_outbox(limit: int = 10, due_only: bool = False) -> List[Dict[str
             rows = conn.execute("""
                 SELECT * FROM outbox_events
                 WHERE synced = 0
+                  AND coalesce(backlog_status, 'pending') != 'parked'
                   AND (next_retry_at IS NULL OR next_retry_at <= CURRENT_TIMESTAMP)
                 ORDER BY created_at ASC, id ASC
                 LIMIT ?
@@ -498,10 +529,16 @@ def schedule_outbox_retry(
     event_id_or_row_id: Any,
     error: str,
     status_code: Optional[int] = None,
-) -> None:
+    park_after: Optional[int] = None,
+) -> str:
     """
-    Classify error and schedule next retry using jittered exponential backoff.
-    Never abandons events.
+    Classify the error and schedule the next retry with jittered exponential backoff.
+
+    Network errors, 5xx and 401/403 are retried forever (never abandoned).
+    If park_after is given and the backend answered with a status in PARKABLE_STATUS_CODES
+    (400/404/409/410/422) for the park_after-th time, the event is PARKED: it stays in SQLite
+    (never pruned, counted in outbox stats and the heartbeat) but is excluded from automatic
+    retries until an operator requeues it. Returns the resulting backlog_status.
     """
     category = "network_error"
     if status_code == 401 or status_code == 403:
@@ -525,6 +562,9 @@ def schedule_outbox_retry(
         backoff_sec = base_backoff + random.randint(1, 5)
 
         status = "retrying" if count < 10 else "failed_needs_attention"
+        parked = bool(park_after and status_code in PARKABLE_STATUS_CODES and count >= park_after)
+        if parked:
+            status = PARKED
 
         conn.execute(f"""
             UPDATE outbox_events
@@ -532,10 +572,36 @@ def schedule_outbox_retry(
                 last_error = ?,
                 error_category = ?,
                 backlog_status = ?,
+                parked_at = CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE parked_at END,
                 next_retry_at = datetime('now', ? || ' seconds')
-            WHERE {field} = ?
-        """, (count, error[:300], category, status, str(backoff_sec), event_id_or_row_id))
+            WHERE {field} = ? AND synced = 0
+        """, (count, error[:300], category, status, 1 if parked else 0, str(backoff_sec), event_id_or_row_id))
         conn.commit()
+        return status
+
+
+def get_parked_outbox(limit: int = 50) -> List[Dict[str, Any]]:
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT id, event_id, job_id, event_type, retry_count, last_error, error_category, parked_at, payload_json "
+            "FROM outbox_events WHERE synced = 0 AND backlog_status = 'parked' ORDER BY id ASC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def requeue_parked_outbox(event_id: Optional[str] = None) -> int:
+    """Operator action: make parked events eligible for retry again. Returns rows requeued."""
+    with get_connection() as conn:
+        sql = ("UPDATE outbox_events SET backlog_status='retrying', retry_count=0, parked_at=NULL, "
+               "next_retry_at=CURRENT_TIMESTAMP WHERE synced=0 AND backlog_status='parked'")
+        params: tuple = ()
+        if event_id:
+            sql += " AND event_id = ?"
+            params = (event_id,)
+        cur = conn.execute(sql, params)
+        conn.commit()
+        return cur.rowcount
 
 
 def get_outbox_stats() -> Dict[str, int]:
@@ -543,12 +609,17 @@ def get_outbox_stats() -> Dict[str, int]:
     with get_connection() as conn:
         total_pending = conn.execute("SELECT count(*) FROM outbox_events WHERE synced = 0").fetchone()[0]
         failed_attention = conn.execute(
-            "SELECT count(*) FROM outbox_events WHERE synced = 0 AND (retry_count >= 10 OR backlog_status = 'failed_needs_attention')"
+            "SELECT count(*) FROM outbox_events WHERE synced = 0 AND backlog_status != 'parked' "
+            "AND (retry_count >= 10 OR backlog_status = 'failed_needs_attention')"
+        ).fetchone()[0]
+        parked = conn.execute(
+            "SELECT count(*) FROM outbox_events WHERE synced = 0 AND backlog_status = 'parked'"
         ).fetchone()[0]
         total_synced = conn.execute("SELECT count(*) FROM outbox_events WHERE synced = 1").fetchone()[0]
         return {
             "pending_events": total_pending,
             "backlog_failed": failed_attention,
+            "parked_events": parked,
             "synced_events": total_synced,
         }
 
@@ -647,3 +718,52 @@ def record_printer_state(printer_id: str, state: str, source: str, raw_data: Opt
             VALUES (?, ?, ?, ?)
         """, (printer_id, state, source, json.dumps(raw_data) if raw_data else None))
         conn.commit()
+
+
+# ---------------------------------------------------------------------------
+# Retention (bounded history)
+# ---------------------------------------------------------------------------
+
+_TERMINAL_JOB_STATUSES = ("completed", "failed", "canceled", "manual_review")
+_PRINTER_STATE_ROW_CAP = 5000
+
+
+def prune_history(retention_days: int = 30) -> Dict[str, int]:
+    """
+    Delete history older than retention_days. NEVER deletes:
+      - unsynced or parked outbox events,
+      - non-terminal jobs (claimed/processing/printing/...),
+      - jobs (and their attempts) that still have an unsynced outbox event.
+    Attempts are deleted before their jobs (foreign key).
+    """
+    days = max(1, int(retention_days))
+    cutoff = f"-{days} days"
+    counts: Dict[str, int] = {}
+    with get_connection() as conn:
+        def _run(label: str, sql: str, params: tuple = ()) -> None:
+            counts[label] = conn.execute(sql, params).rowcount
+
+        _run("printer_state_history",
+             "DELETE FROM printer_state_history WHERE recorded_at < datetime('now', ?)", (cutoff,))
+        _run("printer_state_history_cap",
+             "DELETE FROM printer_state_history WHERE id NOT IN "
+             "(SELECT id FROM printer_state_history ORDER BY id DESC LIMIT ?)", (_PRINTER_STATE_ROW_CAP,))
+        _run("command_history",
+             "DELETE FROM command_history WHERE status = 'ack_confirmed' AND executed_at < datetime('now', ?)", (cutoff,))
+        _run("outbox_events",
+             "DELETE FROM outbox_events WHERE synced = 1 AND synced_at < datetime('now', ?)", (cutoff,))
+        _run("nonces", "DELETE FROM nonces WHERE created_at < datetime('now', '-1 days')")
+
+        old_jobs = (
+            "SELECT order_id FROM local_jobs WHERE status IN ({st}) AND updated_at < datetime('now', ?) "
+            "AND order_id NOT IN (SELECT job_id FROM outbox_events WHERE synced = 0 AND job_id IS NOT NULL)"
+        ).format(st=",".join("?" * len(_TERMINAL_JOB_STATUSES)))
+        params = _TERMINAL_JOB_STATUSES + (cutoff,)
+        _run("print_attempts", f"DELETE FROM print_attempts WHERE order_id IN ({old_jobs})", params)
+        _run("local_jobs", f"DELETE FROM local_jobs WHERE order_id IN ({old_jobs})", params)
+        conn.commit()
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except Exception:
+            pass
+    return counts
