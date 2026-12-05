@@ -11,6 +11,73 @@
 
 ---
 
+## ✅ Project status (branch `hotfix/security-critical`)
+
+Verified by: `npm test` 220/220, `tsc --noEmit` clean, `next build` OK, Pi unit tests 97 OK. **Everything below was tested against mocks or in-memory databases only.** No real Postgres, Supabase, Cashfree sandbox, browser, Docker build, load test or Raspberry Pi has been used, so this branch is **not yet proven production-ready**. See `docs/IMPLEMENTATION_MATRIX.md` for the requirement-by-requirement table.
+
+### Done (in code, mock-tested)
+
+| Area | What changed |
+|---|---|
+| Admin auth | No password-less or master-password login, only scrypt hashes; DB sessions with 30 min idle / 12 h absolute timeout; CSRF checks; DB-backed login rate limit; temporary-password reset with forced change; password policy; RBAC enumeration test over every admin route; audit rows for sensitive actions; security headers (CSP is report-only until `CSP_ENFORCE=1`) |
+| Order access | Order lookup needs the order token; admin order list hides PINs; demo data not seeded in production; documents must belong to the caller's upload session |
+| PINs | `PIN_SALT` required, no salt in source; global DB-backed wrong-PIN cap (20 per 10 min); per-device rate key; optional per-order lockout; unique index script for active PINs |
+| Payments | Webhook: bad signature 401, bad JSON 400, transient error 500 (so Cashfree retries), duplicates idempotent; exact-paise amount and currency check; one atomic settlement path, PIN only after confirmed payment; redirects never count as proof; refund ids are deterministic; Cashfree calls have timeouts, GET retries and backoff; stuck-payment reconciliation; 20 min order expiry |
+| Uploads | Signed direct-to-Supabase upload; server-side finalize with file-signature check, size check and server page count; no client page hint; concurrency cap on finalize; delete needs ownership; old buffered route returns 410 |
+| Privacy cleanup | Real worker: unpaid orders cleaned after about 20 min, failed/cancelled after 15 min, completed immediately, active and manual-review orders never deleted; Cashfree asked before deleting uncertain orders; deletion verified by re-listing; retry with backoff; orphan scan (report only by default); authenticated cron endpoint |
+| Kiosk security | Per-device secrets, pairing codes (single use, 15 min), revoke and rotate, kiosk session cookie, `/kiosk` and `/api/kiosk/*` gated, HMAC v2 signs the device id (checked against the Python agent) |
+| Pi agent | `pycups` and IPP progress with no invented percentages; multi-method printer detection and full state set; B&W to Canon fallback only before printing starts; uncertain jobs go to manual review; non-blocking print thread; systemd watchdog; bounded SQLite history; pairing-based one-command installer; `printbar` CLI; update with SHA-256 check, drain and automatic rollback |
+| Platform | Landing page without prices; `/api/health` and `/api/ready`; env registry with startup check; structured log helper; configurable DB pool; optional DB TLS verification; CI (lint, typecheck, test, build, audit); k6 load-test scripts with thresholds set in advance; staging, deploy and rollback docs |
+
+### Pending
+
+**Must be done before real customers (needs you, hardware or live services):**
+- Run the five SQL files (see below) and set the new environment variables on Railway.
+- Cashfree sandbox test of the whole payment flow. Two fixes in the verify/poll/reconcile code (look up payments by our `PB-…` order id, and read the 2023-08-01 bare-array response) are unconfirmed. Also confirm the webhook signature format and that Cashfree accepts the 20 min expiry.
+- Real Supabase test of signed uploads and of deletion (bucket settings are listed below).
+- Run the load tests (A to E) against a staging deployment and write the report. None has been run.
+- Test on a real Raspberry Pi with both printers: the 14-point checklist in `raspberry-pi-agent/README.md`.
+- Back up the production database and test the restore. Do not run `drizzle-kit push`.
+- Pair the kiosk, then turn `ALLOW_LEGACY_GLOBAL_DEVICE_SECRET` off and delete `DEVICE_AUTH_SECRET`.
+- Rotate all admin passwords and revoke all sessions after deploying.
+- Decide the Pi release host URL (`PRINTBAR_RELEASE_BASE_URL`); no default exists.
+- Pilot rollout at SGU (internal, supervised, limited, then everyone).
+
+**Not built yet:**
+- Custom UPI Intent payment screen (the Cashfree checkout modal is still used). Needs a sandbox check of what the merchant account allows.
+- Fix `/demo`, which embeds the now-gated kiosk page.
+- Admin dashboard buttons for kiosk pairing, revoke and rotate (API routes exist).
+- Kiosk screen review (back and cancel behaviour, 10-inch scaling).
+- Backend support for the Pi's wider printer states, measured-progress flag and paper estimates (the agent sends them; the backend does not use them yet).
+- Hide revenue from the Maintenance role.
+- Plaintext PIN column (the customer's order page reads it).
+- Replace `seed-admin-fleet.js`, which overwrites admin passwords. **Never run it.**
+- Upgrade Next.js to 16.5.0 (the critical `next` audit finding stays open until then; the install failed on network errors).
+- Remove duplicate webhook route `/api/webhooks/cashfree` once only `/api/payments/webhook` is registered.
+- Tests that copy logic instead of importing `src/` should be converted; lint warnings (59) remain.
+- Pairing is not one DB transaction (a failure after the code is consumed needs a new code).
+- Rate limits for uploads are per process, so with several instances the limits multiply.
+
+### Environment changes needed on Railway for this release
+
+| Action | Variable | Value |
+|---|---|---|
+| **Add (required, app will not start without it)** | `PIN_SALT` | `openssl rand -hex 32` |
+| **Add** | `DEVICE_KEY_MASTER` | `openssl rand -hex 32` (server only; never on a Pi) |
+| **Add** | `CRON_SECRET` | `openssl rand -hex 32` (same value on the cron service) |
+| **Add** | `CLEANUP_URL` | cron service only: your web service URL |
+| **Rename** | `CASHFREE_APP_ID` / `CASHFREE_SECRET_KEY` to `CASHFREE_CLIENT_ID` / `CASHFREE_CLIENT_SECRET` | same values (old names still work as fallbacks) |
+| **Add (recommended)** | `CASHFREE_WEBHOOK_SECRET` | from the Cashfree webhook settings |
+| **Add (recommended)** | `DATABASE_CA_CERT` | Supabase database CA PEM, to verify the DB certificate |
+| **Temporarily add** | `ALLOW_LEGACY_GLOBAL_DEVICE_SECRET=true` | only while migrating the existing Pi; then set `false` |
+| **Remove after kiosk is paired** | `DEVICE_AUTH_SECRET`, `PRINTBAR_DEVICE_SECRET` | old shared secret |
+| **Remove after accounts exist** | `ADMIN_BOOTSTRAP_PASSWORD` | |
+| **Check on staging** | `TRUSTED_PROXY_HOPS`, `ADMIN_ALLOWED_ORIGINS` | wrong proxy settings can lock everyone out of admin or share one IP |
+| **Never set in production** | `ALLOW_PAYMENT_SIMULATION` | |
+| **No longer used** | `SUPABASE_ANON_KEY`, `TEMP_STORAGE_PATH`, `FILE_SERVING_SECRET` | delete |
+
+---
+
 ## 🏛 Architecture Overview
 
 ```
@@ -194,80 +261,27 @@ After deploying: rotate all admin passwords from Settings, revoke all sessions, 
    - Configure Wi-Fi / SSH
    - Enable SSH service
 
-### 3. Automated Kiosk & CUPS Provisioning
-Boot up the Raspberry Pi, open a terminal, and run:
+### 3. Install the agent (paired, one command)
+
+The Pi no longer uses a shared secret you type in. An admin authorises the kiosk, the installer pairs it, and the cloud issues a unique secret that is stored on the Pi with `0600` permissions.
+
+1. In the admin dashboard, issue a single-use pairing code for the kiosk (API: `POST /api/admin/kiosks/pairing-codes` with `{"deviceId":"PB-K01"}`; the code expires after 15 minutes).
+2. Build or download the release (`raspberry-pi-agent/release/build-release.sh`) and unpack it on the Pi.
+3. Run:
 
 ```bash
-# Clone the repository
-git clone https://github.com/kaleprem5152/PrintBar_Production.git /home/pi/printbar-source
-
-# Copy the agent folder into place
-cp -r /home/pi/printbar-source/raspberry-pi-agent /home/pi/printbar-agent
-cd /home/pi/printbar-agent
-
-# Make setup script executable and run it
-chmod +x setup.sh
-./setup.sh
+sudo ./install.sh --server https://YOUR-DOMAIN --pairing-code ABCD-EFGH-JKLM
 ```
 
-The script will automatically:
-1. Update system packages and install CUPS print server, CUPS client, Python 3, Chromium, and unclutter.
-2. Grant user `pi` lpadmin permissions and enable CUPS remote management.
-3. Create an isolated Python virtual environment (`venv`) and install all required libraries.
-4. Pre-register printer queues for **Kyocera_PA3500x** and **Canon_GX6170**.
-5. Install and enable systemd auto-start services (`printbar-agent.service` and `printbar-kiosk.service`).
-6. Configure display autostart to hide the mouse cursor and disable screen sleeping.
+Full steps, the `printbar` command-line tool, update/rollback and the on-device checklist are in `raspberry-pi-agent/README.md`.
 
-### 4. Configure Raspberry Pi Environment Variables
-Create the production configuration on the Pi:
+### 4. Pi environment variables
 
-```bash
-cp /home/pi/printbar-agent/.env.example /home/pi/printbar-agent/.env
-nano /home/pi/printbar-agent/.env
-```
+`/etc/printbar/printbar.env` is written by the pairing step (`CLOUD_API_URL`, `DEVICE_ID`, `DEVICE_AUTH_SECRET`, `PRINTBAR_AUTH_VERSION=2`). Do not edit the secret by hand. Optional tuning variables (`KYOCERA_IP`, `CANON_IP`, `POLL_INTERVAL_SECONDS`, `HISTORY_RETENTION_DAYS`, ...) are listed in `raspberry-pi-agent/.env.example` and its README. Queue names are `PRINTBAR_KYOCERA` and `PRINTBAR_CANON`.
 
-Enter your cloud deployment details:
-```env
-# Cloud API URL (no trailing slash)
-CLOUD_API_URL=https://your-domain.railway.app
+### 5. Kiosk browser
 
-# Device Identity (must match DEVICE_ID in cloud environment)
-DEVICE_ID=PB-K01
-
-# Shared secret for HMAC-SHA256 authentication (must match DEVICE_AUTH_SECRET in cloud)
-DEVICE_AUTH_SECRET=your_shared_device_secret_64_chars
-
-# CUPS Queue Names
-KYOCERA_QUEUE=Kyocera_PA3500x
-CANON_QUEUE=Canon_GX6170
-
-# Polling interval
-POLL_INTERVAL_SECONDS=3
-HEARTBEAT_INTERVAL_SECONDS=30
-```
-
-### 5. Update Kiosk Touchscreen URL
-Edit `/etc/systemd/system/printbar-kiosk.service`:
-```bash
-sudo nano /etc/systemd/system/printbar-kiosk.service
-```
-Replace the URL on line 25 with your live cloud kiosk URL:
-```ini
-ExecStart=/usr/bin/chromium-browser \
-    --kiosk \
-    --noerrdialogs \
-    --disable-infobars \
-    --disable-translate \
-    --no-first-run \
-    --fast \
-    --fast-start \
-    --disable-features=Translate \
-    --touch-events=enabled \
-    --enable-features=OverlayScrollbar \
-    --overscroll-history-navigation=0 \
-    https://your-domain.railway.app/kiosk
-```
-Save (`Ctrl+O`, `Enter`) and exit (`Ctrl+X`).
+The installer starts Chromium in kiosk mode with a one-time URL minted by the agent, so the browser never holds a device secret. A normal browser opening `/kiosk` is redirected to a "only available on a PrintBar kiosk" page.
 
 ### 6. Verify Printers in CUPS
 Connect both printers via USB, then check their status:

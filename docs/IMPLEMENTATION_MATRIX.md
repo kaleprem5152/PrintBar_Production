@@ -1,5 +1,7 @@
 # PrintBar — Implementation Matrix (2026-12-05)
 
+> **Superseded in part.** This matrix was written before the first wave of fixes. For the current done/pending list see the "Project status" section of the top-level `README.md`. The rows below describe the state at the start of the session.
+
 Basis: branch `hotfix/security-critical` at the commit that adds this file. Re-checked by hand against the source today; `npm test` 53/53, `tsc --noEmit` clean, `next build` OK (Next 16.2.6).
 Status codes: **V** implemented and verified · **U** implemented, not verified · **P** partial · **N** not implemented · **B** blocked by hardware/external service.
 This is a first pass: sections not yet read line by line are marked **U** or **P** and need the full audit in Phase 0 before any claim of readiness.
