@@ -13,6 +13,7 @@ import { db } from "@/db";
 import { orders } from "@/db/schema";
 import {
   findOrderByPin,
+  countRecentPinFailures,
   toPublic,
   logAuditEvent,
   syncOrderToPrintJob,
@@ -24,6 +25,10 @@ export const dynamic = "force-dynamic";
 const ipAttempts = new Map<string, number[]>();
 const MAX_IP_ATTEMPTS = 10;
 const WINDOW_MS = 60_000;
+// Global cap (all clients, stored in the DB): PINs are only 4 digits, so total
+// wrong guesses must be bounded no matter how many IPs the caller claims.
+const MAX_GLOBAL_FAILURES = 20;
+const GLOBAL_WINDOW_MS = 10 * 60_000;
 
 export async function POST(req: Request) {
   const now = Date.now();
@@ -46,6 +51,13 @@ export async function POST(req: Request) {
   }
 
   const cleanPin = pin.trim();
+
+  if ((await countRecentPinFailures(GLOBAL_WINDOW_MS)) >= MAX_GLOBAL_FAILURES) {
+    return Response.json(
+      { error: "Too many wrong PINs. Please wait a few minutes and try again." },
+      { status: 429, headers: { "Retry-After": "300" } },
+    );
+  }
 
   // Look up an active order with this PIN (searches both plaintext and HMAC-SHA256 hash)
   const o = await findOrderByPin(cleanPin);

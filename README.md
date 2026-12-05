@@ -101,6 +101,8 @@ Configure these in your production host (Railway / Vercel / Docker `.env`):
 | `SUPABASE_URL` | Supabase Project URL | `https://[ref].supabase.co` |
 | `SUPABASE_ANON_KEY` | Supabase public anon key | `eyJhbGci...` |
 | `SUPABASE_SERVICE_ROLE_KEY` | Supabase service role key (server-side only) | `eyJhbGci...` |
+| `PIN_SALT` | Required in production. Random secret for hashing order PINs (`openssl rand -hex 32`). Set it before deploy | `9f2c...` |
+| `DATABASE_CA_CERT` | Optional database CA (PEM). Enables TLS server verification | `-----BEGIN CERTIFICATE-----...` |
 | `CASHFREE_CLIENT_ID` | Cashfree Production Merchant App ID | `13782403bf98...` |
 | `CASHFREE_CLIENT_SECRET` | Cashfree Production Client Secret | `cfsk_ma_prod_...` |
 | `CASHFREE_ENV` | Gateway mode (`production` or `sandbox`) | `production` |

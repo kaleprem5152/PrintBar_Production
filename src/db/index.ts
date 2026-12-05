@@ -27,11 +27,17 @@ const globalForDb = globalThis as typeof globalThis & {
 
 const isRemote = databaseUrl.includes("supabase.co") || databaseUrl.includes("aws-") || databaseUrl.includes("pooler");
 
+// Supabase signs its server certificates with its own CA, so verification needs that CA.
+// Set DATABASE_CA_CERT (PEM text, "\n" escapes allowed) to verify the server; without it
+// the connection is encrypted but the server identity is NOT checked.
+const caCert = process.env.DATABASE_CA_CERT?.replace(/\\n/g, "\n");
+const remoteSsl = caCert ? { ca: caCert, rejectUnauthorized: true } : { rejectUnauthorized: false };
+
 export const pool =
   globalForDb.__printbarPool ??
   new Pool({
     connectionString: databaseUrl,
-    ssl: isRemote ? { rejectUnauthorized: false } : undefined,
+    ssl: isRemote ? remoteSsl : undefined,
     max: 10,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 10_000,

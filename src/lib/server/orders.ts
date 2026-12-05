@@ -1,6 +1,6 @@
 import "server-only";
 import { createHmac, randomBytes } from "crypto";
-import { and, desc, eq, gt, inArray, or } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, or, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { auditEvents, devices, orders, payments, printJobs, type OrderDoc } from "@/db/schema";
 import { PIN_TTL_HOURS } from "@/lib/config";
@@ -12,7 +12,9 @@ export type OrderRow = typeof orders.$inferSelect;
 
 /** Computes a keyed HMAC-SHA256 hash for secure PIN comparison & storage */
 export function hashPin(pin: string): string {
-  const salt = process.env.PIN_SALT || process.env.CASHFREE_CLIENT_SECRET || "printbar-pin-salt-production-2026";
+  // Production must set PIN_SALT: a salt that lives in source code protects nothing.
+  const salt = process.env.PIN_SALT || (isProduction() ? "" : "printbar-dev-pin-salt");
+  if (!salt) throw new Error("PIN_SALT must be set in production");
   return createHmac("sha256", salt).update(pin.trim()).digest("hex");
 }
 
@@ -167,7 +169,8 @@ const memoryOrders = new Map<string, OrderRow>();
 const memoryDevices = new Map<string, typeof devices.$inferSelect>();
 
 function initMemoryStore() {
-  if (memoryOrders.size > 0) return;
+  // Production has no demo data and no in-memory store (also keeps PIN_SALT off the import path).
+  if (isProduction() || memoryOrders.size > 0) return;
 
   const demoOrder: OrderRow = {
     id: 142,
@@ -1133,4 +1136,25 @@ export async function logAuditEvent(params: {
   } catch {
     // Fail silently in memory fallback mode
   }
+}
+
+
+/**
+ * Failed PIN lookups across ALL clients in the last `windowMs`.
+ * Stored in audit_events, so it survives restarts and cannot be dodged by
+ * spoofing X-Forwarded-For. Throws on DB error so callers fail closed.
+ */
+export async function countRecentPinFailures(windowMs: number): Promise<number> {
+  const since = new Date(Date.now() - windowMs);
+  const [row] = await db
+    .select({ n: sql<number>`count(*)::int` })
+    .from(auditEvents)
+    .where(
+      and(
+        eq(auditEvents.eventType, "pin_verified"),
+        gt(auditEvents.createdAt, since),
+        sql`${auditEvents.details}->>'outcome' = 'failed_not_found'`,
+      ),
+    );
+  return row?.n ?? 0;
 }

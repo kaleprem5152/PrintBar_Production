@@ -149,3 +149,17 @@ test("pdf-lib counts compressed-object-stream PDFs the old regex could not", asy
   const parsed = await PDFDocument.load(bytes, { ignoreEncryption: true, updateMetadata: false });
   assert.equal(parsed.getPageCount(), 7);
 });
+
+test("PIN hashing has no salt in source code; kiosk PIN check has a global DB-backed limit", () => {
+  const orders = src("src/lib/server/orders.ts");
+  assert.doesNotMatch(orders, /printbar-pin-salt-production/);
+  assert.match(orders, /PIN_SALT must be set in production/);
+  const route = src("src/app/api/kiosk/verify-pin/route.ts");
+  assert.match(route, /countRecentPinFailures\(GLOBAL_WINDOW_MS\)/);
+  assert.match(route, /status: 429/);
+});
+
+test("database TLS verification turns on when DATABASE_CA_CERT is set", () => {
+  const db = src("src/db/index.ts");
+  assert.match(db, /ca: caCert, rejectUnauthorized: true/);
+});
