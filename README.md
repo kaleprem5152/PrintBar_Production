@@ -106,9 +106,7 @@ Configure these in your production host (Railway / Vercel / Docker `.env`):
 | `CASHFREE_ENV` | Gateway mode (`production` or `sandbox`) | `production` |
 | `CASHFREE_API_VERSION` | API version | `2023-08-01` |
 | `CASHFREE_WEBHOOK_SECRET` | Secret from Cashfree Webhook dashboard | `your_webhook_signing_secret` |
-| `ADMIN_DEFAULT_USER` | Admin username | `admin` |
-| `ADMIN_DEFAULT_PASS` | Admin password | `your_secure_admin_password` |
-| `ADMIN_SESSION_SECRET` | JWT signing secret (>= 64 chars) | `openssl rand -hex 64` |
+| `ADMIN_BOOTSTRAP_PASSWORD` | Temporary password for admin accounts created on first start (only used when an account does not exist yet; must be changed at first login). Leave unset once accounts exist. | `openssl rand -base64 18` |
 | `DEVICE_ID` | Hardware Terminal ID | `PB-K01` |
 | `DEVICE_AUTH_SECRET` | Shared HMAC secret for Raspberry Pi | `your_shared_device_secret_64_chars` |
 | `FILE_SERVING_SECRET` | Secret for time-limited download URLs | `your_file_serving_secret_32_chars` |
@@ -256,9 +254,15 @@ sudo reboot
 
 ## 🛠 Operations & Admin Management
 
-Access the operations console at `https://your-domain.railway.app/admin`:
-- **Default Username:** `admin`
-- **Default Password:** `printbar2026` (change in production via `ADMIN_DEFAULT_PASS`)
+Access the operations console at `https://your-domain.railway.app/admin` and sign in with your staff email or username and password.
+
+**Admin accounts and passwords**
+- There is **no built-in default password**. On first start, the five standard accounts (`admin`, `super`, `ops`, `finance`, `maintenance` @printbar.in) are created only if `ADMIN_BOOTSTRAP_PASSWORD` is set, and each must change it at first login.
+- Startup never overwrites an existing account's password, active flag or lockout.
+- Accounts still on a previously published default password show a change-password banner until rotated.
+- Create, deactivate or reset other admins from **Settings → Users** (Super Admin only). Changing a user's role, status or password signs out their sessions.
+- Each admin API checks the server-side session and the role's permissions (Super Admin, Operations, Finance, Maintenance).
+- Five failed logins lock an account for 15 minutes. Sessions last 12 hours and end on logout.
 
 ### Capabilities:
 - **Live Revenue Metrics:** Real-time revenue, total sheets printed, and job success rates.
