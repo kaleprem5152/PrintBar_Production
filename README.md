@@ -76,6 +76,35 @@ Verified by: `npm test` 220/220, `tsc --noEmit` clean, `next build` OK, Pi unit 
 | **Never set in production** | `ALLOW_PAYMENT_SIMULATION` | |
 | **No longer used** | `SUPABASE_ANON_KEY`, `TEMP_STORAGE_PATH`, `FILE_SERVING_SECRET` | delete |
 
+### Deployment order (do not skip steps)
+
+1. Back up the production database and test the restore (`docs/RAILWAY_DEPLOY.md`, `docs/ROLLBACK.md`). Do not run `drizzle-kit push`.
+2. Run the five SQL files from "One-time manual steps" in the Supabase SQL editor.
+3. Configure the Supabase bucket, then set the Railway variables from the table above (keep `ALLOW_LEGACY_GLOBAL_DEVICE_SECRET=true` and the old `DEVICE_AUTH_SECRET` until step 7).
+4. Deploy the web service. Check `/api/health` (200) and `/api/ready` (200 means the database is reachable).
+5. Create the Railway cleanup cron service (`docs/CLEANUP.md`) and run it once; expect HTTP 200.
+6. Register only `/api/payments/webhook` with Cashfree. Run the sandbox payment tests first (success, failed, pending, cancelled, duplicate and delayed webhook, invalid signature, amount mismatch, refund).
+7. Pair the Pi (`raspberry-pi-agent/README.md`), confirm the heartbeat, then set `ALLOW_LEGACY_GLOBAL_DEVICE_SECRET=false` and delete `DEVICE_AUTH_SECRET`.
+8. In Settings: rotate every admin password, revoke all sessions, and check the audit log.
+9. Run the load tests against staging first (`loadtests/RUNBOOK.md`, thresholds in `loadtests/THRESHOLDS.md`), then a supervised pilot at SGU.
+10. After a real test document is verifiably deleted on Railway, set `CLEANUP_WORKER_DEPLOYED = true` in `src/components/site/site-config.ts`, and fill in the support contact there.
+
+### Known limitations and unverified items
+
+- **CSP is report-only.** Without nonces it still allows inline scripts, so it is not yet an XSS backstop. Check the browser console on `/`, `/print`, `/kiosk`, checkout and `/admin` on staging, then build with `CSP_ENFORCE=1`. Cashfree checkout under the full policy and any third-party fetches in the 3D kiosk scene are unchecked.
+- **Admin POSTs behind the proxy.** If Railway rewrites `Host` without `x-forwarded-host`, admin POSTs return 403; `ADMIN_ALLOWED_ORIGINS` is the escape hatch. Unchecked until tried on staging.
+- **Client IP.** `TRUSTED_PROXY_HOPS` must match Railway's real proxy chain. Wrong values either let clients spoof their IP or put everyone behind one IP (a global lockout at 20 failed logins).
+- **Upload limits.** Authorize allows 40 requests per minute per client IP and at most 4 finalizes run at once per process. Both are in memory per instance. Students sharing campus NAT may hit the limit; the load test is meant to show this.
+- **Supabase signed upload.** The exact response shape and raw-PUT behaviour follow the documented API but were never run. Signed tokens last about 2 hours; the app refuses to finalize uploads older than 15 minutes.
+- **Payment tests need sandbox credentials.** The simulation switch is disabled in the production image.
+- **Webhook details.** The 15 minute replay window is our choice (Cashfree publishes none). Signature is computed as timestamp + body with no separator; confirm in Cashfree's verification tool.
+- **Pairing** consumes the code, then activates the device in a second statement; a failure in between burns the code and needs a new one.
+- **Pi progress.** CUPS impressions count pages sent through the filter, not paper ejected. Whether these printers report impressions mid-job is unverified. Re-running `install.sh` or `printbar repair` can interrupt an active print.
+- **Pi updates.** A SHA256SUMS file from the same host proves integrity, not authenticity. An old non-versioned install must be reinstalled with a pairing code.
+- **Database TLS** is encrypted but not verified unless `DATABASE_CA_CERT` is set.
+- **Idle-expired admin sessions** write no audit row.
+- **Docker image** (Node base image moved from 20 to 22), the CI workflow and the k6 scripts have not been run.
+
 ---
 
 ## 🏛 Architecture Overview
