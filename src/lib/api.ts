@@ -3,6 +3,7 @@ import { db } from "@/db";
 import { auditLogs } from "@/db/schema";
 import { getAuth, type AuthUser } from "./auth";
 import type { Permission } from "./rbac";
+import { checkCrossSite, clientIpFromHeaders, configuredAllowedOrigins, isJsonContentType, isMutatingMethod } from "./server/security";
 
 export class ApiError extends Error {
   constructor(
@@ -24,8 +25,12 @@ export type Ctx<P> = {
 };
 
 export function clientIp(req: NextRequest): string | null {
-  return req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || req.headers.get("x-real-ip") || null;
+  // Trusted-hop aware (TRUSTED_PROXY_HOPS, default 1): the leftmost X-Forwarded-For entry is client-controlled.
+  return clientIpFromHeaders(req.headers);
 }
+
+/** Paths a user who still has a temporary/default password may call (so they can change it or sign out). */
+export const MUST_CHANGE_ALLOWED_PATHS = ["/api/admin/profile", "/api/admin/session", "/api/admin/me", "/api/admin/logout"];
 
 /** Wraps a route handler with authentication, RBAC, JSON-only mutations and uniform errors. */
 export function route<P = Record<string, string>>(
@@ -34,14 +39,20 @@ export function route<P = Record<string, string>>(
 ) {
   return async (req: NextRequest, ctx: { params: Promise<P> }): Promise<Response> => {
     try {
+      // CSRF: reject cross-site state-changing requests before touching the session.
+      if (checkCrossSite(req.headers, req.method, configuredAllowedOrigins())) throw new ApiError(403, "Cross-site request blocked");
       const user = await getAuth();
       if (!user) throw new ApiError(401, "Not authenticated");
+      if (user.mustChangePassword && !MUST_CHANGE_ALLOWED_PATHS.includes(req.nextUrl.pathname)) {
+        // 403, not 401: the client redirects to /login on 401.
+        throw new ApiError(403, "You must change your temporary password before continuing", { code: "password_change_required" });
+      }
       if (perm) {
         const need = Array.isArray(perm) ? perm : [perm];
         if (!need.some((p) => user.permissions.includes(p))) throw new ApiError(403, "You don't have permission to do this");
       }
-      const mutating = !["GET", "HEAD", "OPTIONS"].includes(req.method);
-      if (mutating && !(req.headers.get("content-type") ?? "").includes("application/json")) {
+      const mutating = isMutatingMethod(req.method);
+      if (mutating && !isJsonContentType(req.headers.get("content-type"))) {
         throw new ApiError(415, "JSON body required");
       }
       const params = (ctx?.params ? await ctx.params : {}) as P;
@@ -74,6 +85,11 @@ export function route<P = Record<string, string>>(
   };
 }
 
+/** Super Admin only. Used for actions that can grant access or end other people's access (users.manage alone is not enough). */
+export function requireSuperAdmin(user: Pick<AuthUser, "role">, what = "This action") {
+  if (user.role !== "super_admin") throw new ApiError(403, `${what} is limited to Super Admins`);
+}
+
 export async function audit(
   c: { user: Pick<AuthUser, "id" | "name" | "role"> | null; ip?: string | null },
   action: string,
@@ -88,9 +104,22 @@ export async function audit(
     action,
     entity: entity ?? null,
     entityId: entityId != null ? String(entityId) : null,
-    details,
+    details: redactSecrets(details) as Record<string, unknown>,
     ip: c.ip ?? null,
   });
+}
+
+const SECRET_KEY = /pass(word)?|secret|token|authorization|cookie|(^|[^a-z])pin([^a-z]|$)|pinhash|temp(orary)?pw/i;
+/** Defence in depth: audit details must never carry credentials, even if a caller passes them by mistake. */
+export function redactSecrets(v: unknown, depth = 0): unknown {
+  if (depth > 6 || v == null) return v;
+  if (Array.isArray(v)) return v.map((x) => redactSecrets(x, depth + 1));
+  if (typeof v === "object" && !(v instanceof Date)) {
+    return Object.fromEntries(
+      Object.entries(v as Record<string, unknown>).map(([k, x]) => [k, SECRET_KEY.test(k) && typeof x !== "boolean" ? "[redacted]" : redactSecrets(x, depth + 1)]),
+    );
+  }
+  return v;
 }
 
 /* ── validation helpers ── */

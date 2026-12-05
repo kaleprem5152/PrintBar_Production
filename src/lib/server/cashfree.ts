@@ -10,32 +10,20 @@
  *   - Webhook security: https://docs.cashfree.com/docs/webhook-security
  */
 import "server-only";
-import { createHmac, timingSafeEqual } from "crypto";
+import {
+  cashfreeHttp,
+  normalisePaymentList,
+  resolveCashfreeConfig,
+  verifyWebhookSignature,
+  type CashfreeConfig,
+} from "@/lib/server/payments-core";
 
-export function getCashfreeConfig() {
-  const clientId = (process.env.CASHFREE_CLIENT_ID ?? "").trim();
-  const clientSecret = (process.env.CASHFREE_CLIENT_SECRET ?? "").trim();
-  const rawEnv = (process.env.CASHFREE_ENV ?? "").trim().toLowerCase();
-
-  // Auto-detect production vs sandbox if key format indicates it, or honor CASHFREE_ENV
-  let env: "sandbox" | "production" = "sandbox";
-  if (clientSecret.includes("_prod_")) {
-    env = "production";
-  } else if (clientSecret.includes("_test_")) {
-    env = "sandbox";
-  } else if (rawEnv === "production" || rawEnv === "prod") {
-    env = "production";
-  }
-
-  const baseUrl =
-    env === "production"
-      ? "https://api.cashfree.com/pg"
-      : "https://sandbox.cashfree.com/pg";
-
-  const apiVersion = process.env.CASHFREE_API_VERSION?.trim() || "2023-08-01";
-  const appBaseUrl = (process.env.APP_BASE_URL?.trim() || "http://localhost:3000").replace(/\/$/, "");
-
-  return { clientId, clientSecret, env, baseUrl, apiVersion, appBaseUrl };
+/**
+ * The only reader of Cashfree env vars (see resolveCashfreeConfig for the
+ * canonical names and legacy fallbacks).
+ */
+export function getCashfreeConfig(): CashfreeConfig {
+  return resolveCashfreeConfig(process.env);
 }
 
 // ─── Types ─────────────────────────────────────────────────────────────────────
@@ -81,38 +69,10 @@ export type CashfreeRefundResult = {
 
 async function cfRequest<T>(
   path: string,
-  options: { method: "GET" | "POST"; body?: unknown }
+  options: { method: "GET" | "POST"; body?: unknown; idempotencyKey?: string }
 ): Promise<{ ok: boolean; data: T; status: number; error?: string }> {
-  const { clientId, clientSecret, baseUrl, apiVersion } = getCashfreeConfig();
-
-  if (!clientId || !clientSecret) {
-    throw new Error("Cashfree credentials not configured. Set CASHFREE_CLIENT_ID and CASHFREE_CLIENT_SECRET.");
-  }
-
-  const res = await fetch(`${baseUrl}${path}`, {
-    method:  options.method,
-    headers: {
-      "x-client-id":     clientId,
-      "x-client-secret": clientSecret,
-      "x-api-version":   apiVersion,
-      "Content-Type":    "application/json",
-      "Accept":          "application/json",
-    },
-    body: options.body ? JSON.stringify(options.body) : undefined,
-  });
-
-  const data = await res.json() as T;
-
-  if (!res.ok) {
-    const errData = data as { message?: string; code?: string };
-    return {
-      ok:     false,
-      data,
-      status: res.status,
-      error:  errData.message ?? `Cashfree API error ${res.status}`,
-    };
-  }
-  return { ok: true, data, status: res.status };
+  // 10s timeout; GETs are retried (2x, exponential backoff + jitter), POSTs never are.
+  return cashfreeHttp<T>(getCashfreeConfig(), path, options);
 }
 
 // ─── Create a Cashfree order ────────────────────────────────────────────────────
@@ -153,6 +113,9 @@ export async function createCashfreeOrder(params: {
     order_id:       params.internalOrderId,
     order_amount:   params.amount,
     order_currency: "INR",
+    // Unpaid checkouts expire on Cashfree's side too, so the cleanup worker can
+    // see EXPIRED and delete the documents. (Cashfree enforces its own minimum; unchecked.)
+    order_expiry_time: new Date(Date.now() + 20 * 60_000).toISOString(),
     customer_details: {
       customer_id:    params.internalOrderId,
       customer_phone: params.customerPhone ?? "9999999999",
@@ -197,30 +160,24 @@ export async function createCashfreeOrder(params: {
 // ─── Verify payment status ─────────────────────────────────────────────────────
 
 /**
- * Verify a payment by fetching the order status from Cashfree.
+ * Verify a payment by fetching the order's payments from Cashfree.
  * NEVER trust the browser for this — always verify server-side.
+ *
+ * `orderId` is the MERCHANT order id (our PB-YYYY-NNNNN, which create-order
+ * sends to Cashfree as `order_id`), not the numeric cf_order_id that we store in
+ * orders.cashfree_order_id. The caller must still compare `amount` with the
+ * stored order (amountMatches) before settling.
  */
-export async function verifyCashfreePayment(cfOrderId: string): Promise<{
+export async function verifyCashfreePayment(orderId: string): Promise<{
   paid:          boolean;
   paymentId:     string;
   paymentStatus: string;
   amount:        number;
+  currency:      string;
   paymentMethod: string;
   paymentTime:   string;
 }> {
-  const result = await cfRequest<{
-    order_status?: string;
-    cf_order_id?:  string;
-    order_amount?: number;
-    payments?: Array<{
-      cf_payment_id:   string;
-      payment_status:  string;
-      payment_amount:  number;
-      payment_method:  Record<string, unknown>;
-      payment_time:    string;
-    }>;
-    message?: string;
-  }>(`/orders/${cfOrderId}/payments`, {
+  const result = await cfRequest<unknown>(`/orders/${encodeURIComponent(orderId)}/payments`, {
     method: "GET",
   });
 
@@ -228,16 +185,17 @@ export async function verifyCashfreePayment(cfOrderId: string): Promise<{
     throw new Error(result.error ?? "Failed to verify Cashfree payment");
   }
 
-  const payments = result.data.payments ?? [];
+  const payments = normalisePaymentList(result.data);
   const successPayment = payments.find((p) => p.payment_status === "SUCCESS");
 
   if (!successPayment) {
     const latestPayment = payments[0];
     return {
       paid:          false,
-      paymentId:     latestPayment?.cf_payment_id ?? "",
-      paymentStatus: (latestPayment?.payment_status as any) ?? "PENDING",
+      paymentId:     latestPayment?.cf_payment_id != null ? String(latestPayment.cf_payment_id) : "",
+      paymentStatus: latestPayment?.payment_status ?? "PENDING",
       amount:        latestPayment?.payment_amount ?? 0,
+      currency:      latestPayment?.payment_currency ?? "INR",
       paymentMethod: extractPaymentMethod(latestPayment?.payment_method ?? {}),
       paymentTime:   latestPayment?.payment_time ?? "",
     };
@@ -245,11 +203,12 @@ export async function verifyCashfreePayment(cfOrderId: string): Promise<{
 
   return {
     paid:          true,
-    paymentId:     successPayment.cf_payment_id,
+    paymentId:     String(successPayment.cf_payment_id ?? ""),
     paymentStatus: "SUCCESS",
-    amount:        successPayment.payment_amount,
-    paymentMethod: extractPaymentMethod(successPayment.payment_method),
-    paymentTime:   successPayment.payment_time,
+    amount:        successPayment.payment_amount ?? 0,
+    currency:      successPayment.payment_currency ?? "INR",
+    paymentMethod: extractPaymentMethod(successPayment.payment_method ?? {}),
+    paymentTime:   successPayment.payment_time ?? "",
   };
 }
 
@@ -269,7 +228,7 @@ export async function getCashfreeOrder(orderId: string): Promise<{
     order_amount?: number;
     order_status?: string;
     created_at?: string;
-  }>(`/orders/${orderId}`, {
+  }>(`/orders/${encodeURIComponent(orderId)}`, {
     method: "GET",
   });
 
@@ -310,8 +269,9 @@ export async function createCashfreeRefund(params: {
     status_description?: string;
     created_at?:         string;
     message?:            string;
-  }>(`/orders/${params.orderId}/refunds`, {
+  }>(`/orders/${encodeURIComponent(params.orderId)}/refunds`, {
     method: "POST",
+    idempotencyKey: params.refundId,
     body: {
       refund_amount: params.refundAmount,
       refund_id:     params.refundId,
@@ -357,7 +317,7 @@ export async function getCashfreeRefundStatus(
     refund_note?:        string;
     status_description?: string;
     created_at?:         string;
-  }>(`/orders/${orderId}/refunds/${refundId}`, {
+  }>(`/orders/${encodeURIComponent(orderId)}/refunds/${encodeURIComponent(refundId)}`, {
     method: "GET",
   });
 
@@ -395,7 +355,7 @@ function extractPaymentMethod(method: Record<string, unknown>): string {
  *
  * Cashfree signs webhooks using HMAC-SHA256:
  *   1. Concatenate: timestamp + raw request body (as string)
- *   2. Compute HMAC-SHA256 using CASHFREE_WEBHOOK_SECRET (or CASHFREE_CLIENT_SECRET) as the key
+ *   2. Compute HMAC-SHA256 using CASHFREE_WEBHOOK_SECRET (or the client secret) as the key
  *   3. Base64-encode the result
  *   4. Compare with the x-webhook-signature header
  */
@@ -404,29 +364,12 @@ export function verifyCashfreeWebhookSignature(
   timestamp: string,
   signature: string
 ): boolean {
-  const { clientSecret } = getCashfreeConfig();
-  const secretKey = process.env.CASHFREE_WEBHOOK_SECRET?.trim() || clientSecret;
-
-  if (!secretKey) {
+  const { webhookSecret } = getCashfreeConfig();
+  if (!webhookSecret) {
     console.error("[cashfree] Webhook secret / client secret not set — cannot verify webhook");
     return false;
   }
-  if (!timestamp || !signature) return false;
-
-  try {
-    const message  = timestamp + rawBody;
-    const expected = createHmac("sha256", secretKey)
-      .update(message)
-      .digest("base64");
-
-    const expectedBuf = Buffer.from(expected, "utf8");
-    const givenBuf    = Buffer.from(signature, "utf8");
-
-    if (expectedBuf.length !== givenBuf.length) return false;
-    return timingSafeEqual(expectedBuf, givenBuf);
-  } catch {
-    return false;
-  }
+  return verifyWebhookSignature(rawBody, timestamp, signature, webhookSecret);
 }
 
 // ─── Environment check ─────────────────────────────────────────────────────────

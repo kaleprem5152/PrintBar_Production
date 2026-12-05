@@ -1,10 +1,10 @@
 import "server-only";
-import { randomBytes } from "crypto";
 import { and, desc, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { orders, refundTransactions, type OrderRow } from "@/db/schema";
 import { createCashfreeRefund, getCashfreeRefundStatus } from "./cashfree";
 import { logAuditEvent, syncOrderToPrintJob } from "./orders";
+import { deriveRefundId, isPgUniqueViolation } from "./payments-core";
 
 export type RefundScenario =
   | "kiosk_unreachable"
@@ -152,10 +152,44 @@ export async function executeOrderRefund(params: {
     throw new Error(`Requested refund ₹${refundAmount} exceeds available refundable balance ₹${maxAvailable}.`);
   }
 
-  const uniqueSuffix = randomBytes(4).toString("hex");
-  const refundId = `ref_${order.orderId}_${uniqueSuffix}`;
-  const idempotencyKey = `idemp_${order.orderId}_${refundAmount}_${uniqueSuffix}`;
+  // ── Deterministic refund identity (retries must never double-refund) ───────
+  // refund_id = ref_<order>_<attempt>, attempt = (rows already recorded for this order) + 1.
+  //  1. A live/successful row for the same amount => this is a retry of a refund that
+  //     already exists: return it, call nothing.
+  //  2. A FAILED row recorded because our call to Cashfree threw (no cfResponse: timeout,
+  //     5xx, crash) is AMBIGUOUS, since Cashfree may have created the refund. Reuse its refund_id
+  //     (and x-idempotency-key) so Cashfree de-duplicates instead of paying twice.
+  //  3. A FAILED row that Cashfree answered (cfResponse set) is definitive => next attempt number.
+  //  Two concurrent callers compute the same id; Cashfree de-dups the call and the
+  //  unique cashfree_refund_id / idempotency_key columns de-dup the row.
+  const priorRows = await db.select().from(refundTransactions).where(eq(refundTransactions.orderId, order.orderId));
+  const sameAmountRows = priorRows.filter((r) => r.requestedAmount === refundAmount);
+  const existing = sameAmountRows.find((r) =>
+    ["REFUND_REQUESTED", "REFUND_PROCESSING", "REFUNDED", "REFUND_REQUIRES_REVIEW", "SUCCESS", "PENDING"].includes(r.status),
+  );
+  if (existing) {
+    return {
+      success: existing.status !== "REFUND_REQUIRES_REVIEW",
+      status: existing.status,
+      refundId: existing.cashfreeRefundId,
+      cashfreeRefundId: existing.cashfreeRefundId,
+    };
+  }
+  const ambiguous = sameAmountRows.find((r) => r.status === "REFUND_FAILED" && !r.cfResponse);
+  const refundId = ambiguous?.cashfreeRefundId ?? deriveRefundId(order.orderId, priorRows.length + 1);
+  const idempotencyKey = `idemp_${refundId}`;
   const now = new Date();
+
+  // Insert a new row, or overwrite the ambiguous failed row when re-using its refund id.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const writeRefundRow = async (tx: any, values: typeof refundTransactions.$inferInsert) => {
+    if (ambiguous) {
+      const { createdAt: _c, ...rest } = values;
+      await tx.update(refundTransactions).set({ ...rest, cfResponse: values.cfResponse ?? null }).where(eq(refundTransactions.id, ambiguous.id));
+    } else {
+      await tx.insert(refundTransactions).values(values);
+    }
+  };
 
   // If flagged for manual review, record as REFUND_REQUIRES_REVIEW without calling Cashfree
   if (params.forceManualReview) {
@@ -170,7 +204,7 @@ export async function executeOrderRefund(params: {
         })
         .where(eq(orders.id, order.id));
 
-      await tx.insert(refundTransactions).values({
+      await writeRefundRow(tx, {
         orderId:              order.orderId,
         cashfreePaymentId:    order.cashfreePaymentId ?? "",
         cashfreeRefundId:     refundId,
@@ -220,7 +254,7 @@ export async function executeOrderRefund(params: {
 
     await db.transaction(async (tx) => {
       // Insert into refund_transactions
-      await tx.insert(refundTransactions).values({
+      await writeRefundRow(tx, {
         orderId:              order.orderId,
         cashfreePaymentId:    order.cashfreePaymentId ?? "",
         cashfreeRefundId:     cfRefund.cfRefundId,
@@ -271,11 +305,15 @@ export async function executeOrderRefund(params: {
       cashfreeRefundId: cfRefund.cfRefundId,
     };
   } catch (err) {
+    if (isPgUniqueViolation(err)) {
+      // A concurrent call with the same deterministic refund id already recorded it.
+      return { success: true, status: "REFUND_PROCESSING", refundId, cashfreeRefundId: refundId };
+    }
     const errMsg = err instanceof Error ? err.message : "Unknown Cashfree refund error";
     console.error(`[refund] Cashfree refund failed for ${order.orderId}:`, err);
 
     await db.transaction(async (tx) => {
-      await tx.insert(refundTransactions).values({
+      await writeRefundRow(tx, {
         orderId:           order.orderId,
         cashfreePaymentId: order.cashfreePaymentId ?? "",
         cashfreeRefundId:  refundId,

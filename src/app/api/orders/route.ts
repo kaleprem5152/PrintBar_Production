@@ -13,10 +13,13 @@ import { HARDWARE, PRICING } from "@/lib/config";
 import { calculatePrintQuote, type PagesPerSheet } from "@/lib/pricing";
 import { createOrderRecord, logAuditEvent } from "@/lib/server/orders";
 import { readMeta, type FileMeta } from "@/lib/server/files";
+import { hashToken } from "@/lib/server/upload-core";
+import { attachUploadsToOrder, draftOwnsDocs } from "@/lib/server/upload-store";
 
 export const dynamic = "force-dynamic";
 
 type Body = {
+  draftToken?:    string;
   docs?:          { id: string; name: string; size: number; pages: number; range?: string | null; estimated?: boolean; kind?: string }[];
   copies?:        number;
   colorMode?:     string;
@@ -58,6 +61,15 @@ export async function POST(req: Request) {
   }
   if (!HARDWARE.orientations.includes(orientation)) {
     return Response.json({ error: "Orientation not supported." }, { status: 400 });
+  }
+
+  // Every document must belong to the caller's upload session (draft token), so one
+  // customer can never order another customer's file even if its id leaks.
+  if (typeof b.draftToken !== "string" || !/^[0-9a-f]{64}$/.test(b.draftToken)) {
+    return Response.json({ error: "Your upload session expired. Please upload your documents again." }, { status: 409 });
+  }
+  if (!(await draftOwnsDocs(hashToken(b.draftToken), b.docs.map((d) => d.id)))) {
+    return Response.json({ error: "These documents are not available. Please upload them again." }, { status: 409 });
   }
 
   // Page counts come from the server's own upload record — never trust client metadata
@@ -149,6 +161,7 @@ export async function POST(req: Request) {
   });
 
   const orderId = row.orderId;
+  await attachUploadsToOrder(orderId, b.docs.map((d) => d.id));
 
   await logAuditEvent({
     eventType: "order_created",

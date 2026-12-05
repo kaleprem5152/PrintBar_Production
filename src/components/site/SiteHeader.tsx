@@ -26,7 +26,7 @@ export function SiteHeader() {
   return (
     <header
       className={`sticky top-0 z-50 transition-colors ${
-        scrolled || open ? "border-b border-line/70 bg-paper/85 backdrop-blur-xl" : "border-b border-transparent"
+        scrolled || open ? "border-b border-line bg-paper" : "border-b border-transparent"
       }`}
     >
       <div className="mx-auto flex h-16 max-w-7xl items-center justify-between px-5 lg:px-8">
@@ -49,7 +49,7 @@ export function SiteHeader() {
           </Link>
           <button
             type="button"
-            className="inline-flex h-10 w-10 items-center justify-center rounded-full border border-line bg-white/60 md:hidden"
+            className="inline-flex h-10 w-10 items-center justify-center rounded-full border border-ink/30 bg-white md:hidden"
             aria-label={open ? "Close menu" : "Open menu"}
             aria-expanded={open}
             onClick={() => setOpen((v) => !v)}

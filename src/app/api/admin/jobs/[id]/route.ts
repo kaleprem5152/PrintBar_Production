@@ -9,6 +9,15 @@ import { getGroup } from "@/lib/settings";
 
 export const dynamic = "force-dynamic";
 
+/**
+ * Admin "retry" enqueues a `print_job` device command, but the kiosk agent (raspberry-pi-agent/agent.py
+ * _execute_command) has no handler for it and answers "Unsupported command". The retry attempt would sit
+ * "queued" forever and the customer would never get a print. Disabled until the agent/queue integration exists.
+ */
+const RETRY_ENABLED = false as boolean;
+const RETRY_DISABLED_REASON =
+  "Retry is temporarily disabled: the kiosk agent cannot run admin retry commands yet, so the job would never print. Issue a refund or ask the customer to re-print at the kiosk.";
+
 export const GET = route<{ id: string }>("jobs.view", async ({ params, user }) => {
   const [job] = await db.select().from(printJobs).where(eq(printJobs.id, params.id));
   if (!job) throw new ApiError(404, "Job not found");
@@ -26,7 +35,7 @@ export const GET = route<{ id: string }>("jobs.view", async ({ params, user }) =
     refunds: canPay ? rs : [],
     attempts,
     logs,
-    retry: retryEligibility(job, payment, rs, attempts, proc.maxRetries),
+    retry: RETRY_ENABLED ? retryEligibility(job, payment, rs, attempts, proc.maxRetries) : { ok: false as const, reason: RETRY_DISABLED_REASON },
     cancel: cancelEligibility(job),
     refund: computeEligibility(job, payment, rs),
     gateway: cashfreeStatus().configured,
@@ -41,6 +50,7 @@ export const POST = route<{ id: string }>(["jobs.manage", "refunds.manage"], asy
   if (!user.permissions.includes(need)) throw new ApiError(403, "You don't have permission to do this");
   const id = params.id;
   if (action === "retry") {
+    if (!RETRY_ENABLED) throw new ApiError(409, RETRY_DISABLED_REASON);
     const r = await retryJob(id, user);
     await audit({ user, ip }, "job.retry", "job", id, r);
     return { ok: true, message: `Retry queued on ${r.printerId}${r.failover ? " (failover printer)" : ""}. Waiting for the kiosk agent to pick it up — no new payment was created.` };

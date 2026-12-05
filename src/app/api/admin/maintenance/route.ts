@@ -1,3 +1,4 @@
+import { audit } from "@/lib/api";
 import { authorizeAdmin } from "@/lib/server/admin-auth";
 import { logAuditEvent, setDeviceMaintenance } from "@/lib/server/orders";
 
@@ -13,8 +14,8 @@ export async function POST(req: Request) {
     maintenanceMode?: boolean;
   };
 
-  if (!deviceId || maintenanceMode === undefined) {
-    return Response.json({ error: "deviceId and maintenanceMode are required." }, { status: 400 });
+  if (typeof deviceId !== "string" || !deviceId || typeof maintenanceMode !== "boolean") {
+    return Response.json({ error: "deviceId and maintenanceMode (true/false) are required." }, { status: 400 });
   }
 
   await setDeviceMaintenance(deviceId, maintenanceMode);
@@ -25,6 +26,8 @@ export async function POST(req: Request) {
     actorId: admin,
     details: { action: "toggle_maintenance", maintenanceMode },
   });
+
+  await audit({ user: authz.user, ip: authz.ip }, "kiosk.maintenance", "device", deviceId, { maintenanceMode });
 
   return Response.json({ ok: true, deviceId, maintenanceMode });
 }

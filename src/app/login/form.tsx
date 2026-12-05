@@ -16,11 +16,12 @@ export default function LoginForm({ next }: { next: string }) {
     setBusy(true);
     setError("");
     try {
-      await api("/api/auth/login", {
+      const r = await api<{ mustChangePassword?: boolean }>("/api/auth/login", {
         method: "POST",
-        body: { email: email.trim(), password: password.trim() },
+        body: { email: email.trim(), password },
       });
-      window.location.href = next;
+      // Temporary / reset passwords must be changed before anything else works.
+      window.location.href = r.mustChangePassword ? "/admin/settings?tab=profile" : next;
     } catch (err) {
       setError((err as Error).message);
       setBusy(false);

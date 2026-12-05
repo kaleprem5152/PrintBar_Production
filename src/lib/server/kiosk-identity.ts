@@ -1,0 +1,57 @@
+import "server-only";
+import { cookies } from "next/headers";
+import { pool } from "@/db";
+import {
+  KIOSK_COOKIE,
+  createSqlStore,
+  validateKioskSessionValue,
+  type IdentityStore,
+} from "./kiosk-identity-core";
+
+/** Production store: raw SQL on the shared pg pool (same tables as drizzle schema). */
+export const identityStore: IdentityStore = createSqlStore((text, params) =>
+  pool.query(text, params as unknown[]) as Promise<{ rows: Record<string, unknown>[] }>,
+);
+
+export function deviceKeyMaster(): string {
+  return process.env.DEVICE_KEY_MASTER || "";
+}
+
+/**
+ * Legacy global DEVICE_AUTH_SECRET is accepted only when ALLOW_LEGACY_GLOBAL_DEVICE_SECRET=true.
+ * Unset: allowed outside production only; in production the default is OFF.
+ */
+export function legacyGlobalSecretAllowed(): boolean {
+  const v = (process.env.ALLOW_LEGACY_GLOBAL_DEVICE_SECRET ?? "").trim().toLowerCase();
+  if (v === "true") return true;
+  if (v === "false") return false;
+  return process.env.NODE_ENV !== "production";
+}
+
+export function clientIpOf(req: Request): string | null {
+  return req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || req.headers.get("x-real-ip") || null;
+}
+
+export type KioskSession = { deviceId: string };
+
+/** Reads and validates the kiosk cookie (hash lookup, revocation, device status). */
+export async function getKioskSession(): Promise<KioskSession | null> {
+  const jar = await cookies();
+  const v = jar.get(KIOSK_COOKIE)?.value;
+  if (!v) return null;
+  try {
+    const r = await validateKioskSessionValue(identityStore, v);
+    return r.ok ? { deviceId: r.deviceId } : null;
+  } catch {
+    return null; // fail closed
+  }
+}
+
+/** For /api/kiosk/* handlers: returns the session or a 401 Response. */
+export async function requireKioskSession(): Promise<{ ok: true; session: KioskSession } | { ok: false; res: Response }> {
+  const session = await getKioskSession();
+  if (!session) {
+    return { ok: false, res: Response.json({ error: "This endpoint is only available on a PrintBar kiosk." }, { status: 401, headers: { "Cache-Control": "no-store" } }) };
+  }
+  return { ok: true, session };
+}

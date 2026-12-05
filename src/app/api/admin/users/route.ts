@@ -1,19 +1,19 @@
 import { and, desc, eq, gt, isNull, ne } from "drizzle-orm";
 import { db } from "@/db";
 import { adminSessions, adminUsers } from "@/db/schema";
-import { ApiError, audit, oneOf, route, str } from "@/lib/api";
+import { ApiError, audit, oneOf, requireSuperAdmin, route, str } from "@/lib/api";
 import { hashPassword } from "@/lib/auth";
 import { ALL_PERMISSIONS, ROLES, type Permission, type Role } from "@/lib/rbac";
 import { allRolePermissions, getSetting, setSetting } from "@/lib/settings";
+import { checkPasswordPolicy, generateTempPassword } from "@/lib/server/security";
 
 export const dynamic = "force-dynamic";
 
 const roleKeys = Object.keys(ROLES) as Role[];
 
-function checkPassword(pw: string) {
-  if (pw.length < 10 || !/[a-z]/.test(pw) || !/[A-Z]/.test(pw) || !/\d/.test(pw)) {
-    throw new ApiError(400, "Password must be 10+ characters with upper-case, lower-case and a number");
-  }
+function checkPassword(pw: string, email?: string) {
+  const problem = checkPasswordPolicy(pw, { email });
+  if (problem) throw new ApiError(400, problem);
 }
 
 export const GET = route("users.manage", async () => {
@@ -26,20 +26,30 @@ export const GET = route("users.manage", async () => {
 });
 
 export const POST = route("users.manage", async ({ user, ip, body }) => {
+  requireSuperAdmin(user, "Creating admins");
   const b = await body();
   const email = str(b.email, "Email", { max: 120 }).toLowerCase();
   if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw new ApiError(400, "Enter a valid email");
-  const password = str(b.password, "Temporary password", { max: 100 });
-  checkPassword(password);
+  // No password supplied -> the server generates a one-time temporary password.
+  const supplied = typeof b.password === "string" && b.password.trim() !== "";
+  const password = supplied ? str(b.password, "Temporary password", { max: 100 }) : generateTempPassword();
+  if (supplied) checkPassword(password, email);
   const [row] = await db
     .insert(adminUsers)
-    .values({ email, name: str(b.name, "Name", { max: 80 }), role: oneOf(b.role, "Role", roleKeys), passwordHash: hashPassword(password) })
+    .values({ email, name: str(b.name, "Name", { max: 80 }), role: oneOf(b.role, "Role", roleKeys), passwordHash: hashPassword(password), mustChangePassword: true })
     .returning();
   await audit({ user, ip }, "user.create", "user", row.id, { email, role: row.role });
-  return { ok: true, message: "Admin created. They must change the temporary password after first login." };
+  return {
+    ok: true,
+    temporaryPassword: supplied ? undefined : password,
+    message: supplied
+      ? "Admin created. They must change the temporary password after first login."
+      : `Admin created. Temporary password (shown once, copy it now): ${password}`,
+  };
 });
 
 export const PATCH = route("users.manage", async ({ user, ip, body }) => {
+  requireSuperAdmin(user, "Changing admin accounts");
   const b = await body();
   const id = Number(b.id);
   const [target] = await db.select().from(adminUsers).where(eq(adminUsers.id, id));
@@ -48,11 +58,14 @@ export const PATCH = route("users.manage", async ({ user, ip, body }) => {
   if (b.role !== undefined) patch.role = oneOf(b.role, "Role", roleKeys);
   if (b.active !== undefined) patch.active = !!b.active;
   if (b.unlock) { patch.lockedUntil = null; patch.failedLogins = 0; }
+  let temporaryPassword: string | undefined;
   if (b.resetPassword) {
-    const pw = str(b.resetPassword, "Password", { max: 100 });
-    checkPassword(pw);
-    patch.passwordHash = hashPassword(pw);
+    // Always server-generated (any client-supplied value is ignored): shown once, must be changed at next login.
+    temporaryPassword = generateTempPassword();
+    patch.passwordHash = hashPassword(temporaryPassword);
     patch.mustChangePassword = true;
+    patch.failedLogins = 0;
+    patch.lockedUntil = null;
   }
   if (id === user.id && (patch.role || patch.active === false)) throw new ApiError(400, "You can't change your own role or deactivate yourself");
   if ((patch.role && patch.role !== "super_admin" && target.role === "super_admin") || (patch.active === false && target.role === "super_admin")) {
@@ -64,12 +77,27 @@ export const PATCH = route("users.manage", async ({ user, ip, body }) => {
   if (patch.active === false || patch.passwordHash || patch.role) {
     await db.update(adminSessions).set({ revokedAt: new Date() }).where(and(eq(adminSessions.userId, id), isNull(adminSessions.revokedAt)));
   }
-  await audit({ user, ip }, "user.update", "user", id, { role: patch.role, active: patch.active, passwordReset: !!patch.passwordHash, unlock: !!b.unlock });
-  return { ok: true, message: "User updated" + (patch.passwordHash || patch.role || patch.active === false ? " — their sessions were signed out." : "") };
+  await audit({ user, ip }, "user.update", "user", id, {
+    roleFrom: patch.role ? target.role : undefined,
+    roleTo: patch.role,
+    active: patch.active,
+    passwordReset: !!patch.passwordHash,
+    unlock: !!b.unlock,
+  });
+  if (patch.role) await audit({ user, ip }, "role.assign", "user", id, { from: target.role, to: patch.role });
+  const signedOut = patch.passwordHash || patch.role || patch.active === false ? " — their sessions were signed out." : "";
+  return {
+    ok: true,
+    temporaryPassword,
+    message: temporaryPassword
+      ? `Temporary password for ${target.email} (shown once, copy it now): ${temporaryPassword}. They must change it at next sign-in${signedOut}`
+      : "User updated" + signedOut,
+  };
 });
 
 /** Edit the permission matrix for a role (Super Admin is always full-access). */
 export const PUT = route("users.manage", async ({ user, ip, body }) => {
+  requireSuperAdmin(user, "Editing role permissions");
   const b = await body();
   const role = oneOf(b.role, "Role", roleKeys);
   if (role === "super_admin") throw new ApiError(400, "Super Admin permissions can't be reduced");

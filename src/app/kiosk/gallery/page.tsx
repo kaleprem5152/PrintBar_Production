@@ -1,5 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { redirect } from "next/navigation";
+import { getKioskSession } from "@/lib/server/kiosk-identity";
 import { Scaled } from "@/components/kiosk/FitStage";
 import { CompletedScreen, ErrorScreen, IdleScreen, PinScreen, PrintingScreen, RetrievedScreen } from "@/components/kiosk/screens";
 import { SAMPLE_ORDER } from "@/components/kiosk/types";
@@ -23,7 +25,10 @@ function Card({ n, title, children }: { n: string; title: string; children: Reac
   );
 }
 
-export default function Gallery() {
+export const dynamic = "force-dynamic";
+
+export default async function Gallery() {
+  if (!(await getKioskSession())) redirect("/kiosk-unavailable");
   return (
     <div className="min-h-svh bg-paper">
       <header className="border-b border-line/70">

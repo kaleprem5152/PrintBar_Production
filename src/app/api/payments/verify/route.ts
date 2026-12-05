@@ -6,9 +6,11 @@
  */
 import "server-only";
 import { randomBytes } from "crypto";
-import { findByToken, generatePin, logAuditEvent, markOrderPaid, toPublic } from "@/lib/server/orders";
-import { verifyCashfreePayment, isCashfreeConfigured } from "@/lib/server/cashfree";
+import { findByToken, logAuditEvent, settleConfirmedPayment, toPublic } from "@/lib/server/orders";
+import { isCashfreeConfigured } from "@/lib/server/cashfree";
+import { confirmAndSettleOrder } from "@/lib/server/reconciliation";
 import { canMarkPaid } from "@/lib/server/security";
+import { expectedPaise } from "@/lib/server/payments-core";
 
 export const dynamic = "force-dynamic";
 
@@ -48,13 +50,13 @@ export async function POST(req: Request) {
       );
     }
 
-    const pin = await generatePin();
     const paymentId = `sim_pay_${randomBytes(6).toString("hex")}`;
-    const updated = await markOrderPaid({
+    const { order: updated } = await settleConfirmedPayment({
       orderId: order.orderId,
       paymentId,
-      pin,
       paymentMethod: method ?? "test_gateway",
+      amountPaise: expectedPaise(order),
+      source: "simulation",
     });
 
     await logAuditEvent({
@@ -71,30 +73,23 @@ export async function POST(req: Request) {
   }
 
   try {
-    const result = await verifyCashfreePayment(order.cashfreeOrderId);
+    // The request body (and any redirect) is never proof of payment: ask Cashfree,
+    // require SUCCESS + exact amount, then settle through the one-way guard.
+    const r = await confirmAndSettleOrder(order, "verify");
 
-    if (!result.paid) {
+    if (r.state === "mismatch") {
+      return Response.json(
+        { error: "Payment amount could not be confirmed. Please contact the operator." },
+        { status: 409 }
+      );
+    }
+    if (r.state === "pending") {
       return Response.json(
         { error: "Payment has not been confirmed yet. Please wait a moment and try again." },
         { status: 402 }
       );
     }
-
-    const pin = await generatePin();
-    const updated = await markOrderPaid({
-      orderId: order.orderId,
-      paymentId: result.paymentId,
-      pin,
-      paymentMethod: result.paymentMethod,
-    });
-
-    await logAuditEvent({
-      eventType: "payment_success",
-      orderId:   order.orderId,
-      details:   { cfPaymentId: result.paymentId, amount: result.amount, source: "verify_endpoint" },
-    });
-
-    return Response.json(toPublic(updated, true));
+    return Response.json(toPublic(r.order, true));
   } catch (err) {
     console.error("[verify] Cashfree verification failed:", err);
     return Response.json(

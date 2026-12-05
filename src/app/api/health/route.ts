@@ -1,13 +1,11 @@
-import { db } from "@/db";
-import { sql } from "drizzle-orm";
-
+// Liveness probe: proves the Node process serves requests. Deliberately no DB access,
+// so a database outage does not make the platform restart a healthy web process.
 export const dynamic = "force-dynamic";
 
-export async function GET() {
-  try {
-    await db.execute(sql`select 1`);
-    return Response.json({ ok: true });
-  } catch {
-    return Response.json({ ok: false }, { status: 500 });
-  }
+export function GET() {
+  return Response.json({ ok: true, status: "live", uptimeSeconds: Math.round(process.uptime()) }, { headers: { "Cache-Control": "no-store" } });
+}
+
+export function HEAD() {
+  return new Response(null, { status: 200, headers: { "Cache-Control": "no-store" } });
 }

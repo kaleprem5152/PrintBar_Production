@@ -1,297 +1,126 @@
 /**
  * POST /api/payments/webhook
  *
- * Receives and processes Cashfree payment webhooks.
+ * Receives Cashfree payment/refund webhooks. Decision logic lives in
+ * processCashfreeWebhook (src/lib/server/payments-core.ts, unit-tested); this
+ * file only wires it to the database.
+ *
+ * Status contract:
+ *   401 bad signature or stale timestamp | 400 body is not JSON | 503 secret missing
+ *   200 unknown event / unknown order / already processed / amount mismatch (recorded)
+ *   500 transient DB or processing error -> Cashfree retries
  *
  * Security:
- * - Verifies the x-webhook-signature header using HMAC-SHA256
- * - Uses raw request body for signature verification (before any JSON parsing)
- * - Idempotent: duplicate webhooks for the same payment are safely ignored
- * - Never starts printing based solely on the webhook; updates DB status only
+ * - HMAC-SHA256 over the RAW body (read with req.text() before any parsing)
+ * - Order id AND amount must match the stored order before an order is marked paid
+ * - Settlement is one atomic, one-way guarded UPDATE (settleConfirmedPayment):
+ *   duplicate events never create a second PIN or payment row
  *
- * After a successful webhook, the Raspberry Pi agent polls for PAID orders
- * and claims them for printing.
- *
- * Documentation: https://docs.cashfree.com/docs/webhook-security
+ * Documentation: https://www.cashfree.com/docs/payments/online/webhooks/signature-verification
  */
 import "server-only";
-import { and, eq, inArray } from "drizzle-orm";
-import { canMarkPaid, PAYABLE_STATUSES } from "@/lib/server/security";
+import { eq } from "drizzle-orm";
 import { db } from "@/db";
-import { orders, paymentTransactions, refundTransactions } from "@/db/schema";
-import { verifyCashfreeWebhookSignature } from "@/lib/server/cashfree";
-import { generatePin, hashPin, logAuditEvent, syncOrderToPrintJob } from "@/lib/server/orders";
-import { PIN_TTL_HOURS } from "@/lib/config";
+import { orders, refundTransactions } from "@/db/schema";
+import { canMarkPaid } from "@/lib/server/security";
+import { getCashfreeConfig } from "@/lib/server/cashfree";
+import {
+  processCashfreeWebhook,
+  toPaise,
+  webhookToleranceFromEnv,
+  type WebhookDeps,
+} from "@/lib/server/payments-core";
+import { logAuditEvent, markPaymentFailed, settleConfirmedPayment, syncOrderToPrintJob } from "@/lib/server/orders";
 
 export const dynamic = "force-dynamic";
-
-// Prevent edge runtime — we need Node.js crypto
 export const runtime = "nodejs";
 
 export async function POST(req: Request) {
-  // ── 1. Read the raw body for signature verification ──────────────────────
   const rawBody = await req.text();
 
-  // ── 2. Extract Cashfree signature headers ─────────────────────────────────
-  const timestamp = req.headers.get("x-webhook-timestamp") ?? "";
-  const signature = req.headers.get("x-webhook-signature") ?? "";
+  const deps: WebhookDeps = {
+    secret: getCashfreeConfig().webhookSecret,
+    now: () => Date.now(),
+    toleranceSeconds: webhookToleranceFromEnv(),
+    isPayable: canMarkPaid,
+    log: (m) => console.log(`[webhook] ${m}`),
 
-  // ── 3. Verify webhook signature ───────────────────────────────────────────
-  if (!verifyCashfreeWebhookSignature(rawBody, timestamp, signature)) {
-    console.error("[webhook] Signature verification failed");
-    // Return 200 to prevent Cashfree from retrying — this is intentionally
-    // a silent failure (don't reveal signature mismatch to callers)
-    return new Response("ok", { status: 200 });
-  }
+    loadOrder: async (orderId) => {
+      const [o] = await db.select().from(orders).where(eq(orders.orderId, orderId));
+      return o ? { id: o.id, orderId: o.orderId, status: o.status, amount: o.amount, amountPaise: o.amountPaise } : null;
+    },
 
-  // ── 4. Parse the payload ──────────────────────────────────────────────────
-  let payload: {
-    type?: string;
-    data?: {
-      order?: {
-        order_id?: string;
-        order_amount?: number;
-      };
-      payment?: {
-        cf_payment_id?: string;
-        payment_status?: string;
-        payment_amount?: number;
-        payment_method?: Record<string, unknown>;
-        payment_time?: string;
-      };
-    };
-  };
+    settlePaid: async ({ order, cfPaymentId, paymentMethod, paymentAmount, eventType, paymentTime }) => {
+      const r = await settleConfirmedPayment({
+        orderId: order.orderId,
+        paymentId: cfPaymentId,
+        paymentMethod,
+        amountPaise: toPaise(paymentAmount),
+        source: "webhook",
+        webhookPayload: { type: eventType, payment_time: paymentTime }, // no PII stored
+      });
+      if (r.transitioned) {
+        await logAuditEvent({
+          eventType: "payment_success",
+          orderId: order.orderId,
+          details: { cfPaymentId, amount: paymentAmount, method: paymentMethod, source: "webhook" },
+        });
+      }
+      return { transitioned: r.transitioned };
+    },
 
-  try {
-    payload = JSON.parse(rawBody);
-  } catch {
-    console.error("[webhook] Invalid JSON payload");
-    return new Response("ok", { status: 200 });
-  }
+    settleFailed: async ({ order, cfPaymentId, paymentStatus }) => {
+      const moved = await markPaymentFailed({ orderId: order.orderId, cfPaymentId, paymentStatus });
+      if (moved) {
+        await logAuditEvent({ eventType: "payment_failed", orderId: order.orderId, details: { cfPaymentId, paymentStatus } });
+      }
+    },
 
-  const eventType    = payload.type ?? "";
-  const internalOrderId = payload.data?.order?.order_id ?? "";
-  const cfPaymentId  = payload.data?.payment?.cf_payment_id ?? "";
-  const paymentStatus = payload.data?.payment?.payment_status ?? "";
-  const paymentAmount = payload.data?.payment?.payment_amount ?? 0;
-  const paymentMethod = payload.data?.payment?.payment_method ?? {};
-  const paymentTime   = payload.data?.payment?.payment_time ?? "";
+    recordRejected: async ({ orderId, reason, details }) => {
+      console.error(`[webhook] Rejected payment event for ${orderId}: ${reason}`);
+      await logAuditEvent({ eventType: "payment_failed", orderId, details: { reason, ...details } });
+    },
 
-  console.log(`[webhook] Event: ${eventType} | Order: ${internalOrderId} | Payment: ${cfPaymentId} | Status: ${paymentStatus}`);
-
-  // ── 5. Process refund events ──────────────────────────────────────────────
-  if (eventType.startsWith("REFUND_")) {
-    const refundData = (payload.data as any)?.refund;
-    const cfRefundId = refundData?.cf_refund_id;
-    const refOrderId = refundData?.order_id || internalOrderId;
-    const rfStatus = (refundData?.refund_status || "").toUpperCase();
-    const rfAmount = Number(refundData?.refund_amount || 0);
-
-    console.log(`[webhook] Refund event: ${eventType} | Order: ${refOrderId} | CF Refund ID: ${cfRefundId} | Status: ${rfStatus}`);
-
-    if (refOrderId) {
+    applyRefundEvent: async ({ eventType, data, orderId }) => {
+      const refund = data.refund ?? {};
+      const cfRefundId = refund.cf_refund_id != null ? String(refund.cf_refund_id) : undefined;
+      const rfStatus = String(refund.refund_status ?? "").toUpperCase();
+      const rfAmount = Number(refund.refund_amount ?? 0);
       const now = new Date();
+
       if (rfStatus === "SUCCESS") {
         await db
           .update(orders)
           .set({ refundStatus: "REFUNDED", refundedAmount: Math.round(rfAmount), updatedAt: now })
-          .where(eq(orders.orderId, refOrderId));
-
+          .where(eq(orders.orderId, orderId));
         if (cfRefundId) {
           await db
             .update(refundTransactions)
             .set({ status: "SUCCESS", completedAmount: rfAmount, completedAt: now, updatedAt: now })
             .where(eq(refundTransactions.cashfreeRefundId, cfRefundId));
         }
-
-        await logAuditEvent({
-          eventType: "refund_completed",
-          orderId: refOrderId,
-          details: { cfRefundId, amount: rfAmount, source: "webhook" },
-        });
+        await logAuditEvent({ eventType: "refund_completed", orderId, details: { cfRefundId, amount: rfAmount, source: "webhook", eventType } });
       } else if (rfStatus === "FAILED") {
-        await db
-          .update(orders)
-          .set({ refundStatus: "REFUND_FAILED", updatedAt: now })
-          .where(eq(orders.orderId, refOrderId));
-
+        await db.update(orders).set({ refundStatus: "REFUND_FAILED", updatedAt: now }).where(eq(orders.orderId, orderId));
         if (cfRefundId) {
           await db
             .update(refundTransactions)
-            .set({ status: "FAILED", failureReason: refundData?.status_description || "Cashfree reported failed", updatedAt: now })
+            .set({ status: "FAILED", failureReason: refund.status_description || "Cashfree reported failed", updatedAt: now })
             .where(eq(refundTransactions.cashfreeRefundId, cfRefundId));
         }
       }
-      await syncOrderToPrintJob(refOrderId);
-    }
+      await syncOrderToPrintJob(orderId);
+    },
+  };
 
-    return new Response("ok", { status: 200 });
-  }
-
-  // ── 6. Only process payment events from here ──────────────────────────────
-  if (!eventType.startsWith("PAYMENT_")) {
-    return new Response("ok", { status: 200 });
-  }
-
-  if (!internalOrderId) {
-    console.error("[webhook] Missing order_id in webhook payload");
-    return new Response("ok", { status: 200 });
-  }
-
-  // ── 7. Load the order ─────────────────────────────────────────────────────
-  const [order] = await db
-    .select()
-    .from(orders)
-    .where(eq(orders.orderId, internalOrderId));
-
-  if (!order) {
-    console.error(`[webhook] Order ${internalOrderId} not found`);
-    return new Response("ok", { status: 200 });
-  }
-
-  // ── 8. Idempotency: skip if already processed ─────────────────────────────
-  // Any order already paid or further along (pin_accepted, printing, failed,
-  // refund_pending, manual review, ...) is never touched by a payment event again.
-  if (!canMarkPaid(order.status)) {
-    console.log(`[webhook] Order ${internalOrderId} already processed (status: ${order.status}), skipping`);
-    return new Response("ok", { status: 200 });
-  }
-
-  // ── 9. Check for duplicate CF payment ID in transaction log ───────────────
-  if (cfPaymentId) {
-    const [existing] = await db
-      .select()
-      .from(paymentTransactions)
-      .where(
-        and(
-          eq(paymentTransactions.cashfreePaymentId, cfPaymentId),
-          eq(paymentTransactions.status, "success")
-        )
-      );
-    if (existing) {
-      console.log(`[webhook] Payment ${cfPaymentId} already recorded, skipping`);
-      return new Response("ok", { status: 200 });
-    }
-  }
-
-  // ── 9. Process SUCCESS payment ────────────────────────────────────────────
-  if (paymentStatus === "SUCCESS") {
-    // Verify the amount matches what we expect
-    if (Math.round(paymentAmount) !== order.amount) {
-      console.error(
-        `[webhook] Amount mismatch for ${internalOrderId}: expected ${order.amount}, got ${paymentAmount}`
-      );
-      await logAuditEvent({
-        eventType: "payment_failed",
-        orderId:   internalOrderId,
-        details:   { reason: "amount_mismatch", expected: order.amount, received: paymentAmount },
-      });
-      return new Response("ok", { status: 200 });
-    }
-
-    try {
-      const pin = await generatePin();
-      const expiresAt = new Date(Date.now() + PIN_TTL_HOURS * 3600 * 1000);
-      const now = new Date();
-
-      await db.transaction(async (tx) => {
-        // Update order to PAID and issue PIN
-        await tx
-          .update(orders)
-          .set({
-            status:            "paid",
-            pin,
-            pinHash:           hashPin(pin),
-            pinAttempts:       0,
-            pinLockedUntil:    null,
-            expiresAt,
-            paidAt:            now,
-            cashfreePaymentId: cfPaymentId,
-            updatedAt:         now,
-          })
-          // Atomic guard against a concurrent verify/poll that already issued a PIN.
-          .where(and(eq(orders.id, order.id), inArray(orders.status, [...PAYABLE_STATUSES])));
-
-        // Record the successful payment transaction
-        await tx
-          .insert(paymentTransactions)
-          .values({
-            orderId:           internalOrderId,
-            cashfreeOrderId:   order.cashfreeOrderId ?? "",
-            cashfreePaymentId: cfPaymentId,
-            status:            "success",
-            amount:            order.amount,
-            currency:          "INR",
-            paymentMethod:     extractMethodName(paymentMethod),
-            webhookReceivedAt: now,
-            webhookPayload:    { type: eventType, payment_time: paymentTime }, // No PII stored
-            processedAt:       now,
-          })
-          .onConflictDoNothing();
-      });
-
-      await logAuditEvent({
-        eventType: "payment_success",
-        orderId:   internalOrderId,
-        details:   { cfPaymentId, amount: paymentAmount, method: extractMethodName(paymentMethod) },
-      });
-
-      await syncOrderToPrintJob(internalOrderId);
-
-      console.log(`[webhook] Payment SUCCESS for ${internalOrderId} — PIN issued, order queued`);
-    } catch (err) {
-      console.error(`[webhook] Failed to process payment for ${internalOrderId}:`, err);
-      // Do not return 500 — Cashfree will retry, which could cause issues
-      // The reconciliation job will pick this up
-    }
-  }
-
-  // ── 10. Process FAILED / other payment events ─────────────────────────────
-  if (paymentStatus === "FAILED" || paymentStatus === "USER_DROPPED" || paymentStatus === "CANCELLED") {
-    try {
-      await db.transaction(async (tx) => {
-        await tx
-          .update(orders)
-          .set({ status: "payment_failed", updatedAt: new Date() })
-          .where(and(eq(orders.id, order.id), eq(orders.status, "pending_payment")));
-
-        if (cfPaymentId) {
-          await tx
-            .insert(paymentTransactions)
-            .values({
-              orderId:           internalOrderId,
-              cashfreeOrderId:   order.cashfreeOrderId ?? "",
-              cashfreePaymentId: cfPaymentId,
-              status:            "failed",
-              amount:            order.amount,
-              currency:          "INR",
-              webhookReceivedAt: new Date(),
-            })
-            .onConflictDoNothing();
-        }
-      });
-
-      await logAuditEvent({
-        eventType: "payment_failed",
-        orderId:   internalOrderId,
-        details:   { cfPaymentId, paymentStatus },
-      });
-
-      await syncOrderToPrintJob(internalOrderId);
-    } catch (err) {
-      console.error(`[webhook] Failed to record payment failure for ${internalOrderId}:`, err);
-    }
-  }
-
-  // Always return 200 to acknowledge receipt
-  return new Response("ok", { status: 200 });
-}
-
-function extractMethodName(method: Record<string, unknown>): string {
-  if (method.upi)        return "upi";
-  if (method.card)       return "card";
-  if (method.netbanking) return "netbanking";
-  if (method.wallet)     return "wallet";
-  if (method.emi)        return "emi";
-  return "unknown";
+  const result = await processCashfreeWebhook(
+    {
+      rawBody,
+      timestamp: req.headers.get("x-webhook-timestamp") ?? "",
+      signature: req.headers.get("x-webhook-signature") ?? "",
+    },
+    deps,
+  );
+  if (result.status === 401) console.error("[webhook] Signature or timestamp verification failed");
+  return new Response(result.body, { status: result.status });
 }

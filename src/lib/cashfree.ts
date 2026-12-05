@@ -1,7 +1,12 @@
+import { resolveCashfreeConfig } from "@/lib/server/payments-core";
+
 /**
- * Cashfree Payments (PG v2023-08-01) server-side client.
+ * Cashfree Payments (PG v2023-08-01) server-side client (admin refund engine).
  * Credentials come ONLY from environment variables and are never returned to the browser.
- *   CASHFREE_APP_ID, CASHFREE_SECRET_KEY, CASHFREE_ENV=sandbox|production, CASHFREE_WEBHOOK_SECRET (optional; defaults to secret key)
+ * Canonical: CASHFREE_CLIENT_ID, CASHFREE_CLIENT_SECRET, CASHFREE_ENV=sandbox|production,
+ * CASHFREE_WEBHOOK_SECRET (optional; defaults to the client secret).
+ * Deprecated fallbacks still accepted: CASHFREE_APP_ID, CASHFREE_SECRET_KEY.
+ * All reading goes through resolveCashfreeConfig (src/lib/server/payments-core.ts).
  */
 export class GatewayError extends Error {
   constructor(
@@ -14,20 +19,21 @@ export class GatewayError extends Error {
 }
 
 export function cashfreeStatus() {
-  const configured = !!(process.env.CASHFREE_APP_ID && process.env.CASHFREE_SECRET_KEY);
+  const c = resolveCashfreeConfig(process.env);
   return {
-    configured,
-    environment: process.env.CASHFREE_ENV === "production" ? "production" : "sandbox",
-    appIdHint: process.env.CASHFREE_APP_ID ? `${process.env.CASHFREE_APP_ID.slice(0, 3)}••••••••` : null,
-    secretSet: !!process.env.CASHFREE_SECRET_KEY,
-    webhookSecretSet: !!(process.env.CASHFREE_WEBHOOK_SECRET || process.env.CASHFREE_SECRET_KEY),
+    configured: !!(c.clientId && c.clientSecret),
+    environment: c.env,
+    appIdHint: c.clientId ? `${c.clientId.slice(0, 3)}••••••••` : null,
+    secretSet: !!c.clientSecret,
+    webhookSecretSet: !!c.webhookSecret,
   };
 }
 
 async function cf<T>(path: string, init: RequestInit = {}): Promise<T> {
   const st = cashfreeStatus();
   if (!st.configured) throw new GatewayError(503, "Cashfree credentials are not configured on this backend");
-  const base = st.environment === "production" ? "https://api.cashfree.com/pg" : "https://sandbox.cashfree.com/pg";
+  const cfg = resolveCashfreeConfig(process.env);
+  const base = cfg.baseUrl;
   let res: Response;
   try {
     res = await fetch(base + path, {
@@ -35,9 +41,9 @@ async function cf<T>(path: string, init: RequestInit = {}): Promise<T> {
       signal: AbortSignal.timeout(15_000),
       headers: {
         "content-type": "application/json",
-        "x-api-version": "2023-08-01",
-        "x-client-id": process.env.CASHFREE_APP_ID!,
-        "x-client-secret": process.env.CASHFREE_SECRET_KEY!,
+        "x-api-version": cfg.apiVersion,
+        "x-client-id": cfg.clientId,
+        "x-client-secret": cfg.clientSecret,
         ...(init.headers ?? {}),
       },
     });

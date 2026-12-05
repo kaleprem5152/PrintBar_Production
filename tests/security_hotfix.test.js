@@ -127,15 +127,18 @@ test("demo seed and memory store are skipped in production; paid transition is g
   const orders = src("src/lib/server/orders.ts");
   assert.match(orders, /export async function ensureSeed\(\) \{\s*if \(seeded\) return;[\s\S]{0,200}if \(isProduction\(\)\)/);
   assert.match(orders, /inArray\(orders\.status, \[\.\.\.PAYABLE_STATUSES\]\)/);
-  assert.match(src("src/app/api/payments/webhook/route.ts"), /inArray\(orders\.status, \[\.\.\.PAYABLE_STATUSES\]\)/);
+  // The webhook settles through settleConfirmedPayment (guarded UPDATE in orders.ts, checked above).
+  assert.match(src("src/app/api/payments/webhook/route.ts"), /settleConfirmedPayment\(/);
   assert.match(src("src/app/api/payments/verify/route.ts"), /!canMarkPaid\(order\.status\)/);
 });
 
 test("upload prices PDFs from a real pdf-lib parse, never a client hint or the regex", () => {
-  const up = src("src/app/api/upload/route.ts");
+  // Parsing moved to the direct-upload finalize step (src/lib/server/upload-core.ts).
+  const up = src("src/lib/server/upload-core.ts");
   assert.doesNotMatch(up, /pagesHint/);
   assert.doesNotMatch(up, /countPdfPages\(/);
   assert.match(up, /PDFDocument\.load\(buf/);
+  assert.doesNotMatch(src("src/app/api/upload/route.ts"), /formData\(|arrayBuffer\(/);
 });
 
 test("pdf-lib counts compressed-object-stream PDFs the old regex could not", async () => {

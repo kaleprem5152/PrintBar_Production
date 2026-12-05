@@ -2,9 +2,10 @@ import "server-only";
 import { createHmac, randomBytes } from "crypto";
 import { and, desc, eq, gt, inArray, or, sql } from "drizzle-orm";
 import { db } from "@/db";
-import { auditEvents, devices, orders, payments, printJobs, type OrderDoc } from "@/db/schema";
+import { auditEvents, devices, orders, payments, paymentTransactions, printJobs, type OrderDoc } from "@/db/schema";
 import { PIN_TTL_HOURS } from "@/lib/config";
 import { canMarkPaid, isProduction, PAYABLE_STATUSES } from "@/lib/server/security";
+import { isActivePinUniqueViolation, resolveCashfreeConfig } from "@/lib/server/payments-core";
 
 export type OrderRow = typeof orders.$inferSelect;
 
@@ -305,7 +306,7 @@ function initMemoryStore() {
     id: "PB-K01",
     name: "PrintBar Kiosk 01",
     location: "Central Library · Ground floor",
-    secretHash: "demo",
+    secretHash: "demo", secretSalt: null, pairedAt: null, revokedAt: null, // devices cols added by kiosk stream
     isActive: true,
     lastHeartbeat: new Date(),
     kyoceraReady: true,
@@ -322,7 +323,7 @@ function initMemoryStore() {
     id: "PB-K02",
     name: "PrintBar Kiosk 02",
     location: "Engineering Block · Lobby",
-    secretHash: "demo",
+    secretHash: "demo", secretSalt: null, pairedAt: null, revokedAt: null, // devices cols added by kiosk stream
     isActive: true,
     lastHeartbeat: new Date(),
     kyoceraReady: true,
@@ -339,7 +340,7 @@ function initMemoryStore() {
     id: "PB-K03",
     name: "PrintBar Kiosk 03",
     location: "Student Centre · Level 1",
-    secretHash: "demo",
+    secretHash: "demo", secretSalt: null, pairedAt: null, revokedAt: null, // devices cols added by kiosk stream
     isActive: true,
     lastHeartbeat: new Date(),
     kyoceraReady: true,
@@ -358,8 +359,11 @@ initMemoryStore();
 // ─── PIN management ───────────────────────────────────────────────────────────
 
 /** Generate a 4-digit PIN not currently in use by any active order */
-export async function generatePin(): Promise<string> {
-  const usedPins = new Set<string>();
+export async function generatePin(exclude?: Iterable<string>): Promise<string> {
+  // `exclude` lets a caller that lost an insert race on the active-PIN unique
+  // index avoid drawing the same PIN again (e.g. an expired-but-unswept order
+  // still holds it in the index although generatePin ignores expired rows).
+  const usedPins = new Set<string>(exclude ?? []);
 
   try {
     const activeOrders = await db
@@ -555,7 +559,7 @@ export async function getKioskState(id = "PB-K01"): Promise<string> {
 
 export function signPayment(orderId: string, paymentId: string) {
   const { createHmac } = require("crypto");
-  const secret = process.env.CASHFREE_CLIENT_SECRET || "printbar-test-secret";
+  const secret = resolveCashfreeConfig(process.env).clientSecret || "printbar-test-secret";
   return createHmac("sha256", secret).update(`${orderId}|${paymentId}`).digest("hex");
 }
 
@@ -894,6 +898,157 @@ export async function markOrderPaid(params: {
   }
 
   throw new Error("Order not found to mark as paid");
+}
+
+export type SettleResult = { order: OrderRow; transitioned: boolean };
+
+/**
+ * Single settlement path for a payment that has ALREADY been confirmed and
+ * amount-checked by the caller (webhook / verify / poll / reconciliation).
+ *
+ * - One atomic UPDATE guarded by PAYABLE_STATUSES: only one concurrent caller
+ *   transitions the order and issues a PIN; everyone else gets
+ *   `transitioned: false` and the existing row (no second PIN, no reset of
+ *   completed/refunded/failed orders).
+ * - The payment_transactions row is written in the same transaction and only by
+ *   the caller that transitioned, so duplicates cannot create extra rows.
+ * - If two orders race for the same PIN, the active-PIN unique index
+ *   (drizzle/manual/payments-001-active-pin-unique.sql) rejects one insert and
+ *   we retry with a fresh PIN. Without that index the race is still possible
+ *   (generatePin only checks, it does not reserve).
+ */
+export async function settleConfirmedPayment(params: {
+  orderId: string;
+  paymentId: string;
+  paymentMethod?: string;
+  amountPaise: number;
+  source: "webhook" | "verify" | "poll" | "reconciliation" | "simulation";
+  webhookPayload?: Record<string, unknown>;
+}): Promise<SettleResult> {
+  const tried = new Set<string>();
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const pin = await generatePin(tried);
+    try {
+      return await settleOnce(params, pin);
+    } catch (err) {
+      if (isActivePinUniqueViolation(err)) {
+        tried.add(pin);
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new Error("Could not allocate a unique PIN after 6 attempts");
+}
+
+async function settleOnce(
+  params: Parameters<typeof settleConfirmedPayment>[0],
+  pin: string,
+): Promise<SettleResult> {
+  const now = new Date();
+  const expiresAt = expiryFromNow();
+  const pinHash = hashPin(pin);
+
+  try {
+    const out = await db.transaction(async (tx) => {
+      const [u] = await tx
+        .update(orders)
+        .set({
+          status: "paid",
+          pin,
+          pinHash,
+          pinAttempts: 0,
+          pinLockedUntil: null,
+          cashfreePaymentId: params.paymentId,
+          paymentMethod: params.paymentMethod ?? "upi",
+          paidAmountPaise: params.amountPaise,
+          paidAt: now,
+          expiresAt,
+          updatedAt: now,
+        })
+        .where(and(eq(orders.orderId, params.orderId), inArray(orders.status, [...PAYABLE_STATUSES])))
+        .returning();
+      if (!u) {
+        const [current] = await tx.select().from(orders).where(eq(orders.orderId, params.orderId));
+        return { order: current ?? null, transitioned: false };
+      }
+      await tx
+        .insert(paymentTransactions)
+        .values({
+          orderId: u.orderId,
+          cashfreeOrderId: u.cashfreeOrderId ?? "",
+          cashfreePaymentId: params.paymentId,
+          status: "success",
+          amount: u.amount,
+          amountPaise: params.amountPaise,
+          currency: "INR",
+          paymentMethod: params.paymentMethod ?? "upi",
+          signatureVerified: params.source === "webhook",
+          webhookReceivedAt: params.source === "webhook" ? now : null,
+          webhookPayload: params.webhookPayload ?? { source: params.source },
+          processedAt: now,
+        })
+        .onConflictDoNothing();
+      return { order: u, transitioned: true };
+    });
+    if (out.order) {
+      if (out.transitioned) await syncOrderToPrintJob(out.order);
+      return { order: out.order, transitioned: out.transitioned };
+    }
+  } catch (err) {
+    if (isActivePinUniqueViolation(err)) throw err;
+    if (process.env.NODE_ENV === "production") {
+      console.error("[orders] Database error in settleConfirmedPayment:", err);
+      throw err;
+    }
+  }
+
+  // Non-production in-memory fallback only.
+  const mem = memoryOrders.get(params.orderId);
+  if (!mem) throw new Error("Order not found to mark as paid");
+  const transitioned = canMarkPaid(mem.status);
+  const order = await markOrderPaid({ orderId: params.orderId, paymentId: params.paymentId, pin, paymentMethod: params.paymentMethod });
+  return { order, transitioned };
+}
+
+/**
+ * Records a failed/expired payment: only pending_payment / payment_pending orders
+ * move to payment_failed (never paid or later). `payment_failed` stays payable,
+ * so a later confirmed success on the same Cashfree order can still settle.
+ * Returns true if the order transitioned.
+ */
+export async function markPaymentFailed(params: {
+  orderId: string;
+  cfPaymentId?: string;
+  paymentStatus: string;
+}): Promise<boolean> {
+  const now = new Date();
+  const row = await db.transaction(async (tx) => {
+    const [u] = await tx
+      .update(orders)
+      .set({ status: "payment_failed", updatedAt: now })
+      .where(and(eq(orders.orderId, params.orderId), inArray(orders.status, ["pending_payment", "payment_pending"])))
+      .returning();
+    if (u && params.cfPaymentId) {
+      await tx
+        .insert(paymentTransactions)
+        .values({
+          orderId: u.orderId,
+          cashfreeOrderId: u.cashfreeOrderId ?? "",
+          cashfreePaymentId: params.cfPaymentId,
+          status: "failed",
+          amount: u.amount,
+          amountPaise: u.amountPaise,
+          currency: "INR",
+          webhookReceivedAt: now,
+          webhookPayload: { paymentStatus: params.paymentStatus },
+        })
+        .onConflictDoNothing();
+    }
+    return u ?? null;
+  });
+  if (row) await syncOrderToPrintJob(row);
+  return Boolean(row);
 }
 
 export async function findOrderByPin(pin: string): Promise<OrderRow | null> {

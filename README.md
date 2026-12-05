@@ -91,27 +91,74 @@
 
 ## 🔑 Environment Variables Reference
 
-Configure these in your production host (Railway / Vercel / Docker `.env`):
+Set these in **Railway → your web service → Variables**. Never commit real values. The app refuses to start in production if a **Required** variable is missing (`src/lib/env.ts` is the full registry; a test fails if code reads an unregistered variable). Generate secrets with `openssl rand -hex 32`.
 
-| Variable | Description | Example / Production Value |
+### Required (production will not start without them)
+
+| Variable | Purpose | Example |
 |---|---|---|
-| `NODE_ENV` | Environment mode | `production` |
-| `APP_BASE_URL` | Public HTTPS domain of deployed app | `https://your-domain.railway.app` |
-| `DATABASE_URL` | Supabase / PostgreSQL connection pooler URL | `postgresql://postgres.[ref]:[pass]@[host]:6543/postgres?pgbouncer=true` |
-| `SUPABASE_URL` | Supabase Project URL | `https://[ref].supabase.co` |
-| `SUPABASE_ANON_KEY` | Supabase public anon key | `eyJhbGci...` |
-| `SUPABASE_SERVICE_ROLE_KEY` | Supabase service role key (server-side only) | `eyJhbGci...` |
-| `PIN_SALT` | Required in production. Random secret for hashing order PINs (`openssl rand -hex 32`). Set it before deploy | `9f2c...` |
-| `DATABASE_CA_CERT` | Optional database CA (PEM). Enables TLS server verification | `-----BEGIN CERTIFICATE-----...` |
-| `CASHFREE_CLIENT_ID` | Cashfree Production Merchant App ID | `13782403bf98...` |
-| `CASHFREE_CLIENT_SECRET` | Cashfree Production Client Secret | `cfsk_ma_prod_...` |
-| `CASHFREE_ENV` | Gateway mode (`production` or `sandbox`) | `production` |
-| `CASHFREE_API_VERSION` | API version | `2023-08-01` |
-| `CASHFREE_WEBHOOK_SECRET` | Secret from Cashfree Webhook dashboard | `your_webhook_signing_secret` |
-| `ADMIN_BOOTSTRAP_PASSWORD` | Temporary password for admin accounts created on first start (only used when an account does not exist yet; must be changed at first login). Leave unset once accounts exist. | `openssl rand -base64 18` |
-| `DEVICE_ID` | Hardware Terminal ID | `PB-K01` |
-| `DEVICE_AUTH_SECRET` | Shared HMAC secret for Raspberry Pi | `your_shared_device_secret_64_chars` |
-| `FILE_SERVING_SECRET` | Secret for time-limited download URLs | `your_file_serving_secret_32_chars` |
+| `DATABASE_URL` | PostgreSQL connection string (Supabase pooler) | `postgresql://postgres.[ref]:[pass]@[host]:6543/postgres?pgbouncer=true` |
+| `PIN_SALT` | Secret used to hash order PINs, 16+ chars. **Changing it invalidates stored PIN hashes** (orders still match on the plaintext PIN until they expire) | `openssl rand -hex 32` |
+
+### Recommended (features break or warn without them)
+
+| Variable | Purpose | Example |
+|---|---|---|
+| `APP_BASE_URL` | Public https URL, used for Cashfree return and webhook URLs | `https://your-domain.up.railway.app` |
+| `SUPABASE_URL` | Document storage project URL | `https://[ref].supabase.co` |
+| `SUPABASE_SERVICE_ROLE_KEY` | Storage key. Server only, never sent to the browser | `eyJhbGci...` |
+| `CASHFREE_CLIENT_ID` | Cashfree App ID (canonical name) | `13782403bf98...` |
+| `CASHFREE_CLIENT_SECRET` | Cashfree secret key (canonical name) | `cfsk_ma_prod_...` |
+| `CASHFREE_WEBHOOK_SECRET` | Webhook signing secret. Falls back to the client secret if unset | from Cashfree dashboard |
+| `DEVICE_KEY_MASTER` | Server-only master key from which per-kiosk secrets are derived. Needed before any kiosk can pair. **Never put it on a Pi. Changing it invalidates every paired kiosk** | `openssl rand -hex 32` |
+| `CRON_SECRET` | Bearer secret for `POST /api/internal/cleanup` (document deletion + payment reconciliation). Unset or under 16 chars means the endpoint returns 401 and nothing is deleted. Set the same value on the Railway cron service | `openssl rand -hex 32` |
+
+### Optional
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `ADMIN_BOOTSTRAP_PASSWORD` | unset | Temporary password for admin accounts created on an empty database; forced change at first login. Remove after accounts exist |
+| `DATABASE_CA_CERT` | unset | PEM of the database CA (`
+` escapes allowed). When set, the DB server certificate is verified; when unset the link is encrypted but not verified |
+| `DB_POOL_MAX` / `DB_IDLE_TIMEOUT_MS` / `DB_CONNECTION_TIMEOUT_MS` | 10 / 30000 / 10000 | Pool tuning. Total connections = `DB_POOL_MAX` x instances; keep under the database limit |
+| `DB_STATEMENT_TIMEOUT_MS` | off | Server statement timeout. Test on staging first: some poolers reject it |
+| `CASHFREE_ENV` | derived from key | `sandbox` or `production` |
+| `CASHFREE_API_VERSION` | `2023-08-01` | Cashfree API version |
+| `CASHFREE_WEBHOOK_TOLERANCE_SECONDS` | 900 | Webhook replay window (min 30). Cashfree publishes no value; this is our choice |
+| `CASHFREE_APP_ID` / `CASHFREE_SECRET_KEY` | unset | Deprecated aliases of the two canonical Cashfree names |
+| `ALLOW_LEGACY_GLOBAL_DEVICE_SECRET` | off in production | `true` keeps the old shared device secret working for kiosks that are not paired yet. Turn off after pairing |
+| `DEVICE_AUTH_SECRET` (alias `PRINTBAR_DEVICE_SECRET`) | unset | Old shared Pi secret. Only used while the legacy flag is on. Delete after migration |
+| `DEVICE_ID` | `PB-K01` | Machine id |
+| `CLEANUP_ORPHAN_DELETE` | false | `true` lets the worker delete unreferenced storage objects older than 24 h (otherwise report only) |
+| `CLEANUP_UNPAID_TTL_MIN` / `CLEANUP_TERMINAL_GRACE_MIN` | 20 / 15 | Minutes before unpaid / failed orders lose their documents. Keep the first at 25 or below for the 30-minute promise |
+| `CLEANUP_ORPHAN_MIN_AGE_HOURS` / `CLEANUP_BATCH` / `CLEANUP_ORPHAN_SCAN_MAX` | 24 / 100 / 5000 | Worker limits |
+| `CLEANUP_URL` | unset | Cron service only: base URL of the web service (script option) |
+| `TRUSTED_PROXY_HOPS` | 1 | Reverse proxies in front of the app (1 to 5). Wrong value means a spoofable client IP or one shared IP for everyone. Check `x-forwarded-for` on staging |
+| `ADMIN_ALLOWED_ORIGINS` | unset | Extra origins allowed to POST to admin routes (comma separated). Escape hatch if the host check returns 403 behind the proxy |
+| `CSP_ENFORCE` | off | `1` at build time enforces the full Content-Security-Policy instead of report-only |
+| `ALLOW_PAYMENT_SIMULATION` | off | `true` enables fake payments outside production only. Never in production |
+| `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
+| `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` | unset | Web-push keys for admin notifications |
+
+No longer used (removed from `.env.example`): `SUPABASE_ANON_KEY`, `TEMP_STORAGE_PATH`, `FILE_SERVING_SECRET`.
+
+### One-time manual steps before deploying this version
+
+Run each SQL file by hand in the Supabase SQL editor (all are additive and idempotent). **Never run `drizzle-kit push`**: the production schema came from hand-run scripts and would be altered.
+
+1. `drizzle/manual/upload-001-uploads.sql`
+2. `drizzle/manual/cleanup-001-worker-columns.sql`
+3. `drizzle/manual/kiosk-001-device-identity.sql`
+4. `drizzle/manual/payments-001-active-pin-unique.sql` (only after its pre-check query returns zero rows)
+5. `drizzle/manual/admin-001-login-rate-limit-index.sql` (optional, speeds up login limits; run with psql outside a transaction)
+
+Supabase Storage (bucket `printbar-documents`): keep it **Private**; file size limit 25 MB (26214400); allowed MIME types `application/pdf, application/msword, application/vnd.openxmlformats-officedocument.wordprocessingml.document, image/jpeg, image/png`; add **no** policies for anon or authenticated users; if you restricted CORS, allow `PUT` and `OPTIONS` from your app origin.
+
+Cashfree: register **only** `https://<your-domain>/api/payments/webhook` as the webhook URL. Confirm the signature format with Cashfree's webhook verification tool before go-live.
+
+Railway cleanup cron (details in `docs/CLEANUP.md`): create a second service with schedule `*/5 * * * *`, variables `CRON_SECRET` (same as web) and `CLEANUP_URL`, start command `node scripts/cleanup-worker.mjs`. Run it once from the dashboard and expect HTTP 200.
+
+After deploying: rotate all admin passwords from Settings, revoke all sessions, then pair each kiosk (see `raspberry-pi-agent/README.md`) and turn `ALLOW_LEGACY_GLOBAL_DEVICE_SECRET` off.
 
 ---
 

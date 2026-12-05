@@ -1,4 +1,3 @@
-import { createHmac, timingSafeEqual } from "crypto";
 import { eq } from "drizzle-orm";
 import type { NextRequest } from "next/server";
 import { db } from "@/db";
@@ -6,6 +5,7 @@ import { refunds } from "@/db/schema";
 import { audit } from "@/lib/api";
 import { mapRefundStatus } from "@/lib/cashfree";
 import { applyRefundStatus } from "@/lib/refunds";
+import { isWebhookTimestampFresh, resolveCashfreeConfig, verifyWebhookSignature, webhookToleranceFromEnv } from "@/lib/server/payments-core";
 
 export const dynamic = "force-dynamic";
 
@@ -14,17 +14,22 @@ export const dynamic = "force-dynamic";
  * This is the gateway-confirmation path that can mark a refund as successful.
  */
 export async function POST(req: NextRequest) {
-  const secret = process.env.CASHFREE_WEBHOOK_SECRET || process.env.CASHFREE_SECRET_KEY;
+  const secret = resolveCashfreeConfig(process.env).webhookSecret;
   if (!secret) return Response.json({ error: "Webhook secret not configured" }, { status: 503 });
   const raw = await req.text();
   const ts = req.headers.get("x-webhook-timestamp") ?? "";
   const sig = req.headers.get("x-webhook-signature") ?? "";
-  const expected = createHmac("sha256", secret).update(ts + raw).digest("base64");
-  const a = Buffer.from(sig);
-  const b = Buffer.from(expected);
-  if (a.length !== b.length || !timingSafeEqual(a, b)) return Response.json({ error: "Bad signature" }, { status: 401 });
+  if (!verifyWebhookSignature(raw, ts, sig, secret) || !isWebhookTimestampFresh(ts, Date.now(), webhookToleranceFromEnv())) {
+    return Response.json({ error: "Bad signature" }, { status: 401 });
+  }
 
-  const evt = JSON.parse(raw || "{}") as { type?: string; data?: { refund?: { refund_id?: string; refund_status?: string; cf_refund_id?: string | number; status_description?: string } } };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw || "{}");
+  } catch {
+    return Response.json({ error: "Invalid JSON" }, { status: 400 });
+  }
+  const evt = (parsed ?? {}) as { type?: string; data?: { refund?: { refund_id?: string; refund_status?: string; cf_refund_id?: string | number; status_description?: string } } };
   if (evt.type === "REFUND_STATUS_WEBHOOK" && evt.data?.refund?.refund_id) {
     const r = evt.data.refund;
     const [row] = await db.select().from(refunds).where(eq(refunds.refundRef, r.refund_id!));

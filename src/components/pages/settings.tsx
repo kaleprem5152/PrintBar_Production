@@ -78,6 +78,7 @@ function System() {
         <Health ok={h.push.vapidPublic && h.push.vapidPrivate} warn label="Web Push sender" detail={h.push.vapidPublic && h.push.vapidPrivate ? "VAPID keys configured" : "VAPID keys not configured — mobile push is inactive (in-dashboard notifications still work)."} />
         <Health ok={h.kiosks > 0} warn label="Fleet" detail={`${h.kiosks} kiosk(s) · ${h.printers} printer(s) registered`} />
       </div>
+      {can("settings.manage") && <CleanupCard />}
       <Notice tone="blue" icon="lock" title="Secrets are never displayed">API credentials live only in server environment variables. This page shows presence and a masked hint — never the value.</Notice>
 
       <Card title="Mobile app (PWA)" padded>
@@ -109,6 +110,21 @@ function System() {
         </Card>
       )}
     </div>
+  );
+}
+
+function CleanupCard() {
+  const { data, error, loading } = useApi<Row>("/api/admin/cleanup");
+  const x = (data?.summary ?? null) as Row | null;
+  return (
+    <Card title="Document cleanup" subtitle="Real counts from the orders table (worker runs every 5 min via Railway cron)" padded>
+      {error ? <p className="text-[13px] text-red-600">Could not load cleanup status.</p> : loading || !x ? <Skeleton className="h-10" /> : (
+        <p className="text-[13px] text-slate-600">
+          Deleted &amp; verified: <b>{x.cleaned}</b> · waiting: <b>{x.pending}</b> · failed (retrying): <b>{x.failed}</b> · kept for active prints: <b>{x.heldActive}</b> · kept for manual review: <b>{x.heldReview}</b>
+          {x.lastCleanedAt ? <> · last deletion {relTime(x.lastCleanedAt)}</> : null}
+        </p>
+      )}
+    </Card>
   );
 }
 
@@ -182,7 +198,7 @@ function Team() {
   const [add, setAdd] = useState(false);
   const [reset, setReset] = useState<Row | null>(null);
   const [form, setForm] = useState({ name: "", email: "", role: "ops_admin", password: "" });
-  const [pw, setPw] = useState("");
+  const [issued, setIssued] = useState<{ who: string; pw: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [matrix, setMatrix] = useState<Record<string, string[]> | null>(null);
   const [openRole, setOpenRole] = useState<string | null>(null);
@@ -208,7 +224,7 @@ function Team() {
               </div>
               <div className="grid items-center gap-3 sm:grid-cols-[1fr_auto_auto_auto]">
                 <Select aria-label="Role" value={u.role} disabled={u.id === me?.user.id} onChange={async (e) => { if (await confirm({ title: "Change role?", message: `${u.name} will be signed out and get ${ROLES[e.target.value as Role]} access.`, confirmLabel: "Change role" })) patch(u.id, { role: e.target.value }); }}>{Object.entries(ROLES).map(([k, l]) => <option key={k} value={k}>{l}</option>)}</Select>
-                <Button size="sm" onClick={() => { setReset(u); setPw(""); }}>Reset password</Button>
+                <Button size="sm" onClick={() => { setReset(u); }}>Reset password</Button>
                 {u.locked ? <Button size="sm" onClick={() => patch(u.id, { unlock: true }, "Account unlocked")}>Unlock</Button> : <span />}
                 <Button size="sm" variant={u.active ? "secondary" : "primary"} disabled={u.id === me?.user.id} onClick={async () => { if (!u.active || (await confirm({ title: `Deactivate ${u.name}?`, message: "They'll be signed out everywhere immediately.", confirmLabel: "Deactivate", tone: "danger" }))) patch(u.id, { active: !u.active }); }}>{u.active ? "Deactivate" : "Activate"}</Button>
               </div>
@@ -248,16 +264,20 @@ function Team() {
         </ul>
       </Card>
 
-      <Modal open={add} onClose={() => setAdd(false)} title="Add administrator" size="sm" footer={<><Button onClick={() => setAdd(false)}>Cancel</Button><Button variant="primary" loading={busy} onClick={async () => { setBusy(true); try { const r = await api<Row>("/api/admin/users", { method: "POST", body: form }); toast("success", r.message); setAdd(false); setForm({ name: "", email: "", role: "ops_admin", password: "" }); reload(); } catch (e) { toast("error", (e as Error).message); } finally { setBusy(false); } }}>Create</Button></>}>
+      <Modal open={add} onClose={() => setAdd(false)} title="Add administrator" size="sm" footer={<><Button onClick={() => setAdd(false)}>Cancel</Button><Button variant="primary" loading={busy} onClick={async () => { setBusy(true); try { const r = await api<Row>("/api/admin/users", { method: "POST", body: form }); if (r.temporaryPassword) setIssued({ who: form.email, pw: r.temporaryPassword }); else toast("success", r.message); setAdd(false); setForm({ name: "", email: "", role: "ops_admin", password: "" }); reload(); } catch (e) { toast("error", (e as Error).message); } finally { setBusy(false); } }}>Create</Button></>}>
         <div className="space-y-3">
           <Field label="Full name"><Input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} /></Field>
           <Field label="Email"><Input type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} autoCapitalize="off" /></Field>
           <Field label="Role"><Select value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value })}>{Object.entries(ROLES).map(([k, l]) => <option key={k} value={k}>{l}</option>)}</Select></Field>
-          <Field label="Temporary password" hint="10+ chars with upper-case, lower-case and a number"><Input type="text" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} autoComplete="off" /></Field>
+          <Field label="Temporary password (optional)" hint="Leave blank to generate one. 12+ chars with upper, lower, number and symbol"><Input type="text" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} autoComplete="off" /></Field>
         </div>
       </Modal>
-      <Modal open={!!reset} onClose={() => setReset(null)} title={`Reset password · ${reset?.name}`} size="sm" footer={<><Button onClick={() => setReset(null)}>Cancel</Button><Button variant="primary" onClick={async () => { if (reset && (await patch(reset.id, { resetPassword: pw }))) setReset(null); }}>Reset & sign out</Button></>}>
-        <Field label="New temporary password" hint="They must change it after signing in"><Input type="text" value={pw} onChange={(e) => setPw(e.target.value)} autoComplete="off" /></Field>
+      <Modal open={!!reset} onClose={() => setReset(null)} title={`Reset password · ${reset?.name}`} size="sm" footer={<><Button onClick={() => setReset(null)}>Cancel</Button><Button variant="primary" onClick={async () => { if (!reset) return; try { const r = await api<Row>("/api/admin/users", { method: "PATCH", body: { id: reset.id, resetPassword: true } }); setIssued({ who: reset.email, pw: r.temporaryPassword }); setReset(null); reload(); } catch (e) { toast("error", (e as Error).message); } }}>Generate temporary password</Button></>}>
+        <p className="text-sm text-slate-600">A one-time temporary password is generated and shown once. {reset?.name} is signed out everywhere and must change it at next sign-in.</p>
+      </Modal>
+      <Modal open={!!issued} onClose={() => setIssued(null)} title="Temporary password" size="sm" footer={<Button variant="primary" onClick={() => setIssued(null)}>I have copied it</Button>}>
+        <p className="text-sm text-slate-600">For {issued?.who}. This is shown only once; pass it to them privately.</p>
+        <p className="mt-3 select-all break-all rounded-lg bg-slate-100 p-3 font-mono text-sm text-slate-900">{issued?.pw}</p>
       </Modal>
     </div>
   );
@@ -284,7 +304,7 @@ function Security() {
             ))}
           </ul>
         )}
-        <div className="border-t border-slate-100 p-4"><Button icon="logout" onClick={async () => { if (await confirm({ title: "Sign out of all other devices?", confirmLabel: "Sign out others", tone: "danger" })) { try { const r = await api<Row>("/api/admin/sessions", { method: "DELETE", body: { scope: "others" } }); toast("success", r.message); reload(); } catch (e) { toast("error", (e as Error).message); } } }}>Sign out other devices</Button></div>
+        <div className="border-t border-slate-100 p-4"><Button icon="logout" onClick={async () => { if (await confirm({ title: "Sign out of all other devices?", confirmLabel: "Sign out others", tone: "danger" })) { try { const r = await api<Row>("/api/admin/sessions", { method: "DELETE", body: { scope: "others" } }); toast("success", r.message); reload(); } catch (e) { toast("error", (e as Error).message); } } }}>Sign out other devices</Button>{can("users.manage") && <Button className="ml-2" icon="logout" onClick={async () => { if (await confirm({ title: "Sign EVERY admin out?", confirmLabel: "Revoke all sessions", tone: "danger" })) { try { const r = await api<Row>("/api/admin/sessions", { method: "DELETE", body: { scope: "all" } }); toast("success", r.message); reload(); } catch (e) { toast("error", (e as Error).message); } } }}>Revoke all sessions (Super Admin)</Button>}</div>
       </Card>
       <Card title="Security policy" padded>
         <ul className="space-y-2 text-[13px] text-slate-600">
@@ -315,7 +335,7 @@ function Profile() {
         <Card title="Change password" padded>
           <div className="space-y-3">
             <Field label="Current password"><Input type="password" autoComplete="current-password" value={pw.current} onChange={(e) => setPw({ ...pw, current: e.target.value })} /></Field>
-            <Field label="New password" hint="10+ characters with upper-case, lower-case and a number"><Input type="password" autoComplete="new-password" value={pw.next} onChange={(e) => setPw({ ...pw, next: e.target.value })} /></Field>
+            <Field label="New password" hint="12+ characters with upper-case, lower-case, a number and a symbol"><Input type="password" autoComplete="new-password" value={pw.next} onChange={(e) => setPw({ ...pw, next: e.target.value })} /></Field>
             <Field label="Confirm new password" error={pw.confirm && pw.confirm !== pw.next ? "Passwords don't match" : undefined}><Input type="password" autoComplete="new-password" value={pw.confirm} onChange={(e) => setPw({ ...pw, confirm: e.target.value })} /></Field>
           </div>
           <Button className="mt-3" variant="primary" disabled={!pw.current || !pw.next || pw.next !== pw.confirm} loading={busy === "pw"} onClick={async () => { setBusy("pw"); try { const r = await api<Row>("/api/admin/profile", { method: "POST", body: { current: pw.current, next: pw.next } }); toast("success", r.message); setPw({ current: "", next: "", confirm: "" }); reloadMe(); } catch (e) { toast("error", (e as Error).message); } finally { setBusy(null); } }}>Update password</Button>
