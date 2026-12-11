@@ -389,6 +389,7 @@ const ERR: Record<
   paper_jam: { icon: "alert", title: "Paper jam", msg: "Please don't pull the paper. Staff have been alerted. Your job is saved and will continue once it's cleared.", tone: "#d6342c", soft: "#fdecea", primary: "Check again", printer: "paper_jam" },
   network: { icon: "wifi", title: "No connection", msg: "We can't reach PrintBar right now. Reconnecting automatically…", tone: "#6b717c", soft: "#eef0f3", primary: "Try now" },
   print_failed: { icon: "alert", title: "Printing failed", msg: "Something went wrong while printing. Your payment is safe and your job is saved.", tone: "#d6342c", soft: "#fdecea", primary: "Try again", secondary: "Back to start", printer: "error" },
+  needs_staff: { icon: "alert", title: "We're checking your print", msg: "We couldn't confirm that your print finished. Please don't print it again. Show your order number to a member of staff; your payment is safe.", tone: "#d98a00", soft: "#fff4dc", primary: "Back to start" },
 };
 
 export function ErrorScreen({
@@ -415,6 +416,11 @@ export function ErrorScreen({
         </div>
         <h1 className="mt-9 text-[76px] font-semibold leading-none tracking-tight">{e.title}</h1>
         <p className="mt-6 max-w-[900px] text-[32px] leading-snug text-[#5b616b]">{message ?? e.msg}</p>
+        {order && kind === "needs_staff" && (
+          <p className="mt-6 rounded-full bg-[#f1f2f5] px-7 py-3 text-[24px] font-medium tabular-nums text-[#3b4048]">
+            Order {order.orderId}
+          </p>
+        )}
         {order && (kind === "paper_out" || kind === "paper_jam" || kind === "printer_offline" || kind === "print_failed") && (
           <p className="mt-6 rounded-full bg-[#f1f2f5] px-7 py-3 text-[24px] font-medium tabular-nums text-[#3b4048]">
             Job {order.orderId} saved · {order.pagesPrinted} of {order.totalPages} pages printed

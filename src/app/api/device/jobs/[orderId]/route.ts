@@ -1,6 +1,6 @@
 /**
  * PATCH /api/device/jobs/[orderId]  — Report printing progress for a specific attempt
- * POST  /api/device/jobs/[orderId]  — processing, attempt, bind, complete, fail, or fallback actions
+ * POST  /api/device/jobs/[orderId]  — processing, attempt, bind, complete, reconcile, fail, or fallback actions
  *
  * Production Hardened (Print-Attempt Identity & CUPS Ownership Spec):
  * - Every print attempt has a unique backend-generated attemptId
@@ -16,7 +16,16 @@ import "server-only";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { randomBytes } from "crypto";
 import { db } from "@/db";
-import { devices, orders, devicePrintJobs, deviceEvents, printers as adminPrinters } from "@/db/schema";
+import {
+  devices,
+  orders,
+  devicePrintJobs,
+  deviceEvents,
+  printers as adminPrinters,
+  refundTransactions,
+  refunds as adminRefunds,
+} from "@/db/schema";
+import { evaluateReconcile } from "@/lib/server/print-reconcile";
 import { authenticateDevice } from "@/lib/server/device-auth";
 import { logAuditEvent, syncOrderToPrintJob } from "@/lib/server/orders";
 import { cleanupOrderFiles } from "@/lib/server/files";
@@ -55,6 +64,64 @@ async function checkEventIdempotency(eventId: string) {
         { status: 503 }
       ),
     };
+  }
+}
+
+type DbTx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+/**
+ * Decrement estimated paper on the device and the matching admin printer rows.
+ * Shared by `complete` and `reconcile` so a sheet is deducted exactly once per
+ * successfully finished attempt.
+ */
+async function deductPaper(
+  tx: DbTx,
+  deviceId: string,
+  isCanon: boolean,
+  sheetsConsumed: number,
+  pagesPrinted: number,
+  now: Date
+) {
+  const [dev] = await tx.select().from(devices).where(eq(devices.id, deviceId));
+  if (!dev) return;
+
+  let newKyocera = dev.kyoceraPaper ?? 250;
+  let newCanon = dev.canonPaper ?? 250;
+
+  if (isCanon) {
+    newCanon = Math.max(0, newCanon - sheetsConsumed);
+  } else {
+    newKyocera = Math.max(0, newKyocera - sheetsConsumed);
+  }
+
+  await tx
+    .update(devices)
+    .set({
+      kyoceraPaper: newKyocera,
+      canonPaper: newCanon,
+      paperReady: newKyocera > 0 || newCanon > 0,
+      updatedAt: now,
+    })
+    .where(eq(devices.id, deviceId));
+
+  try {
+    const allPrns = await tx.select().from(adminPrinters);
+    for (const prn of allPrns) {
+      const prnIsCanon = prn.supportsColor || prn.id.toLowerCase().includes("canon");
+      if ((isCanon && prnIsCanon) || (!isCanon && !prnIsCanon)) {
+        await tx
+          .update(adminPrinters)
+          .set({
+            paperRemaining: Math.max(0, (prn.paperRemaining ?? 250) - sheetsConsumed),
+            paperSource: "estimated",
+            totalPages: (prn.totalPages ?? 0) + pagesPrinted,
+            lastSuccessfulPrintAt: now,
+          })
+          .where(eq(adminPrinters.id, prn.id));
+      }
+    }
+  } catch {
+    // non-blocking for fleet sync
   }
 }
 
@@ -818,47 +885,7 @@ export async function POST(req: Request, ctx: Params) {
           .where(eq(orders.orderId, orderId));
 
         // Decrement physical paper strictly on the attempt's validated actual printer
-        const [dev] = await tx.select().from(devices).where(eq(devices.id, auth.deviceId!));
-        if (dev) {
-          let newKyocera = dev.kyoceraPaper ?? 250;
-          let newCanon = dev.canonPaper ?? 250;
-
-          if (isCanon) {
-            newCanon = Math.max(0, newCanon - sheetsConsumed);
-          } else {
-            newKyocera = Math.max(0, newKyocera - sheetsConsumed);
-          }
-
-          await tx
-            .update(devices)
-            .set({
-              kyoceraPaper: newKyocera,
-              canonPaper: newCanon,
-              paperReady: newKyocera > 0 || newCanon > 0,
-              updatedAt: now,
-            })
-            .where(eq(devices.id, auth.deviceId!));
-
-          try {
-            const allPrns = await tx.select().from(adminPrinters);
-            for (const prn of allPrns) {
-              const prnIsCanon = prn.supportsColor || prn.id.toLowerCase().includes("canon");
-              if ((isCanon && prnIsCanon) || (!isCanon && !prnIsCanon)) {
-                await tx
-                  .update(adminPrinters)
-                  .set({
-                    paperRemaining: Math.max(0, (prn.paperRemaining ?? 250) - sheetsConsumed),
-                    paperSource: "estimated",
-                    totalPages: (prn.totalPages ?? 0) + verifiedPages,
-                    lastSuccessfulPrintAt: now,
-                  })
-                  .where(eq(adminPrinters.id, prn.id));
-              }
-            }
-          } catch {
-            // non-blocking for fleet sync
-          }
-        }
+        await deductPaper(tx, auth.deviceId!, isCanon, sheetsConsumed, verifiedPages, now);
 
         return { orderStatus, totalConfirmedPages, totalConfirmedSheets, refundCalc, refundStatus };
       });
@@ -960,6 +987,20 @@ export async function POST(req: Request, ctx: Params) {
         eventId,
         status: "failed",
         alreadyFailed: true,
+      });
+    }
+
+    // A late or stale failure report must never overwrite a completed print
+    // (for example a fail queued in the agent outbox before a reconcile landed).
+    if (order.status === "completed") {
+      console.warn(`[jobs] Ignoring fail event ${eventId} for already-completed order ${orderId}.`);
+      return Response.json({
+        ok: true,
+        acknowledged: true,
+        eventId,
+        status: "completed",
+        alreadyCompleted: true,
+        ignored: true,
       });
     }
 
@@ -1112,6 +1153,250 @@ export async function POST(req: Request, ctx: Params) {
   }
 
   // ══════════════════════════════════════════════════════════════════════════
+  // Action: Reconcile (manual_review -> completed, proven by CUPS job history)
+  //
+  // Only for an attempt the agent flagged because it could not confirm completion,
+  // where CUPS history later shows the SAME bound CUPS job completed successfully.
+  // Rules live in lib/server/print-reconcile.ts and fail closed: wrong state,
+  // wrong attempt/printer/CUPS job, missing evidence, or any refund all refuse.
+  // ══════════════════════════════════════════════════════════════════════════
+  if (action === "reconcile") {
+    const idem = await checkEventIdempotency(eventId);
+    if (!idem.ok) return idem.response;
+    if (idem.existing) {
+      return Response.json({
+        ok: true,
+        acknowledged: true,
+        eventId,
+        status: order.status,
+        duplicateEvent: true,
+        ...(idem.existing.payload ?? {}),
+      });
+    }
+
+    const attemptId = typeof body.attemptId === "string" ? body.attemptId.trim() : "";
+    const cupsJobId = typeof body.cupsJobId === "string" ? body.cupsJobId.trim().slice(0, 100) : "";
+    const canonicalPrinter = normalizePrinter(body.printer);
+
+    let attempt: typeof devicePrintJobs.$inferSelect | undefined;
+    let ledgerRefundStatuses: string[] = [];
+    try {
+      if (attemptId) {
+        [attempt] = await db.select().from(devicePrintJobs).where(eq(devicePrintJobs.attemptId, attemptId));
+      }
+      const rt = await db
+        .select({ status: refundTransactions.status })
+        .from(refundTransactions)
+        .where(eq(refundTransactions.orderId, orderId));
+      const ar = await db
+        .select({ status: adminRefunds.status })
+        .from(adminRefunds)
+        .where(eq(adminRefunds.jobId, orderId));
+      ledgerRefundStatuses = [...rt.map((r) => String(r.status)), ...ar.map((r) => String(r.status))];
+    } catch (dbErr) {
+      console.error(`[jobs] Reconcile lookup failed for ${orderId}:`, (dbErr as Error).message);
+      return Response.json({ error: "Database unavailable while checking reconciliation." }, { status: 503 });
+    }
+
+    const decision = evaluateReconcile({
+      request: {
+        orderId,
+        deviceId: auth.deviceId!,
+        attemptId,
+        cupsJobId,
+        printer: canonicalPrinter,
+        pagesPrinted: body.pagesPrinted,
+        evidence: body.evidence,
+      },
+      order: {
+        orderId: order.orderId,
+        status: order.status,
+        deviceId: order.deviceId,
+        refundStatus: order.refundStatus,
+        refundedAmount: order.refundedAmount,
+      },
+      attempt: attempt
+        ? {
+            attemptId: attempt.attemptId,
+            orderId: attempt.orderId,
+            deviceId: attempt.deviceId,
+            status: attempt.status,
+            printerName: attempt.printerName,
+            cupsJobId: attempt.cupsJobId,
+          }
+        : null,
+      ledgerRefundStatuses,
+    });
+
+    if (!decision.ok) {
+      console.warn(`[jobs] Reconcile refused for ${orderId}/${attemptId}: ${decision.error}`);
+      return Response.json({ error: decision.error }, { status: decision.status });
+    }
+
+    const att = attempt!;
+    const attemptExpectedPages = att.pagesAttempted > 0 ? att.pagesAttempted : order.pagesToPrint;
+    const verifiedPages = Math.min(attemptExpectedPages, decision.pagesPrinted);
+    if (verifiedPages < attemptExpectedPages) {
+      // CUPS reports a clean finish; a lower page claim is an inconsistency for a human to look at.
+      return Response.json(
+        { error: `Reconcile reported ${verifiedPages}/${attemptExpectedPages} pages; partial output cannot be reconciled automatically.` },
+        { status: 422 }
+      );
+    }
+    const pagesPerSheet = Math.max(1, order.pagesPerSheet || 1);
+    const sheetsConsumed = Math.max(1, Math.ceil(verifiedPages / pagesPerSheet));
+    const isCanon = canonicalPrinter === "canon_gx6170";
+    const now = new Date();
+
+    let recOutcome: { orderStatus: "completed" | "requires_manual_review"; totalConfirmedPages: number };
+    try {
+      recOutcome = await db.transaction(async (tx) => {
+        // Lock the order row, then re-check both refund ledgers inside the transaction so a
+        // refund started after the pre-check cannot slip past it.
+        const [lockedOrder] = await tx.select().from(orders).where(eq(orders.orderId, orderId)).for("update");
+        if (!lockedOrder || lockedOrder.status !== "requires_manual_review" || (lockedOrder.refundedAmount ?? 0) > 0) {
+          throw new Error("RECONCILE_STATE_RACE");
+        }
+        const rtNow = await tx
+          .select({ status: refundTransactions.status })
+          .from(refundTransactions)
+          .where(eq(refundTransactions.orderId, orderId));
+        const arNow = await tx
+          .select({ status: adminRefunds.status })
+          .from(adminRefunds)
+          .where(eq(adminRefunds.jobId, orderId));
+        const liveRefund = [...rtNow, ...arNow].some((r) => !["REFUND_FAILED", "failed"].includes(String(r.status)));
+        if (liveRefund || !["REFUND_REQUIRES_REVIEW", "NOT_REQUIRED"].includes(lockedOrder.refundStatus ?? "NOT_REQUIRED")) {
+          throw new Error("RECONCILE_STATE_RACE");
+        }
+
+        // CAS: the attempt must still be manual_review
+        const [updatedAttempt] = await tx
+          .update(devicePrintJobs)
+          .set({
+            status: "completed",
+            completedAt: now,
+            failedAt: null,
+            failureReason: null,
+            pagesConfirmed: verifiedPages,
+            sheetsConfirmed: sheetsConsumed,
+            cupsStatus: "completed",
+            notes: `Reconciled from CUPS history (${decision.evidence.source}: ${decision.evidence.reason}). Previous failure: ${String(att.failureReason ?? "").slice(0, 300)}`,
+          })
+          .where(and(eq(devicePrintJobs.attemptId, att.attemptId), eq(devicePrintJobs.status, "manual_review")))
+          .returning();
+        if (!updatedAttempt) throw new Error("RECONCILE_STATE_RACE");
+
+        const orderAttempts = await tx.select().from(devicePrintJobs).where(eq(devicePrintJobs.orderId, orderId));
+        const confirmedRows = orderAttempts.filter((a) => a.status === "completed" || a.status === "partial");
+        const totalConfirmedPages = Math.min(
+          order.pagesToPrint,
+          confirmedRows.reduce((s, a) => s + (a.pagesConfirmed || 0), 0)
+        );
+        const totalConfirmedSheets = confirmedRows.reduce((s, a) => s + (a.sheetsConfirmed || 0), 0);
+        const stillOpen = orderAttempts.some((a) => a.status === "manual_review" || a.status === "queued" || a.status === "printing");
+        const orderStatus: "completed" | "requires_manual_review" =
+          totalConfirmedPages >= order.pagesToPrint && !stillOpen ? "completed" : "requires_manual_review";
+
+        await tx.insert(deviceEvents).values({
+          eventId,
+          orderId,
+          deviceId: auth.deviceId!,
+          action: "reconcile",
+          payload: {
+            attemptId: att.attemptId,
+            cupsJobId,
+            printerUsed: canonicalPrinter,
+            pagesPrinted: verifiedPages,
+            sheetsConsumed,
+            evidence: decision.evidence,
+            previousAttemptStatus: att.status,
+            previousOrderStatus: order.status,
+            previousRefundStatus: order.refundStatus,
+            previousFailureReason: order.failureReason,
+            orderStatus,
+          },
+        });
+
+        // CAS: the order must still be requires_manual_review
+        const [updatedOrder] = await tx
+          .update(orders)
+          .set({
+            status: orderStatus,
+            pagesPrinted: totalConfirmedPages,
+            sheetsPrinted: totalConfirmedSheets,
+            cupsJobId,
+            printerUsed: canonicalPrinter,
+            completedAt: orderStatus === "completed" ? now : null,
+            failureReason: orderStatus === "completed" ? null : order.failureReason,
+            refundableAmount: orderStatus === "completed" ? 0 : order.refundableAmount,
+            refundStatus: orderStatus === "completed" ? "NOT_REQUIRED" : order.refundStatus,
+            updatedAt: now,
+          })
+          .where(and(eq(orders.orderId, orderId), eq(orders.status, "requires_manual_review")))
+          .returning();
+        if (!updatedOrder) throw new Error("RECONCILE_STATE_RACE");
+
+        // The earlier fail did not deduct paper; deduct once now for the confirmed sheets.
+        await deductPaper(tx, auth.deviceId!, isCanon, sheetsConsumed, verifiedPages, now);
+
+        return { orderStatus, totalConfirmedPages };
+      });
+    } catch (dbErr) {
+      if ((dbErr as Error).message === "RECONCILE_STATE_RACE") {
+        return Response.json(
+          { error: `Order, attempt '${att.attemptId}' or refund state changed concurrently; reconcile rejected.` },
+          { status: 409 }
+        );
+      }
+      console.error(`[jobs] Reconcile transaction failed for ${att.attemptId}:`, (dbErr as Error).message);
+      return Response.json({ error: "Database unavailable while reconciling print attempt." }, { status: 503 });
+    }
+
+    // Files were already removed when the attempt was flagged; this is a no-op safety net.
+    if (recOutcome.orderStatus === "completed") {
+      try {
+        await cleanupOrderFiles(orderId);
+      } catch (cleanErr) {
+        console.error(`[jobs] Cloud cleanup failed for ${orderId}:`, (cleanErr as Error).message);
+      }
+    }
+
+    await logAuditEvent({
+      eventType: "reconciliation_matched",
+      orderId,
+      deviceId: auth.deviceId,
+      details: {
+        kind: "print_reconciled_from_cups_history",
+        attemptId: att.attemptId,
+        cupsJobId,
+        printerUsed: canonicalPrinter,
+        pagesPrinted: verifiedPages,
+        evidence: decision.evidence,
+        previousOrderStatus: order.status,
+        previousFailureReason: order.failureReason,
+        orderStatus: recOutcome.orderStatus,
+        eventId,
+      },
+    });
+
+    await syncOrderToPrintJob(orderId);
+
+    return Response.json({
+      ok: true,
+      acknowledged: true,
+      eventId,
+      attemptId: att.attemptId,
+      attemptStatus: "completed",
+      status: recOutcome.orderStatus,
+      pagesPrinted: verifiedPages,
+      totalOrderPagesConfirmed: recOutcome.totalConfirmedPages,
+      pagesExpected: order.pagesToPrint,
+      reconciled: true,
+    });
+  }
+
+  // ══════════════════════════════════════════════════════════════════════════
   // Action: Fallback (Mark primary failed/superseded & create Canon fallback attempt)
   // ══════════════════════════════════════════════════════════════════════════
   if (action === "fallback") {
@@ -1246,7 +1531,7 @@ export async function POST(req: Request, ctx: Params) {
     });
   }
 
-  return Response.json({ error: "Invalid action. Specify action=processing|attempt|bind|complete|fail|fallback" }, { status: 400 });
+  return Response.json({ error: "Invalid action. Specify action=processing|attempt|bind|complete|reconcile|fail|fallback" }, { status: 400 });
 }
 
 void sql;

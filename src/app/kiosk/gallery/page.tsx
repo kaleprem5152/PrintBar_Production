@@ -87,6 +87,9 @@ export default async function Gallery() {
           <Card n="06g" title="Error — printing failed">
             <ErrorScreen kind="print_failed" order={ORDER} />
           </Card>
+          <Card n="06h" title="Error — needs staff (completion unconfirmed)">
+            <ErrorScreen kind="needs_staff" order={ORDER} />
+          </Card>
         </div>
       </main>
     </div>

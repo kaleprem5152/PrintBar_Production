@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { CompletedScreen, ErrorScreen, IdleScreen, PinScreen, PrintingScreen, RetrievedScreen, type PinUiState } from "./screens";
-import type { ErrorKind, KOrder, PrinterState } from "./types";
+import { KIOSK_STAFF_STATUSES, type ErrorKind, type KOrder, type PrinterState } from "./types";
 
 type Screen = "idle" | "pin" | "retrieved" | "printing" | "completed" | "error";
 
@@ -30,6 +30,10 @@ export function KioskApp() {
   const lastTouch = useRef(Date.now());
   const screenRef = useRef(screen);
   screenRef.current = screen;
+  const errorKindRef = useRef(errorKind);
+  useEffect(() => {
+    errorKindRef.current = errorKind;
+  }, [errorKind]);
 
   useEffect(() => setOrigin(window.location.origin), []);
 
@@ -94,6 +98,8 @@ export function KioskApp() {
     const id = setInterval(() => {
       const s = screenRef.current;
       if ((s === "pin" || s === "retrieved") && Date.now() - lastTouch.current > 60000) reset();
+      // Don't block the kiosk for the next customer after a "needs staff" notice.
+      if (s === "error" && errorKindRef.current === "needs_staff" && Date.now() - lastTouch.current > 60000) reset();
     }, 2000);
     return () => clearInterval(id);
   }, [reset]);
@@ -114,6 +120,9 @@ export function KioskApp() {
           setScreen("completed");
         } else if (j.status === "failed") {
           showError(FAIL_TO_ERROR[j.failureReason ?? "error"] ?? "print_failed");
+        } else if ((KIOSK_STAFF_STATUSES as readonly string[]).includes(j.status)) {
+          // Printing has stopped and a person must decide; never leave the customer on 0%.
+          showError("needs_staff");
         }
       } catch {
         if (alive) setOnline(false);
@@ -242,7 +251,7 @@ export function KioskApp() {
       setPinState("entering");
       return setScreen("pin");
     }
-    if (errorKind === "expired_pin") return reset();
+    if (errorKind === "expired_pin" || errorKind === "needs_staff") return reset();
     if (errorKind === "network") {
       setBusy(true);
       try {
