@@ -1,0 +1,162 @@
+/**
+ * Pure, dependency-free admin UI logic. Kept free of aliases/JSX so it can be unit-tested with
+ * `node --experimental-strip-types --test` (see tests/admin_ui_logic.test.js).
+ */
+
+export type Freshness = "current" | "stale" | "unavailable";
+
+/** Default heartbeat staleness window; mirrors HB_STALE_MS on the server. Prefer the server's `online` flag when present. */
+export const DEFAULT_STALE_MS = 90_000;
+
+export function toMs(v: string | number | Date | null | undefined): number | null {
+  if (v === null || v === undefined || v === "") return null;
+  const t = v instanceof Date ? v.getTime() : typeof v === "number" ? v : Date.parse(v);
+  return Number.isFinite(t) ? t : null;
+}
+
+/**
+ * Classify telemetry by comparing its timestamp with a reference "now" (prefer the server's generatedAt, so a skewed
+ * browser clock cannot make fresh data look stale). No timestamp => unavailable (never guessed).
+ */
+export function classifyFreshness(at: string | number | Date | null | undefined, nowMs: number, staleMs = DEFAULT_STALE_MS): { state: Freshness; ageMs: number | null } {
+  const t = toMs(at);
+  if (t === null) return { state: "unavailable", ageMs: null };
+  const ageMs = Math.max(0, nowMs - t);
+  return { state: ageMs > staleMs ? "stale" : "current", ageMs };
+}
+
+export function formatAge(ageMs: number | null | undefined): string {
+  if (ageMs === null || ageMs === undefined || !Number.isFinite(ageMs)) return "never";
+  const s = Math.round(ageMs / 1000);
+  if (s < 10) return "just now";
+  if (s < 60) return `${s}s ago`;
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.round(m / 60);
+  if (h < 48) return `${h}h ago`;
+  return `${Math.round(h / 24)}d ago`;
+}
+
+export type Confidence = "measured" | "estimated" | "manual" | "unavailable";
+
+/** Paper-level provenance label. telemetry = reported by the printer/agent; estimated = counted from pages; manual = typed by an operator. */
+export function paperConfidence(source: string | null | undefined, remaining: number | null | undefined): { kind: Confidence; label: string; hint: string } {
+  if (remaining === null || remaining === undefined) return { kind: "unavailable", label: "Unavailable", hint: "No paper level has been reported or entered" };
+  if (source === "telemetry") return { kind: "measured", label: "Measured", hint: "Reported by the printer through the kiosk agent" };
+  if (source === "manual") return { kind: "manual", label: "Manual entry", hint: "Entered by an operator; not verified by a sensor" };
+  if (source === "estimated") return { kind: "estimated", label: "Estimated", hint: "Counted down from pages printed; no sensor reading" };
+  return { kind: "estimated", label: "Estimated", hint: "Source not recorded; treated as an estimate" };
+}
+
+export type PaperState = "unavailable" | "out" | "low" | "ok";
+
+/** Low threshold matches the server alert rule (<= 10% of capacity). */
+export function paperState(remaining: number | null | undefined, capacity: number | null | undefined): PaperState {
+  if (remaining === null || remaining === undefined) return "unavailable";
+  if (remaining <= 0) return "out";
+  const cap = capacity && capacity > 0 ? capacity : 250;
+  return remaining <= Math.round(cap * 0.1) ? "low" : "ok";
+}
+
+export function paperPercent(remaining: number | null | undefined, capacity: number | null | undefined): number | null {
+  if (remaining === null || remaining === undefined) return null;
+  const cap = capacity && capacity > 0 ? capacity : 250;
+  return Math.max(0, Math.min(100, Math.round((remaining / cap) * 100)));
+}
+
+const KNOWN_JOB_LABELS: Record<string, string> = {
+  created: "Created",
+  uploaded: "Uploaded",
+  awaiting_payment: "Awaiting payment",
+  payment_successful: "Paid",
+  queued: "Queued",
+  claimed: "Claimed by kiosk",
+  processing: "Processing",
+  printing: "Printing",
+  completed: "Completed",
+  failed: "Failed",
+  partially_completed: "Partially completed",
+  cancelled: "Cancelled",
+  refund_pending: "Refund pending",
+  refunded: "Refunded",
+  requires_manual_review: "Manual review",
+  manual_review: "Manual review",
+};
+
+export function jobStatusLabel(s: string): string {
+  return KNOWN_JOB_LABELS[s] ?? s.replace(/_/g, " ").replace(/^\w/, (c) => c.toUpperCase());
+}
+
+/** Statuses considered in-flight (not terminal). Includes the `created`/`claimed` values the order mirror really writes. */
+export const LIVE_JOB_STATUSES = ["created", "uploaded", "awaiting_payment", "payment_successful", "queued", "claimed", "processing", "printing"];
+export const FAILED_JOB_STATUSES = ["failed", "partially_completed", "refund_pending"];
+
+/** Status filter chips derived from the keys the API actually returned, so unknown statuses are never silently hidden. */
+export function deriveStatusChips(statusCounts: Record<string, number> | null | undefined): { value: string; label: string; count: number }[] {
+  const entries = Object.entries(statusCounts ?? {});
+  const total = entries.reduce((a, [, n]) => a + n, 0);
+  const order = ["failed", "partially_completed", "refund_pending", "created", "queued", "claimed", "printing", "completed"];
+  const rank = (k: string) => (order.indexOf(k) === -1 ? 99 : order.indexOf(k));
+  const chips = entries
+    .filter(([, n]) => n > 0)
+    .sort((a, b) => rank(a[0]) - rank(b[0]) || a[0].localeCompare(b[0]))
+    .map(([value, count]) => ({ value, label: jobStatusLabel(value), count }));
+  return [{ value: "", label: "All", count: total }, ...chips];
+}
+
+export function sumStatuses(statusCounts: Record<string, number> | null | undefined, keys: string[]): number {
+  return keys.reduce((a, k) => a + (statusCounts?.[k] ?? 0), 0);
+}
+
+export type ThermalView = {
+  cpuTempC: number | null;
+  fanState: string | null;
+  controlMode: string | null;
+  lastTransitionAt: string | null;
+  lastTransitionReason: string | null;
+  activeJob: string | null;
+  fault: string | null;
+  telemetryAt: string | null;
+};
+
+const str = (v: unknown): string | null => (typeof v === "string" && v.trim() ? v : null);
+const numOrNull = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
+
+/**
+ * Read the heartbeat `thermal` object if (and only if) the API exposes it on the kiosk record. Today the backend does not
+ * persist or return it, so this yields null and the UI shows "Unavailable". Never fabricates values.
+ */
+export function extractThermal(kiosk: unknown): ThermalView | null {
+  if (!kiosk || typeof kiosk !== "object") return null;
+  const k = kiosk as Record<string, unknown>;
+  const raw = k.thermal ?? (k.config && typeof k.config === "object" ? (k.config as Record<string, unknown>).thermal : undefined);
+  if (!raw || typeof raw !== "object") return null;
+  const t = raw as Record<string, unknown>;
+  const view: ThermalView = {
+    cpuTempC: numOrNull(t.cpuTempC),
+    fanState: str(t.fanState),
+    controlMode: str(t.controlMode),
+    lastTransitionAt: str(t.lastTransitionAt),
+    lastTransitionReason: str(t.lastTransitionReason),
+    activeJob: str(t.activeJob),
+    fault: str(t.fault),
+    telemetryAt: str(t.telemetryAt),
+  };
+  const any = Object.values(view).some((v) => v !== null);
+  return any ? view : null;
+}
+
+/** Orders whose status needs a human decision (from /api/admin/orders; the print_jobs mirror does not carry this state). */
+export function countManualReview(orders: { status: string }[] | null | undefined): number {
+  return (orders ?? []).filter((o) => o.status === "requires_manual_review").length;
+}
+
+/** Permission gate used for UI affordances only; the server enforces RBAC. */
+export function canDo(perms: readonly string[] | null | undefined, p: string): boolean {
+  return !!perms && perms.includes(p);
+}
+
+/** Next sort state when a column header is clicked. */
+export function nextSort(cur: { key: string; dir: "asc" | "desc" }, key: string): { key: string; dir: "asc" | "desc" } {
+  return { key, dir: cur.key === key && cur.dir === "desc" ? "asc" : "desc" };
+}

@@ -1,4 +1,4 @@
-import Inventory from "@/components/pages/inventory";
+import Inventory from "@/components/admin/pages/inventory";
 
 export const metadata = { title: "Inventory" };
 export default function Page() {
