@@ -32,6 +32,7 @@ import shutil
 import logging
 import threading
 import requests
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple
 
@@ -71,6 +72,7 @@ from db import (
     get_attempts_for_order,
     save_outbox_event,
     get_pending_outbox,
+    has_older_blocking_outbox,
     mark_outbox_synced,
     schedule_outbox_retry,
     get_outbox_stats,
@@ -81,6 +83,8 @@ from db import (
     record_printer_state,
 )
 from cups_manager import CupsManager
+from fan_config import load_fan_config
+from thermal_controller import ThermalController
 from printer_monitor import (
     PrinterMonitor,
     PRINTABLE_STATES,
@@ -185,6 +189,16 @@ class PrintBarAgent:
         self._status_thread: Optional[threading.Thread] = None
         self._parked_alerted: set = set()
 
+        # Fan automation lives INSIDE this process (no second service). Started first so the fan is in a
+        # known, safe state (ON) before the slower startup work below. It never raises into the print path.
+        self._thermal_stop = threading.Event()
+        self._thermal_thread: Optional[threading.Thread] = None
+        self.thermal = ThermalController(load_fan_config())
+        try:
+            self.thermal.start()
+        except Exception as exc:  # pragma: no cover - start() is defensive; belt and braces
+            logger.error("Fan controller failed to start: %s", exc, exc_info=True)
+
         init_db()
 
         logger.info(
@@ -223,6 +237,27 @@ class PrintBarAgent:
     def job_active(self) -> bool:
         t = self._job_thread
         return bool(t and t.is_alive())
+
+    def _fan_job_active(self) -> bool:
+        """Job signal for the fan: claimed (order set) OR the print thread is alive."""
+        return self.job_active() or self._active_order is not None
+
+    def thermal_telemetry(self) -> Dict[str, Any]:
+        """The heartbeat `thermal` object. Never raises (a broken controller is itself a fault)."""
+        try:
+            return self.thermal.snapshot()
+        except Exception as exc:
+            logger.error("Thermal snapshot failed: %s", exc)
+            return {
+                "cpuTempC": None,
+                "fanState": "unknown",
+                "controlMode": "auto",
+                "lastTransitionAt": None,
+                "lastTransitionReason": None,
+                "activeJob": self._fan_job_active(),
+                "fault": "telemetry_error",
+                "telemetryAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + "000Z",
+            }
 
     def _sleep(self, seconds: float) -> None:
         if seconds > 0:
@@ -297,6 +332,13 @@ class PrintBarAgent:
                     att_uid = att.get("attempt_id")
                     cups_id = att["cups_job_id"]
                     printer_q = att.get("printer_queue") or job.get("printer_name") or KYOCERA_QUEUE
+
+                    # A crash between the CUPS submit and the original bind leaves NO bind event in the
+                    # outbox, and the backend refuses complete/fail evidence for an unbound attempt (422).
+                    # Re-send the bind: it is idempotent on the backend (same cupsJobId -> alreadyBound),
+                    # and per-order FIFO delivery keeps it ahead of the completion that follows.
+                    if self._is_backend_attempt_id(att_uid) and cups_id != UNCERTAIN_JOB_ID:
+                        self._bind_attempt(order_id, att_uid, printer_q, cups_id)
 
                     prog = self.cups.get_job_progress(cups_id)
                     cups_state = prog.get("state")
@@ -561,6 +603,7 @@ class PrintBarAgent:
             return
 
         telemetry = self.get_system_telemetry()
+        thermal = self.thermal_telemetry()
         outbox_stats = get_outbox_stats()
 
         printer_states = self._get_printer_states()
@@ -592,6 +635,7 @@ class PrintBarAgent:
             "draining": self.draining,
             "activeJob": self._active_order,
             "outbox": outbox_stats,
+            "thermal": thermal,
         }
         try:
             body = json.dumps(device_payload).encode("utf-8")
@@ -634,6 +678,7 @@ class PrintBarAgent:
             "softwareVersion": AGENT_VERSION,
             "networkType": "ethernet",
             "pi": telemetry,
+            "thermal": thermal,
             "outboxStats": outbox_stats,
             "printers": [
                 _printer_entry("kyocera_pa3500x", KYOCERA_QUEUE, self._kyocera_state, kyocera_ready, k_paper, "tonerBlack"),
@@ -660,6 +705,14 @@ class PrintBarAgent:
         Only HTTP 2xx with a matching eventId acknowledgement marks the row synced.
         """
         with self._send_lock:
+            # Per-order FIFO: never overtake an older pending event of the same order (the backend answers
+            # an early `complete` with 422 and that counts towards parking the event).
+            try:
+                if has_older_blocking_outbox(req_payload.get("orderId"), row_id):
+                    logger.debug("Outbox event %s waits for an older event of order %s.", event_id, req_payload.get("orderId"))
+                    return False
+            except Exception as exc:
+                logger.warning("Outbox ordering check failed (%s); sending anyway.", exc)
             self._inflight.add(row_id)
             try:
                 norm_path = normalize_canonical_path(url)
@@ -858,6 +911,24 @@ class PrintBarAgent:
                     result_msg = f"Cancelled CUPS job {job_id}." if ok else f"Could not cancel {job_id}."
                     if not ok:
                         status = "failed"
+
+            elif action == "fan_override":
+                # Time-limited only: the controller caps the duration and the override lives in memory.
+                try:
+                    secs = float(payload.get("seconds") if payload.get("seconds") is not None
+                                 else float(payload.get("minutes", 10)) * 60)
+                except (TypeError, ValueError):
+                    secs = -1.0
+                res = self.thermal.set_override(str(payload.get("state", "")).lower(), secs)
+                if res.get("ok"):
+                    result_msg = f"Fan override {res['state']} for {res['seconds']}s" + (" (capped)" if res.get("clamped") else "")
+                else:
+                    status = "failed"
+                    result_msg = f"Fan override refused: {res.get('error')}"
+
+            elif action == "fan_auto":
+                had = self.thermal.clear_override()
+                result_msg = "Fan override cleared; automatic control." if had else "No fan override was active."
 
             elif action == "restart_agent":
                 result_msg = "Agent restarting: clean exit, systemd restarts it."
@@ -1614,6 +1685,7 @@ class PrintBarAgent:
                 "pending_outbox": stats.get("pending_events", 0),
                 "parked_outbox": stats.get("parked_events", 0),
                 "printers": {k: (v or {}).get("state") for k, v in snap.items()},
+                "thermal": self.thermal_telemetry(),   # local view of a fan fault even while DEGRADED
             }
             tmp = Path(str(AGENT_STATE_FILE) + ".tmp")
             tmp.write_text(json.dumps(state), encoding="utf-8")
@@ -1688,6 +1760,16 @@ class PrintBarAgent:
                 self.flush_outbox(force=True)
             except Exception:
                 break
+        # Fan: stop the control loop only now (it must keep cooling while a print finishes), then drive
+        # the relay to the safe state (fan ON) and release the line.
+        self._thermal_stop.set()
+        t = self._thermal_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=5)
+        try:
+            self.thermal.shutdown()
+        except Exception as exc:
+            logger.error("Fan controller shutdown error: %s", exc)
         self.write_state_file()
         logger.info("PrintBar agent stopped.")
 
@@ -1697,6 +1779,13 @@ class PrintBarAgent:
 
         self._status_thread = threading.Thread(target=self._status_loop, name="printer-status", daemon=True)
         self._status_thread.start()
+
+        # Own thread: independent of HTTP stalls in the main loop and of DEGRADED mode.
+        self._thermal_thread = threading.Thread(
+            target=self.thermal.run_loop, args=(self._thermal_stop, self._fan_job_active),
+            name="thermal", daemon=True,
+        )
+        self._thermal_thread.start()
 
         sdnotify.ready("running" + (" (DEGRADED: not configured)" if self.degraded else ""))
         degraded_logged = 0.0

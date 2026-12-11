@@ -5,6 +5,8 @@ psutil>=5.9.0
 # CUPS bindings. install.sh installs the OS package python3-cups and builds the venv with
 # --system-site-packages, which satisfies this line without a compiler. PyPI has no wheels.
 pycups>=2.0.1
+# Optional, fan relay (FAN_CONTROL_ENABLED=true) on the Raspberry Pi 5: installed from apt, NOT from PyPI:
+#   sudo apt install python3-lgpio      (the venv uses --system-site-packages, so it is picked up)
 # Optional (SNMP monitoring, not used by default):
 # pysnmp>=4.4.12
 # easysnmp>=0.2.6

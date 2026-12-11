@@ -507,6 +507,26 @@ def get_pending_outbox(limit: int = 10, due_only: bool = False) -> List[Dict[str
         return [dict(r) for r in rows]
 
 
+def has_older_blocking_outbox(job_id: Optional[str], row_id: int, give_up_after: int = 10) -> bool:
+    """
+    Per-order FIFO. True if an OLDER unsynced event of the same order is still being retried.
+
+    The backend rejects out-of-order events (e.g. `complete` before `bind` -> HTTP 422), and every 422
+    counts towards PARKING the event. So an event must not be sent while an older one for the same
+    order is still pending. Parked events do not block (they need an operator and would otherwise wedge
+    the order for good); neither do events retried `give_up_after` times already.
+    """
+    if not job_id:
+        return False
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM outbox_events WHERE synced = 0 AND job_id = ? AND id < ? "
+            "AND coalesce(backlog_status, 'pending') != 'parked' AND coalesce(retry_count, 0) < ? LIMIT 1",
+            (job_id, row_id, give_up_after),
+        ).fetchone()
+        return row is not None
+
+
 def mark_outbox_synced(event_id_or_row_id: Any) -> None:
     """Mark an event confirmed acknowledged by the cloud backend."""
     with get_connection() as conn:
@@ -557,9 +577,11 @@ def schedule_outbox_retry(
         row = conn.execute(f"SELECT retry_count FROM outbox_events WHERE {field} = ?", (event_id_or_row_id,)).fetchone()
         count = (row["retry_count"] if row else 0) + 1
 
-        # Exponential backoff with random jitter: (5 * 2^min(count, 8)) + jitter(1-5s)
+        # Exponential backoff, capped at 30 min, with PROPORTIONAL jitter (up to +25%) so a fleet of kiosks
+        # that lost the backend together does not retry in lock-step (a fixed 1-5 s jitter on a 30 min
+        # base does not spread anything).
         base_backoff = min(1800, 5 * (2 ** min(count, 8)))
-        backoff_sec = base_backoff + random.randint(1, 5)
+        backoff_sec = base_backoff + random.randint(1, 5) + int(random.uniform(0, base_backoff * 0.25))
 
         status = "retrying" if count < 10 else "failed_needs_attention"
         parked = bool(park_after and status_code in PARKABLE_STATUS_CODES and count >= park_after)

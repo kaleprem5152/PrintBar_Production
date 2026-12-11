@@ -90,6 +90,43 @@ resolve_kiosk_user() {
     fi
 }
 
+install_chromium_policy() {
+    # Renders packaging/chromium-policy-printbar.json: the URL allowlist is the PrintBar origin (from
+    # CLOUD_API_URL) plus the payment origins already listed in the template, plus optional extras from
+    # PB_KIOSK_EXTRA_ORIGINS (space separated https origins). Everything else is blocked by the policy.
+    local src="${SELF_DIR}/packaging/chromium-policy-printbar.json" url origin="" extra="" o tmp offline
+    [[ -e "${PB_CURRENT}/packaging/chromium-policy-printbar.json" ]] && src="${PB_CURRENT}/packaging/chromium-policy-printbar.json"
+    offline="file:///usr/share/printbar/kiosk/offline.html"
+    url="${SERVER_URL:-}"
+    [[ -n "${url}" ]] || url="$(env_get "${PB_ENV_FILE}" CLOUD_API_URL)"
+    if [[ "${url}" =~ ^(https?://[A-Za-z0-9.-]+(:[0-9]+)?)(/.*)?$ ]]; then
+        origin="${BASH_REMATCH[1]}"
+    else
+        warn "CLOUD_API_URL is empty or malformed: the kiosk browser policy will block EVERY site until you re-run 'sudo printbar repair'"
+    fi
+    for o in ${PB_KIOSK_EXTRA_ORIGINS:-}; do
+        if [[ "${o}" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]]; then
+            extra="${extra:+${extra}\", \"}${o}"
+        else
+            warn "ignoring malformed PB_KIOSK_EXTRA_ORIGINS entry '${o}' (expected https://host[:port])"
+        fi
+    done
+    tmp="$(mktemp)"
+    sed -e "s|@KIOSK_ORIGIN@|${origin:-${offline}}|g" \
+        -e "s|@KIOSK_EXTRA_ORIGINS@|${extra:-${offline}}|g" "${src}" > "${tmp}"
+    install -d -m 0755 /etc/chromium/policies/managed /usr/share/printbar/kiosk
+    install -m 0644 -o root -g root "${tmp}" /etc/chromium/policies/managed/printbar.json
+    # Snap/other layouts read /etc/chromium-browser/policies too.
+    if [[ -d /etc/chromium-browser ]]; then
+        install -d -m 0755 /etc/chromium-browser/policies/managed
+        install -m 0644 -o root -g root "${tmp}" /etc/chromium-browser/policies/managed/printbar.json
+    fi
+    rm -f "${tmp}"
+    if [[ -r "$(dirname "${src}")/offline.html" ]]; then
+        install -m 0644 -o root -g root "$(dirname "${src}")/offline.html" /usr/share/printbar/kiosk/offline.html
+    fi
+}
+
 install_units() {
     local agent_dir="${PB_CURRENT}"
     # --units-only from a source checkout (no /opt/printbar yet) renders against this directory.
@@ -98,6 +135,7 @@ install_units() {
     if [[ ${SKIP_KIOSK} -eq 0 ]]; then
         resolve_kiosk_user
         render_template "${SELF_DIR}/printbar-kiosk.service" "${PB_SYSTEMD_DIR}/printbar-kiosk.service" "${agent_dir}"
+        install_chromium_policy
     fi
     systemctl daemon-reload
     pass "systemd units rendered"
@@ -342,6 +380,11 @@ install -m 0644 -o root -g root "${PB_CURRENT}/packaging/journald-printbar.conf"
 systemctl restart systemd-journald >/dev/null 2>&1 || true
 
 # --- 9. systemd units, start agent -----------------------------------------------------------------------
+# Fan relay GPIO (Pi 5, lgpio): the agent user needs the 'gpio' group. Only when the group exists (Pi OS);
+# a missing group must never break the install. Takes effect when the agent restarts just below.
+if getent group gpio >/dev/null 2>&1; then
+    usermod -aG gpio "${PB_SERVICE_USER}" 2>/dev/null || warn "could not add ${PB_SERVICE_USER} to group gpio (fan relay control needs it)"
+fi
 install_units
 systemctl enable printbar-agent.service >/dev/null
 START_TS="$(date +%s)"
@@ -367,13 +410,7 @@ fi
 
 # --- 10. kiosk -----------------------------------------------------------------------------------------------
 if [[ ${SKIP_KIOSK} -eq 0 ]]; then
-    install -d -m 0755 /etc/chromium/policies/managed
-    install -m 0644 -o root -g root "${PB_CURRENT}/packaging/chromium-policy-printbar.json" /etc/chromium/policies/managed/printbar.json
-    # Snap/other layouts read /etc/chromium-browser/policies too: link, never fail on it.
-    if [[ -d /etc/chromium-browser ]]; then
-        install -d -m 0755 /etc/chromium-browser/policies/managed
-        install -m 0644 -o root -g root "${PB_CURRENT}/packaging/chromium-policy-printbar.json" /etc/chromium-browser/policies/managed/printbar.json
-    fi
+    install_chromium_policy
     if command -v raspi-config >/dev/null 2>&1; then
         # B4 = Desktop Autologin (so the kiosk survives a power cut). UNVERIFIED on this Pi OS release.
         raspi-config nonint do_boot_behaviour B4 >/dev/null 2>&1 \

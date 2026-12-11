@@ -30,8 +30,20 @@ rm -f "${OUT}"
 # config.py (imported via auth.py) creates data dirs: point it at throwaway locations.
 TMPDATA="$(mktemp -d)"
 trap 'rm -rf "${TMPDATA}"' EXIT
+#
+# A failed mint (backend unreachable, not paired, clock skew) is NOT fatal for the unit: start-kiosk.sh
+# then finds no URL file, shows the local offline page and exits so systemd retries (re-minting).
+# Failing here instead would leave the panel on a bare desktop.
+set +e
 PYTHONPATH="${SELF_DIR}" LOCAL_DATA_DIR="${TMPDATA}" DOCUMENT_STORAGE_DIR="${TMPDATA}/jobs" \
     "${PY}" "${SELF_DIR}/kiosk_session.py" --env-file "${ENV_FILE}" --out "${OUT}" --mode 600
+MINT_RC=$?
+set -e
+if [[ ${MINT_RC} -ne 0 || ! -s "${OUT}" ]]; then
+    rm -f "${OUT}"
+    echo "[WARN] could not mint a kiosk launch URL (kiosk_session.py exit ${MINT_RC}): the offline page will be shown and the mint retried" >&2
+    exit 0
+fi
 
 chown "${KIOSK_USER}" "${OUT}"
 chmod 0600 "${OUT}"

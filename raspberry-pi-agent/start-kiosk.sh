@@ -1,27 +1,50 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # Runs as the KIOSK USER (systemd printbar-kiosk.service). Opens the one-time launch URL that
-# mint-kiosk-url.sh wrote, in a locked-down fullscreen Chromium.
+# mint-kiosk-url.sh wrote, in a locked-down fullscreen Chromium (10" non-touch 1280x800 panel).
 # Reads no secrets: it does not (and cannot) read /etc/printbar/printbar.env.
 # systemd restarts it on crash/exit; every restart mints a fresh token.
+#
+# Maintenance: if the flag file exists (default /etc/printbar/kiosk-maintenance) this script exits 64,
+# which the unit lists in RestartPreventExitStatus=, so systemd leaves the desktop free for an admin.
+# Offline: if no launch URL could be minted (backend unreachable / not paired) a local page is shown
+# for KIOSK_OFFLINE_RETRY_SECONDS, then the script exits 1 so systemd restarts it and mints again.
+# The browser never shows its own error page for the first load.
 # ==============================================================================
 set -euo pipefail
 
+MAINT_FLAG="${PB_KIOSK_MAINTENANCE_FLAG:-/etc/printbar/kiosk-maintenance}"
+OFFLINE_PAGE="${PB_KIOSK_OFFLINE_PAGE:-/usr/share/printbar/kiosk/offline.html}"
 URL_FILE="${PB_KIOSK_RUN_DIR:-/run/printbar-kiosk}/url"
 PROFILE_DIR="${PB_KIOSK_RUN_DIR:-/run/printbar-kiosk}/profile"
 WAIT_DISPLAY_SECONDS="${KIOSK_WAIT_DISPLAY_SECONDS:-180}"
+OFFLINE_RETRY_SECONDS="${KIOSK_OFFLINE_RETRY_SECONDS:-30}"
 
-if [[ ! -s "${URL_FILE}" ]]; then
-    echo "[FAIL] ${URL_FILE} missing or empty: the launch URL was not minted (not paired, or backend unreachable)." >&2
-    exit 1
+if [[ -e "${MAINT_FLAG}" ]]; then
+    echo "[INFO] maintenance flag ${MAINT_FLAG} present: kiosk browser not started (exit 64, no restart)" >&2
+    exit 64
 fi
-LAUNCH_URL="$(head -n1 "${URL_FILE}")"
-URL_MINTED_AT="$(stat -c %Y "${URL_FILE}" 2>/dev/null || date +%s)"
-rm -f "${URL_FILE}"   # single-use token; do not leave it on disk
-case "${LAUNCH_URL}" in
-    http://*|https://*) ;;
-    *) echo "[FAIL] launch URL is not http(s)" >&2; exit 1 ;;
-esac
+
+OFFLINE=0
+LAUNCH_URL=""
+URL_MINTED_AT=0
+if [[ -s "${URL_FILE}" ]]; then
+    LAUNCH_URL="$(head -n1 "${URL_FILE}")"
+    URL_MINTED_AT="$(stat -c %Y "${URL_FILE}" 2>/dev/null || date +%s)"
+    rm -f "${URL_FILE}"   # single-use token; do not leave it on disk
+    case "${LAUNCH_URL}" in
+        http://*|https://*) ;;
+        *) echo "[FAIL] launch URL is not http(s)" >&2; exit 1 ;;
+    esac
+else
+    echo "[WARN] ${URL_FILE} missing or empty: the launch URL was not minted (not paired, or backend unreachable). Showing the offline page." >&2
+    if [[ ! -r "${OFFLINE_PAGE}" ]]; then
+        echo "[FAIL] offline page ${OFFLINE_PAGE} not installed" >&2
+        exit 1
+    fi
+    OFFLINE=1
+    LAUNCH_URL="file://${OFFLINE_PAGE}"
+fi
 
 # Wait for the desktop session (after a reboot it starts after this unit).
 deadline=$(( $(date +%s) + WAIT_DISPLAY_SECONDS ))
@@ -40,7 +63,7 @@ done
 # The token is valid only about 60 s and was minted BEFORE the display wait. If waiting took long, exit:
 # systemd restarts this unit, which mints a fresh token (the display exists by then). Otherwise Chromium
 # would sit on a rejected-session page forever and Restart=always would never fire.
-if [[ $(( $(date +%s) - URL_MINTED_AT )) -gt "${KIOSK_MAX_TOKEN_AGE_SECONDS:-25}" ]]; then
+if [[ ${OFFLINE} -eq 0 && $(( $(date +%s) - URL_MINTED_AT )) -gt "${KIOSK_MAX_TOKEN_AGE_SECONDS:-25}" ]]; then
     echo "[WARN] launch token is stale after waiting for the display: restarting to mint a fresh one" >&2
     exit 1
 fi
@@ -50,7 +73,7 @@ if [[ -z "${XAUTHORITY:-}" && -f "${HOME}/.Xauthority" ]]; then export XAUTHORIT
 CHROMIUM_BIN="$(command -v chromium-browser || command -v chromium || command -v google-chrome || true)"
 [[ -n "${CHROMIUM_BIN}" ]] || { echo "[FAIL] Chromium not installed" >&2; exit 1; }
 
-# Hide the mouse pointer when idle (X11 only; harmless if unclutter is missing).
+# Hide the mouse pointer when idle (X11 only; harmless if unclutter is missing). The panel is non-touch.
 if [[ -n "${DISPLAY:-}" ]] && command -v unclutter >/dev/null 2>&1; then
     (unclutter -idle 0.5 -root >/dev/null 2>&1 &) || true
 fi
@@ -61,21 +84,34 @@ if [[ -n "${KIOSK_EXTRA_FLAGS:-}" ]]; then
     read -r -a EXTRA_FLAGS <<<"${KIOSK_EXTRA_FLAGS}"
 fi
 
-# No --no-sandbox. Controls are hidden by --kiosk plus the managed policy installed by install.sh
-# (/etc/chromium/policies/managed/printbar.json: no devtools, no translate, no password manager).
-exec "${CHROMIUM_BIN}" \
-    --kiosk \
-    --user-data-dir="${PROFILE_DIR}" \
-    --no-first-run \
-    --noerrdialogs \
-    --disable-infobars \
-    --disable-session-crashed-bubble \
-    --disable-restore-session-state \
-    --disable-translate \
-    --disable-pinch \
-    --overscroll-history-navigation=0 \
-    --password-store=basic \
-    --check-for-update-interval=31536000 \
-    --ozone-platform-hint=auto \
-    "${EXTRA_FLAGS[@]}" \
-    "${LAUNCH_URL}"
+# No --no-sandbox. Navigation lock (URL allowlist), no devtools, no downloads, no extensions, no
+# incognito/guest etc. come from the managed policy installed by install.sh
+# (/etc/chromium/policies/managed/printbar.json). Flags below handle window geometry and gestures.
+# No flag or policy can disable the keyboard zoom shortcuts or the Menu key: that is the web app's job.
+CHROMIUM_ARGS=(
+    --kiosk
+    --user-data-dir="${PROFILE_DIR}"
+    --window-position=0,0
+    --window-size=1280,800
+    --force-device-scale-factor=1
+    --no-first-run
+    --no-default-browser-check
+    --noerrdialogs
+    --disable-infobars
+    --disable-session-crashed-bubble
+    --disable-restore-session-state
+    --disable-translate
+    --disable-pinch
+    --overscroll-history-navigation=0
+    --disable-features=TranslateUI,OverscrollHistoryNavigation
+    --password-store=basic
+    --check-for-update-interval=31536000
+    --ozone-platform-hint=auto
+)
+
+if [[ ${OFFLINE} -eq 1 ]]; then
+    # Bounded: after the retry window systemd restarts us and a fresh token is minted.
+    timeout "${OFFLINE_RETRY_SECONDS}" "${CHROMIUM_BIN}" "${CHROMIUM_ARGS[@]}" "${EXTRA_FLAGS[@]}" "${LAUNCH_URL}" || true
+    exit 1
+fi
+exec "${CHROMIUM_BIN}" "${CHROMIUM_ARGS[@]}" "${EXTRA_FLAGS[@]}" "${LAUNCH_URL}"

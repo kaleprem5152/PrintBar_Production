@@ -3,6 +3,11 @@
 Description=PrintBar kiosk browser (Chromium, fullscreen)
 After=graphical.target network-online.target printbar-agent.service
 Wants=network-online.target
+# Maintenance mode: while this flag file exists the unit is skipped (also on every automatic restart).
+ConditionPathExists=!/etc/printbar/kiosk-maintenance
+# Deliberately NO start limit: a limit that trips during a slow boot / backend outage would leave the
+# panel dark until someone reboots it. The fixed RestartSec below is the backoff (at most 4 starts/min),
+# and start-kiosk.sh shows a local offline page instead of a browser error while the backend is away.
 StartLimitIntervalSec=0
 
 [Service]
@@ -21,6 +26,9 @@ ExecStartPre=+@AGENT_DIR@/mint-kiosk-url.sh
 ExecStart=@AGENT_DIR@/start-kiosk.sh
 Restart=always
 RestartSec=15
+# start-kiosk.sh exits 64 when the maintenance flag is present: do not restart in that case.
+RestartPreventExitStatus=64
+TimeoutStopSec=15
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=printbar-kiosk

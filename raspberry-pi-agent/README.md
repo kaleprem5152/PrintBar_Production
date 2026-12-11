@@ -67,6 +67,63 @@ restart can interrupt an active print): run them when no job is printing. On a l
 | `PRODUCTION_MODE` | strict validation; missing printers/pairing run DEGRADED, never crash-loop | no | `true` |
 | `LOG_LEVEL` | logging level | no | `INFO` |
 
+### Fan automation (`/etc/printbar/printbar.env`, all optional; details in `docs/FAN_CONTROL.md`)
+
+Invalid values never stop the agent: the default is used and a `config_warning` line is logged.
+
+| Name | Purpose | Default | Valid range |
+|---|---|---|---|
+| `FAN_CONTROL_ENABLED` | drive the relay (off until commissioned; telemetry still reports `fan_control_disabled`) | `false` | true/false |
+| `FAN_GPIO_BACKEND` | `lgpio` (Pi 5) or `fake` (tests; refused in `PRODUCTION_MODE`) | `lgpio` | lgpio, fake |
+| `FAN_GPIO_CHIP` | gpiochip of the 40-pin header (UNVERIFIED: `0` on current kernels, `4` on some Pi 5 kernels) | `0` | 0-15 |
+| `FAN_GPIO_PIN` | BCM pin of the relay input | `17` | 2-27 |
+| `FAN_RELAY_ACTIVE_LOW` | relay board energises on a LOW input | `false` | true/false |
+| `FAN_RELAY_WIRING` | `nc` = fans run when relay de-energised (fail-safe), `no` = fans run when energised | `nc` | nc, no |
+| `FAN_ON_TEMP_C` / `FAN_OFF_TEMP_C` | ON at/above, OFF only below; ON must exceed OFF by 2 C or both reset | `65` / `55` | 30-85 |
+| `FAN_COOLDOWN_SECONDS` | minimum time with no ON-demand before the fan may stop | `120` | 0-3600 |
+| `FAN_CONTROL_INTERVAL_SECONDS` | control loop period | `5` | 1-60 |
+| `FAN_OVERRIDE_MAX_SECONDS` | cap for a manual override (it always expires) | `1800` | 30-3600 |
+| `FAN_TEMP_SENSOR_PATH` | sysfs thermal zone | `/sys/class/thermal/thermal_zone0/temp` | path |
+
+Remote commands (admin command channel): `fan_override` with payload `{"state":"on"|"off","seconds":N}` (or `"minutes"`),
+and `fan_auto`. An OFF override is cancelled at once by an active print job, a CPU temperature at or above `FAN_ON_TEMP_C`
+or a failed temperature read.
+
+#### Heartbeat `thermal` object
+
+Sent as a top-level `thermal` key in both `POST /api/device/heartbeat` and `POST /api/agent/heartbeat`
+(existing keys are unchanged):
+
+```json
+"thermal": {
+  "cpuTempC": 48.3,               // number | null (null when the sensor read failed)
+  "fanState": "on",               // "on" | "off" | "unknown" (unknown: relay unreachable, disabled, or released)
+  "controlMode": "auto",          // "auto" | "override"
+  "lastTransitionAt": "2026-01-01T00:03:20.000Z",  // ISO UTC | null
+  "lastTransitionReason": "temp_high",             // string | null
+  "activeJob": false,             // boolean (not the order id; the top-level `activeJob` string is unchanged)
+  "fault": null,                  // null or comma-joined codes, see below
+  "telemetryAt": "2026-01-01T00:03:25.000Z"
+}
+```
+
+Fault codes: `temp_read_failed` (fan forced ON), `gpio_unavailable`, `gpio_write_failed` (relay unreachable or read-back
+mismatch; print path unaffected), `fan_control_disabled`, `fake_backend_in_production`, `controller_stalled`,
+`controller_error`, `telemetry_error`. Transition reasons: `startup_safe_default`, `print_job_active`, `temp_high`,
+`temp_read_failed`, `idle_and_cool`, `override_on`, `override_off`, `gpio_recovered`, `shutdown_safe_on`.
+The same object is written to the local state file (`agent.state.json`) so a fault is visible even while DEGRADED.
+
+### Kiosk browser (`/etc/printbar/kiosk.env`, installer environment)
+
+| Name | Purpose | Default |
+|---|---|---|
+| `KIOSK_OFFLINE_RETRY_SECONDS` | how long the offline page shows before the kiosk re-mints and retries | `30` |
+| `KIOSK_WAIT_DISPLAY_SECONDS`, `KIOSK_MAX_TOKEN_AGE_SECONDS` | display wait / token staleness | `180`, `25` |
+| `KIOSK_EXTRA_FLAGS` | extra Chromium flags (admin only; file is root-owned) | empty |
+| `PB_KIOSK_EXTRA_ORIGINS` (installer env) | extra `https://host[:port]` origins added to the Chromium URL allowlist | empty |
+
+Maintenance flag: `/etc/printbar/kiosk-maintenance` (see `docs/KIOSK_OPERATIONS.md`).
+
 ### Installer (`install.sh` flags or environment)
 
 | Name / flag | Purpose | Required | Example |
@@ -151,6 +208,8 @@ fail handler already refunds this case; the extra fields are optional.
 ## Tests
 
 Install dev dependencies (`pip install -r requirements-dev.txt`) and run `pytest tests`. The stdlib-only
-suites run without pytest: `python -m unittest tests.test_hardening tests.test_scripts tests.test_pair`.
+suites run without pytest: `python -m unittest tests.test_hardening tests.test_scripts tests.test_pair`
+(run from `raspberry-pi-agent/`), plus the fan/kiosk suites `test_thermal_controller`, `test_lane_a_agent`
+and `test_lane_a_kiosk` (run from inside `tests/`, e.g. `python -m unittest test_thermal_controller`).
 `tests/test_scripts.py` runs the real shell scripts with bash (SHA mismatch, missing URL,
 unsafe archive, syntax). Systemd, CUPS and hardware paths are not covered by tests.
