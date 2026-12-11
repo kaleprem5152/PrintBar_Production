@@ -5,7 +5,7 @@ import { db } from "@/db";
 import { auditEvents, devices, orders, payments, paymentTransactions, printJobs, type OrderDoc } from "@/db/schema";
 import { PIN_TTL_HOURS } from "@/lib/config";
 import { canMarkPaid, isProduction, PAYABLE_STATUSES } from "@/lib/server/security";
-import { isActivePinUniqueViolation, resolveCashfreeConfig } from "@/lib/server/payments-core";
+import { isActivePinUniqueViolation } from "@/lib/server/payments-core";
 
 export type OrderRow = typeof orders.$inferSelect;
 
@@ -557,11 +557,6 @@ export async function getKioskState(id = "PB-K01"): Promise<string> {
   return "ready";
 }
 
-export function signPayment(orderId: string, paymentId: string) {
-  const { createHmac } = require("crypto");
-  const secret = resolveCashfreeConfig(process.env).clientSecret || "printbar-test-secret";
-  return createHmac("sha256", secret).update(`${orderId}|${paymentId}`).digest("hex");
-}
 
 /** Demo simulation: advances the simulated printer if isDemo is true */
 export async function advance(o: OrderRow): Promise<OrderRow> {
