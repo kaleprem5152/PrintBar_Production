@@ -128,7 +128,8 @@ test("demo seed and memory store are skipped in production; paid transition is g
   assert.match(orders, /export async function ensureSeed\(\) \{\s*if \(seeded\) return;[\s\S]{0,200}if \(isProduction\(\)\)/);
   assert.match(orders, /inArray\(orders\.status, \[\.\.\.PAYABLE_STATUSES\]\)/);
   // The webhook settles through settleConfirmedPayment (guarded UPDATE in orders.ts, checked above).
-  assert.match(src("src/app/api/payments/webhook/route.ts"), /settleConfirmedPayment\(/);
+  // (the webhook body moved to the shared handler that both webhook URLs delegate to)
+  assert.match(src("src/app/api/payments/webhook/handler.ts"), /settleConfirmedPayment\(/);
   assert.match(src("src/app/api/payments/verify/route.ts"), /!canMarkPaid\(order\.status\)/);
 });
 

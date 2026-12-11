@@ -156,9 +156,13 @@ export async function reconcilePendingOrders(maxAgeHours = 48): Promise<Reconcil
 export async function confirmAndSettleOrder(
   order: Pick<OrderRow, "orderId" | "amount" | "amountPaise">,
   source: "verify" | "poll",
-): Promise<{ state: "settled"; order: OrderRow; transitioned: boolean } | { state: "pending" } | { state: "mismatch" }> {
+): Promise<
+  | { state: "settled"; order: OrderRow; transitioned: boolean }
+  | { state: "pending"; /** latest payment attempt status at the gateway (PENDING, FAILED, USER_DROPPED, ...) or "" when none */ gatewayPaymentStatus: string }
+  | { state: "mismatch" }
+> {
   const p = await verifyCashfreePayment(order.orderId);
-  if (!p.paid || !p.paymentId) return { state: "pending" };
+  if (!p.paid || !p.paymentId) return { state: "pending", gatewayPaymentStatus: p.paymentStatus === "PENDING" && !p.paymentId ? "" : p.paymentStatus };
   if (!amountMatches(p.amount, order) || p.currency !== "INR") {
     await logAuditEvent({
       eventType: "payment_failed",

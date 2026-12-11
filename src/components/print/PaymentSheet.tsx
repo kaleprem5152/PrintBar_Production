@@ -1,98 +1,81 @@
-
 "use client";
 
-import { useEffect, useState } from "react";
+/**
+ * PrintBar payment sheet.
+ *
+ * Money rules (see docs/PAYMENT_FLOW.md):
+ *  - Prices, page counts and the amount come from the server (GET /api/payments/status).
+ *  - The browser never decides that a payment succeeded. Success is shown only when the
+ *    server reports state "success" (signed webhook or server-side Cashfree verification).
+ *  - A closed checkout, a redirect or a client-side result is never proof either way.
+ *  - Retry re-uses the existing gateway order/session (server side); it never starts a
+ *    second payment while the first may still complete.
+ *
+ * Browser integration (hosted checkout modal): https://www.cashfree.com/docs/payments/online/web/redirect
+ * Direct UPI app / QR (optional, server-enabled): https://www.cashfree.com/docs/api-reference/payments/latest/payments/order-pay
+ */
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "@/components/ui/Icon";
-import { rupees } from "@/lib/config";
+import { PaymentSummary, type PaymentQuote } from "./PaymentSummary";
 
-type Phase =
-  | "idle"
-  | "creating"
-  | "opening_gateway"
-  | "simulating"
-  | "verifying"
-  | "failed";
+type UiState = "pending" | "success" | "failed" | "cancelled" | "expired" | "refunded";
 
-type PaymentMode = "cashfree" | "instant";
+type PayStatus = {
+  state: UiState;
+  amount: number;
+  quote: PaymentQuote;
+  session: { status: string; expiresAt: string | null } | null;
+  gatewayPaymentStatus: string;
+  gatewayUnreachable: boolean;
+  upiDirect: boolean;
+};
 
-function loadCashfreeSdk(): Promise<any> {
+type Session = {
+  sessionId: string;
+  env: "sandbox" | "production";
+  checkoutUrl?: string;
+  expiresAt?: string;
+  isSimulation: boolean;
+};
+
+type Busy = null | "starting" | "checkout" | "upi" | "checking";
+
+type CashfreeCtor = (o: { mode: "sandbox" | "production" }) => {
+  checkout: (o: { paymentSessionId: string; redirectTarget: string }) => Promise<unknown>;
+};
+
+const POLL_MS = 3000;
+const GATEWAY_CHECK_EVERY = 3; // every 3rd poll (9 s) also asks Cashfree through our server
+
+function loadCashfreeSdk(): Promise<CashfreeCtor | null> {
   return new Promise((resolve) => {
-    if (typeof window === "undefined") return resolve(null);
-
-    if ((window as any).Cashfree) {
-      return resolve((window as any).Cashfree);
-    }
-
-    const existing = document.querySelector(
-      'script[src*="cashfree.js"]'
-    ) as HTMLScriptElement | null;
-
+    const w = window as unknown as { Cashfree?: CashfreeCtor };
+    if (w.Cashfree) return resolve(w.Cashfree);
+    const existing = document.querySelector('script[src*="cashfree.js"]') as HTMLScriptElement | null;
+    const done = () => resolve(w.Cashfree ?? null);
     if (existing) {
-      existing.addEventListener("load", () =>
-        resolve((window as any).Cashfree ?? null)
-      );
+      existing.addEventListener("load", done);
       existing.addEventListener("error", () => resolve(null));
       return;
     }
-
     const script = document.createElement("script");
     script.src = "https://sdk.cashfree.com/js/v3/cashfree.js";
     script.async = true;
-    script.onload = () => resolve((window as any).Cashfree ?? null);
+    script.onload = done;
     script.onerror = () => resolve(null);
     document.body.appendChild(script);
   });
 }
 
-/**
- * Checks the order through our own backend.
- * The backend can return the PIN after the Cashfree webhook
- * has confirmed payment, even if direct Cashfree verification fails.
- */
-async function waitForPaidOrder(
-  orderId: string,
-  token: string,
-  maxAttempts = 30
-): Promise<boolean> {
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    try {
-      const response = await fetch(
-        `/api/orders/${encodeURIComponent(orderId)}?k=${encodeURIComponent(token)}`,
-        {
-          method: "GET",
-          cache: "no-store",
-        }
-      );
+const fmt = (s: number) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 
-      if (response.ok) {
-        const data = await response.json();
-
-        const validPin =
-          typeof data.pin === "string" && /^\d{4}$/.test(data.pin);
-
-        const paidStatuses = [
-          "paid",
-          "queued",
-          "claimed",
-          "printing",
-          "completed",
-        ];
-
-        if (validPin && paidStatuses.includes(data.status)) {
-          return true;
-        }
-      }
-    } catch (error) {
-      console.warn("[payment] Order status check failed:", error);
-    }
-
-    if (attempt < maxAttempts - 1) {
-      await new Promise((resolve) => setTimeout(resolve, 2000));
-    }
-  }
-
-  return false;
-}
+const UPI_APPS: { key: string; label: string }[] = [
+  { key: "gpay", label: "Google Pay" },
+  { key: "phonepe", label: "PhonePe" },
+  { key: "paytm", label: "Paytm" },
+  { key: "bhim", label: "BHIM" },
+  { key: "default", label: "Other UPI app" },
+];
 
 export function PaymentSheet({
   order,
@@ -103,307 +86,264 @@ export function PaymentSheet({
   onClose: () => void;
   onPaid: () => void;
 }) {
-  const [phase, setPhase] = useState<Phase>("idle");
-  const [error, setError] = useState("");
-  const [mode, setMode] = useState<PaymentMode>("cashfree");
-  const [simulateFail, setSimulateFail] = useState(false);
-  const [simulationAllowed, setSimulationAllowed] = useState(false);
+  const [status, setStatus] = useState<PayStatus | null>(null);
+  const [busy, setBusy] = useState<Busy>(null);
+  const [message, setMessage] = useState("");
+  const [attempted, setAttempted] = useState(false); // the customer started paying at least once
+  const [session, setSession] = useState<Session | null>(null);
+  const [qrImage, setQrImage] = useState<string | null>(null);
+  const [intentLinks, setIntentLinks] = useState<Record<string, string>>({});
+  const [now, setNow] = useState(() => Date.now());
+  const [isMobile] = useState(() => typeof navigator !== "undefined" && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent));
 
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const attemptedRef = useRef(false);
+  const expiryRef = useRef(0);
+  const settledRef = useRef(false);
+  const onPaidRef = useRef(onPaid);
+  const closeRef = useRef(onClose);
   useEffect(() => {
+    onPaidRef.current = onPaid;
+    closeRef.current = onClose;
+  });
+
+  const state: UiState = status?.state ?? "pending";
+  const terminal = state !== "pending" && state !== "failed";
+  const amount = status?.amount ?? order.amount;
+
+  // Local-state poll; `gateway` also asks Cashfree (server-throttled).
+  const poll = useCallback(
+    async (gateway: boolean) => {
+      try {
+        const q = new URLSearchParams({ orderId: order.orderId, k: order.token });
+        if (gateway) q.set("refresh", "1");
+        const res = await fetch(`/api/payments/status?${q.toString()}`, { cache: "no-store" });
+        if (!res.ok) return null;
+        const data = (await res.json()) as PayStatus;
+        setStatus(data);
+        if (data.state === "success" && !settledRef.current) {
+          settledRef.current = true;
+          onPaidRef.current();
+        }
+        return data;
+      } catch {
+        return null; // offline: keep polling, show nothing false
+      }
+    },
+    [order.orderId, order.token],
+  );
+
+  // Live polling until the order reaches a final state.
+  useEffect(() => {
+    let stop = false;
+    let n = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const tick = async () => {
+      if (stop) return;
+      n += 1;
+      const pastExpiry = expiryRef.current > 0 && Date.now() > expiryRef.current;
+      const data = await poll((attemptedRef.current || pastExpiry) && n % GATEWAY_CHECK_EVERY === 0);
+      if (stop || (data && data.state !== "pending" && data.state !== "failed")) return;
+      timer = setTimeout(tick, POLL_MS);
+    };
+    void tick();
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void poll(attemptedRef.current); // back from a UPI app
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      stop = true;
+      if (timer) clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [poll]);
+
+  // Countdown ticker + page chrome (scroll lock, focus, Escape).
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), 1000);
     const prev = document.body.style.overflow;
     document.body.style.overflow = "hidden";
-
-    loadCashfreeSdk().catch(() => {});
-
+    const opener = document.activeElement as HTMLElement | null;
+    dialogRef.current?.focus();
+    void loadCashfreeSdk();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") closeRef.current();
+    };
+    window.addEventListener("keydown", onKey);
     return () => {
+      clearInterval(id);
       document.body.style.overflow = prev;
+      window.removeEventListener("keydown", onKey);
+      opener?.focus?.();
     };
   }, []);
 
-  /**
-   * Only checks the existing order.
-   * It never starts another payment.
-   */
-  async function handleCheckStatus() {
-    setError("");
-    setPhase("verifying");
+  const expiresAt = status?.session?.expiresAt || session?.expiresAt || "";
+  const expMs = expiresAt ? Date.parse(expiresAt) : NaN;
+  const remaining = Number.isFinite(expMs) ? Math.max(0, Math.floor((expMs - now) / 1000)) : null;
 
-    const confirmed = await waitForPaidOrder(
-      order.orderId,
-      order.token
-    );
+  // Once the shown countdown reaches zero the poll loop asks the server (and Cashfree) for the real state.
+  useEffect(() => {
+    expiryRef.current = Number.isFinite(expMs) ? expMs : 0;
+  }, [expMs]);
 
-    if (confirmed) {
-      onPaid();
-      return;
-    }
-
-    setError(
-      "We haven't received payment confirmation yet. If money was deducted, please do not pay again. Check the payment status again shortly."
-    );
-    setPhase("failed");
+  function markAttempted() {
+    attemptedRef.current = true;
+    setAttempted(true);
   }
 
-  async function handlePay() {
-    setError("");
-
-    // Flow A: Instant Test / Simulation
-    if (mode === "instant") {
-      if (!simulationAllowed) {
-        setError(
-          "Test simulation is disabled in production. Please use Cashfree."
-        );
-        return;
-      }
-
-      setPhase("simulating");
-      await new Promise((resolve) => setTimeout(resolve, 800));
-
-      if (simulateFail) {
-        setError(
-          "Test transaction declined. Uncheck the failure toggle and try again."
-        );
-        setPhase("failed");
-        return;
-      }
-
-      setPhase("verifying");
-
-      try {
-        const response = await fetch("/api/payments/verify", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            orderId: order.orderId,
-            token: order.token,
-            isSimulation: true,
-            method: "test_simulation",
-          }),
-        });
-
-        const result = await response.json();
-
-        if (!response.ok) {
-          throw new Error(
-            result.error ?? "Payment verification failed."
-          );
-        }
-
-        onPaid();
-      } catch (err) {
-        setError(
-          err instanceof Error
-            ? err.message
-            : "Test transaction failed."
-        );
-        setPhase("failed");
-      }
-
-      return;
+  /** Create or REUSE the gateway session on the server. Returns null when the flow ended (message set). */
+  async function startSession(): Promise<Session | null> {
+    setMessage("");
+    const res = await fetch("/api/payments/create-order", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ orderId: order.orderId, token: order.token }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (data.paid) {
+      await poll(true);
+      return null;
     }
+    if (res.status === 202 || data.confirming) {
+      markAttempted();
+      setMessage(data.error ?? "");
+      await poll(true);
+      return null;
+    }
+    if (res.status === 410 || data.state === "expired") {
+      await poll(true);
+      setMessage(data.error ?? "This payment session has expired.");
+      return null;
+    }
+    if (!res.ok) throw new Error(data.error ?? "Could not start payment. Please try again.");
+    const s: Session = {
+      sessionId: data.sessionId,
+      env: data.env === "production" ? "production" : "sandbox",
+      checkoutUrl: data.checkoutUrl,
+      expiresAt: data.expiresAt || undefined,
+      isSimulation: !!data.isSimulation,
+    };
+    setSession(s);
+    return s;
+  }
 
-    // Flow B: Real Cashfree Gateway
-    setPhase("creating");
-
+  async function verifyOnce() {
     try {
-      const response = await fetch("/api/payments/create-order", {
+      await fetch("/api/payments/verify", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          orderId: order.orderId,
-          token: order.token,
-        }),
+        body: JSON.stringify({ orderId: order.orderId, token: order.token }),
       });
+    } catch {
+      /* the poll below decides */
+    }
+    await poll(true);
+  }
 
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(
-          data.error ?? "Failed to initialize payment gateway."
-        );
-      }
-
-      if (data.isSimulationAllowed) {
-        setSimulationAllowed(true);
-      }
-
-      // Order is already paid.
-      if (data.paid) {
-        onPaid();
+  async function payWithCheckout() {
+    setBusy("starting");
+    try {
+      const s = await startSession();
+      if (!s) return;
+      if (s.isSimulation) {
+        // Development only: the server accepts this solely when simulation is enabled there.
+        await verifyOnce();
         return;
       }
-
-      // Cashfree is unavailable: allow simulation only when explicitly enabled.
-      if (!data.isConfigured || data.isSimulation) {
-        if (!data.isSimulationAllowed) {
-          throw new Error(
-            "Cashfree payment gateway is unavailable. Please notify the kiosk operator."
-          );
-        }
-
-        setMode("instant");
-        setPhase("simulating");
-
-        await new Promise((resolve) => setTimeout(resolve, 700));
-
-        const simulationResponse = await fetch("/api/payments/verify", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            orderId: order.orderId,
-            token: order.token,
-            isSimulation: true,
-            method: "test_simulation",
-          }),
-        });
-
-        if (!simulationResponse.ok) {
-          const result = await simulationResponse.json().catch(() => ({}));
-          throw new Error(
-            result.error ?? "Test payment verification failed."
-          );
-        }
-
-        onPaid();
-        return;
-      }
-
-      // Open Cashfree checkout.
-      setPhase("opening_gateway");
-
-      const CashfreeSdk = await loadCashfreeSdk();
-
-      if (!CashfreeSdk || !data.sessionId) {
-        if (data.checkoutUrl) {
-          window.location.href = data.checkoutUrl;
+      const Cashfree = await loadCashfreeSdk();
+      if (!Cashfree) {
+        if (s.checkoutUrl) {
+          markAttempted();
+          window.location.href = s.checkoutUrl;
           return;
         }
-
-        throw new Error(
-          "Unable to load Cashfree checkout. Please try again."
-        );
+        throw new Error("Secure checkout could not load. Check your connection and try again.");
       }
-
-      const cf = CashfreeSdk({
-        mode: data.env === "production" ? "production" : "sandbox",
-      });
-
-      let checkoutResult: any = null;
-
+      setBusy("checkout");
+      markAttempted();
       try {
-        checkoutResult = await cf.checkout({
-          paymentSessionId: data.sessionId,
-          redirectTarget: "_modal",
-        });
-      } catch (modalError) {
-        console.warn(
-          "[payment] Cashfree checkout returned an error:",
-          modalError
-        );
+        await Cashfree({ mode: s.env }).checkout({ paymentSessionId: s.sessionId, redirectTarget: "_modal" });
+      } catch {
+        /* closing the window is not a failure; the server tells us the truth */
       }
-
-      if (checkoutResult?.error) {
-        console.warn(
-          "[payment] Cashfree checkout response:",
-          checkoutResult.error
-        );
-      }
-
-      // Whether the modal returned normally or with an error,
-      // check the server before deciding that payment failed.
-      setPhase("verifying");
-
-      // First attempt direct server-side verification.
-      try {
-        const verificationResponse = await fetch(
-          "/api/payments/verify",
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              orderId: order.orderId,
-              token: order.token,
-            }),
-          }
-        );
-
-        if (verificationResponse.ok) {
-          const verificationResult =
-            await verificationResponse.json();
-
-          if (
-            verificationResult.pin &&
-            verificationResult.status !== "pending_payment"
-          ) {
-            onPaid();
-            return;
-          }
-        }
-      } catch (verificationError) {
-        console.warn(
-          "[payment] Direct verification failed:",
-          verificationError
-        );
-      }
-
-      // The webhook may have already confirmed payment.
-      // Poll our own order endpoint for the PIN.
-      const confirmed = await waitForPaidOrder(
-        order.orderId,
-        order.token
-      );
-
-      if (confirmed) {
-        onPaid();
-        return;
-      }
-
-      setError(
-        "Payment confirmation is taking longer than expected. If money was deducted, do not pay again. Use Check Payment Status to check your existing order."
-      );
-      setPhase("failed");
+      setBusy("checking");
+      await verifyOnce();
     } catch (err) {
-      console.error("[payment] Payment flow error:", err);
-
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Payment failed. Please try again."
-      );
-
-      setPhase("failed");
+      setMessage(err instanceof Error ? err.message : "Could not start payment. Please try again.");
+    } finally {
+      setBusy(null);
     }
   }
 
-  const busy =
-    phase === "creating" ||
-    phase === "opening_gateway" ||
-    phase === "simulating" ||
-    phase === "verifying";
+  async function startUpi(channel: "link" | "qrcode") {
+    setBusy("upi");
+    try {
+      const s = await startSession();
+      if (!s) return;
+      const res = await fetch("/api/payments/upi-session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ orderId: order.orderId, token: order.token, channel }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setMessage(data.error ?? "Could not start UPI payment.");
+        return;
+      }
+      if (channel === "qrcode") setQrImage(data.qrImage ?? null);
+      else setIntentLinks(data.intentLinks ?? {});
+      markAttempted();
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : "Could not start UPI payment.");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function checkStatus() {
+    setBusy("checking");
+    setMessage("");
+    const data = await poll(true);
+    setBusy(null);
+    if (!data) setMessage("Could not reach PrintBar. Check your connection and try again. If money was deducted, do not pay again.");
+    else if (data.state === "pending" || data.state === "failed") setMessage("Not confirmed yet. We will keep checking automatically.");
+  }
+
+  const gwPending = status?.gatewayPaymentStatus === "PENDING";
+  const checking = state === "pending" && attempted && busy === null;
+  const canPay = state === "pending" || state === "failed";
+  const links = UPI_APPS.filter((a) => intentLinks[a.key]);
+  const closeDisabled = busy === "checkout";
+
+  const busyText: Record<Exclude<Busy, null>, string> = {
+    starting: "Preparing your secure payment…",
+    checkout: "Complete the payment in the Cashfree window.",
+    upi: "Preparing UPI…",
+    checking: "Checking your payment…",
+  };
 
   return (
-    <div
-      className="fixed inset-0 z-[100] flex items-end justify-center bg-black/60 p-0 backdrop-blur-sm sm:p-4 sm:items-center"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Payment checkout"
-    >
-      <div className="flex max-h-[92svh] w-full max-w-lg animate-fade-up flex-col overflow-hidden rounded-t-[28px] bg-paper shadow-2xl sm:rounded-[28px]">
-        {/* Header */}
+    <div className="fixed inset-0 z-[100] flex items-end justify-center bg-black/60 p-0 backdrop-blur-sm sm:items-center sm:p-4">
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="pay-title"
+        className="flex max-h-[94svh] w-full max-w-lg animate-fade-up flex-col overflow-hidden rounded-t-[28px] bg-paper shadow-2xl outline-none sm:rounded-[28px]"
+      >
         <div className="flex items-center justify-between border-b border-line px-5 py-4">
           <div>
-            <p className="text-[11.5px] font-semibold uppercase tracking-[0.14em] text-mute">
-              Secure Checkout · {order.orderId}
-            </p>
-            <p className="text-2xl font-bold tracking-tight text-ink sm:text-3xl">
-              {rupees(order.amount)}
-            </p>
+            <p className="text-[11.5px] font-semibold uppercase tracking-[0.14em] text-mute">PrintBar · Secure payment</p>
+            <h2 id="pay-title" className="text-lg font-bold tracking-tight text-ink">
+              {state === "success" ? "Payment received" : "Pay for your print"}
+            </h2>
           </div>
-
           <button
             type="button"
             onClick={onClose}
-            disabled={busy}
+            disabled={closeDisabled}
             aria-label="Close payment"
             className="flex h-11 w-11 items-center justify-center rounded-full border border-line bg-white/70 text-ink/80 transition hover:bg-white active:scale-95 disabled:opacity-40"
           >
@@ -411,278 +351,195 @@ export function PaymentSheet({
           </button>
         </div>
 
-        {/* Body */}
-        {busy ? (
-          <div className="flex flex-1 flex-col items-center justify-center gap-4 px-6 py-14 text-center">
-            <span className="h-12 w-12 animate-spin-slow rounded-full border-[3px] border-ink/15 border-t-signal" />
+        <div className="flex-1 space-y-4 overflow-y-auto px-5 py-5">
+          <PaymentSummary orderId={order.orderId} amount={amount} quote={status?.quote ?? null} />
 
-            <p className="text-lg font-semibold">
-              {phase === "creating"
-                ? "Connecting to Cashfree Payments…"
-                : phase === "opening_gateway"
-                  ? "Opening secure payment window…"
-                  : phase === "simulating"
-                    ? "Processing test transaction…"
-                    : "Confirming and generating your PIN…"}
-            </p>
-
-            <p className="max-w-xs text-sm text-mute">
-              {phase === "opening_gateway"
-                ? "Complete payment in the Cashfree dialog."
-                : "Please do not refresh or close this window."}
-            </p>
-          </div>
-        ) : (
-          <div className="flex-1 overflow-y-auto px-5 py-5 space-y-4">
-            {phase === "failed" && error && (
-              <div
-                className="flex gap-3 rounded-2xl border border-bad/25 bg-red-50 p-4 text-sm"
-                role="alert"
-              >
-                <Icon
-                  name="alert"
-                  size={20}
-                  className="mt-0.5 shrink-0 text-bad"
-                />
-
-                <div>
-                  <p className="font-semibold text-bad">
-                    Payment could not be confirmed
-                  </p>
-                  <p className="mt-0.5 text-ink/75 leading-relaxed">
-                    {error}
-                  </p>
-                </div>
+          {/* Live status region: every state below is real server state. */}
+          <div aria-live="polite" className="space-y-3">
+            {state === "success" && (
+              <Banner tone="ok" icon="check" title="Payment confirmed">
+                Taking you to your collection PIN…
+              </Banner>
+            )}
+            {state === "refunded" && (
+              <Banner tone="info" icon="refresh" title="This order has been refunded">
+                The refund goes back to your original payment method.
+              </Banner>
+            )}
+            {state === "cancelled" && (
+              <Banner tone="bad" icon="ban" title="This order was cancelled">
+                No payment is needed. Go back to start a new print.
+              </Banner>
+            )}
+            {state === "expired" && (
+              <Banner tone="bad" icon="clock" title="Payment session expired">
+                Nothing was charged for this session. Go back and place the order again. If money was deducted, it is checked automatically and refunded if needed.
+              </Banner>
+            )}
+            {state === "failed" && (
+              <Banner tone="bad" icon="alert" title="That payment attempt did not go through">
+                You can try again below. We re-use the same order, so you will not be charged twice for it.
+              </Banner>
+            )}
+            {checking && (
+              <Banner tone="warn" icon="clock" title="We are checking your payment">
+                {gwPending
+                  ? "Your bank is still confirming this payment. "
+                  : "If you completed the payment, confirmation can take a minute. "}
+                <strong>Do not pay again.</strong> This screen updates by itself, and your order is safe.
+              </Banner>
+            )}
+            {status?.gatewayUnreachable && state === "pending" && (
+              <Banner tone="warn" icon="wifi" title="Payment gateway is slow to respond">
+                We could not reach the payment gateway just now. We keep retrying. If money was deducted, do not pay again.
+              </Banner>
+            )}
+            {message && (
+              <p role="status" className="rounded-xl bg-paper-2 px-3.5 py-2.5 text-[13px] text-ink/80">
+                {message}
+              </p>
+            )}
+            {busy && (
+              <div className="flex items-center gap-3 rounded-xl border border-line bg-white px-3.5 py-3 text-[13.5px] text-ink">
+                <span className="h-5 w-5 animate-spin-slow rounded-full border-2 border-ink/15 border-t-signal" aria-hidden="true" />
+                {busyText[busy]}
               </div>
             )}
+          </div>
 
-            {/* Total Payable Card */}
-            <div className="rounded-2xl border border-line bg-white p-4 sm:p-5 flex items-center justify-between shadow-xs">
-              <div>
-                <span className="text-[12px] font-semibold uppercase tracking-wider text-mute">
-                  Total payable
-                </span>
-                <p className="text-xs text-mute mt-0.5">
-                  Includes taxes &amp; self-service printing
+          {canPay && (
+            <div className="space-y-3">
+              {remaining !== null && state === "pending" && (
+                <p className="flex items-center gap-2 text-[13px] text-ink/80">
+                  <Icon name="clock" size={16} className="text-mute" />
+                  <span>Session valid for</span>
+                  <span role="timer" className="font-semibold tabular-nums">{fmt(remaining)}</span>
                 </p>
-              </div>
+              )}
 
-              <span className="text-3xl font-bold tabular-nums tracking-tight text-ink">
-                {rupees(order.amount)}
-              </span>
-            </div>
-
-            {/* Mode Selector */}
-            <div>
-              <p className="mb-2.5 text-[12px] font-semibold uppercase tracking-wider text-mute">
-                Payment method
-              </p>
-
-              <div
-                className={`grid ${
-                  simulationAllowed ? "grid-cols-2" : "grid-cols-1"
-                } gap-2.5`}
-              >
-                {/* Cashfree PG */}
-                <button
-                  type="button"
-                  onClick={() => setMode("cashfree")}
-                  className={`flex flex-col items-start rounded-2xl border p-4 text-left transition ${
-                    mode === "cashfree"
-                      ? "border-ink bg-ink text-white shadow-md"
-                      : "border-line bg-white hover:border-ink/30 text-ink"
-                  }`}
-                >
-                  <div className="flex w-full items-center justify-between">
-                    <span
-                      className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wider ${
-                        mode === "cashfree"
-                          ? "bg-amber-400 text-black"
-                          : "bg-emerald-50 text-emerald-700"
-                      }`}
-                    >
-                      Live Official Gateway
-                    </span>
-
-                    <Icon
-                      name="zap"
-                      size={17}
-                      className={
-                        mode === "cashfree"
-                          ? "text-amber-400"
-                          : "text-signal"
-                      }
-                    />
-                  </div>
-
-                  <span className="mt-2.5 text-[14.5px] font-bold leading-tight">
-                    Cashfree Payments
-                  </span>
-
-                  <span
-                    className={`mt-1 text-[11.5px] leading-tight ${
-                      mode === "cashfree" ? "text-white/70" : "text-mute"
-                    }`}
-                  >
-                    Instant UPI QR · Google Pay · PhonePe · Paytm · Cards ·
-                    NetBanking
-                  </span>
-                </button>
-
-                {/* Instant Sandbox Simulation */}
-                {simulationAllowed && (
+              {status?.upiDirect && isMobile && (
+                <div className="space-y-2">
                   <button
                     type="button"
-                    onClick={() => setMode("instant")}
-                    className={`flex flex-col items-start rounded-2xl border p-4 text-left transition ${
-                      mode === "instant"
-                        ? "border-ink bg-ink text-white shadow-md"
-                        : "border-line bg-white hover:border-ink/30 text-ink"
-                    }`}
+                    onClick={() => startUpi("link")}
+                    disabled={busy !== null}
+                    className="flex h-14 w-full items-center justify-center gap-2 rounded-full bg-ink text-[16px] font-semibold text-paper shadow-md transition hover:bg-ink-2 active:scale-[0.98] disabled:opacity-50"
                   >
-                    <div className="flex w-full items-center justify-between">
-                      <span
-                        className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wider ${
-                          mode === "instant"
-                            ? "bg-amber-400 text-black"
-                            : "bg-blue-50 text-blue-700"
-                        }`}
-                      >
-                        Free Test
-                      </span>
-
-                      <Icon
-                        name="check"
-                        size={17}
-                        className={
-                          mode === "instant"
-                            ? "text-amber-400"
-                            : "text-ok"
-                        }
-                      />
-                    </div>
-
-                    <span className="mt-2.5 text-[14.5px] font-bold leading-tight">
-                      Dev Sandbox
-                    </span>
-
-                    <span
-                      className={`mt-1 text-[11.5px] leading-tight ${
-                        mode === "instant" ? "text-white/70" : "text-mute"
-                      }`}
-                    >
-                      Simulate payment without real money
-                    </span>
+                    <Icon name="phone" size={18} />
+                    Pay with a UPI app
                   </button>
-                )}
-              </div>
-            </div>
-
-            {/* Mode Details Box */}
-            {mode === "cashfree" ? (
-              <div className="rounded-2xl border border-line bg-white p-4 space-y-3">
-                <div className="flex items-center gap-2.5">
-                  <span className="flex h-8 w-8 items-center justify-center rounded-full bg-signal/10 text-signal">
-                    <Icon name="phone" size={16} />
-                  </span>
-
-                  <div>
-                    <p className="text-[13.5px] font-semibold text-ink">
-                      Cashfree PG Production
-                    </p>
-                    <p className="text-[11.5px] text-mute">
-                      Instant QR code scan with Google Pay, PhonePe, Paytm,
-                      or Cards
-                    </p>
-                  </div>
+                  {links.length > 0 && (
+                    <ul className="grid grid-cols-2 gap-2" aria-label="Choose your UPI app">
+                      {links.map((a) => (
+                        <li key={a.key}>
+                          <a
+                            href={intentLinks[a.key]}
+                            onClick={markAttempted}
+                            className="flex h-12 items-center justify-center rounded-2xl border border-line bg-white text-[14px] font-semibold text-ink active:scale-[0.98]"
+                          >
+                            {a.label}
+                          </a>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                 </div>
+              )}
 
-                <div className="flex flex-wrap gap-2 pt-1 border-t border-line/60 text-[11px] text-mute">
-                  <span className="rounded-md bg-paper-2 px-2 py-1 font-medium">
-                    ⚡ Instant UPI
-                  </span>
-                  <span className="rounded-md bg-paper-2 px-2 py-1 font-medium">
-                    💳 RuPay / Visa / Master
-                  </span>
-                  <span className="rounded-md bg-paper-2 px-2 py-1 font-medium">
-                    🏦 NetBanking
-                  </span>
+              {status?.upiDirect && !isMobile && (
+                <div className="space-y-2">
+                  <button
+                    type="button"
+                    onClick={() => startUpi("qrcode")}
+                    disabled={busy !== null}
+                    className="flex h-14 w-full items-center justify-center gap-2 rounded-full bg-ink text-[16px] font-semibold text-paper shadow-md transition hover:bg-ink-2 active:scale-[0.98] disabled:opacity-50"
+                  >
+                    <Icon name="qr" size={18} />
+                    Show UPI QR code
+                  </button>
+                  {qrImage && (
+                    <div className="flex flex-col items-center rounded-2xl border border-line bg-white p-4">
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img src={qrImage} alt={`UPI QR code to pay ${amount} rupees`} width={208} height={208} className="h-52 w-52" />
+                      <p className="mt-2 text-center text-[12.5px] text-mute">Open any UPI app, tap Scan, and pay exactly this amount.</p>
+                    </div>
+                  )}
                 </div>
-              </div>
-            ) : (
-              <div className="space-y-3">
-                <div className="rounded-2xl border border-line/80 bg-paper-2/60 p-4 text-[13px]">
-                  <p className="font-semibold text-ink">
-                    Instant Sandbox Simulation
-                  </p>
-                  <p className="mt-0.5 text-mute leading-relaxed">
-                    Instantly marks the order as paid, generates your unique
-                    4-digit collection PIN, and routes you to the live print
-                    tracking screen.
-                  </p>
-                </div>
+              )}
 
-                <div className="rounded-2xl border border-dashed border-line bg-white/50 p-3.5 text-[12px] text-mute">
-                  <label className="flex cursor-pointer items-center gap-2 text-ink/80 select-none">
-                    <input
-                      type="checkbox"
-                      checked={simulateFail}
-                      onChange={(e) => setSimulateFail(e.target.checked)}
-                      className="h-4 w-4 rounded accent-ink"
-                    />
-                    Simulate a payment failure (to verify error recovery)
-                  </label>
-                </div>
-              </div>
-            )}
-
-            {/* Security note */}
-            <div className="flex items-start gap-2.5 rounded-2xl bg-ok-soft p-3.5">
-              <Icon
-                name="shield"
-                size={17}
-                className="mt-0.5 shrink-0 text-ok"
-              />
-              <p className="text-[12px] leading-relaxed text-ink/80">
-                256-bit encrypted. Official Cashfree Payment Gateway
-                integration verified with live Supabase database.
+              <button
+                type="button"
+                onClick={payWithCheckout}
+                disabled={busy !== null}
+                className={`flex h-14 w-full items-center justify-center gap-2 rounded-full text-[16px] font-semibold transition active:scale-[0.98] disabled:opacity-50 ${
+                  status?.upiDirect ? "border border-line bg-white text-ink" : "bg-ink text-paper shadow-md hover:bg-ink-2"
+                }`}
+              >
+                <Icon name="lock" size={17} />
+                {state === "failed" ? "Try again with secure checkout" : "Pay securely with UPI or other methods"}
+              </button>
+              <p className="text-center text-[12px] text-mute">
+                Opens Cashfree Payments&apos; secure window. It shows the payment methods enabled for PrintBar. PrintBar never sees your card or UPI PIN.
               </p>
-            </div>
-          </div>
-        )}
 
-        {/* Footer */}
-        {!busy && (
-          <div className="border-t border-line bg-paper px-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] pt-4">
+              {session?.isSimulation && (
+                <p className="rounded-xl border border-dashed border-line px-3 py-2 text-[12px] text-mute">Test mode (development only): no real money is used.</p>
+              )}
+            </div>
+          )}
+
+          {!terminal && (
             <button
               type="button"
-              onClick={
-                phase === "failed" && mode === "cashfree"
-                  ? handleCheckStatus
-                  : handlePay
-              }
-              className="flex h-14 w-full items-center justify-center gap-2 rounded-full bg-ink text-[16px] font-semibold text-paper shadow-md transition hover:bg-ink-2 active:scale-[0.98]"
+              onClick={checkStatus}
+              disabled={busy !== null}
+              className="flex h-12 w-full items-center justify-center gap-2 rounded-full border border-line bg-white text-[14.5px] font-semibold text-ink transition active:scale-[0.98] disabled:opacity-50"
             >
-              <Icon name="lock" size={17} />
-
-              {phase === "failed" && mode === "cashfree"
-                ? "Check Payment Status"
-                : phase === "failed"
-                  ? "Try Again"
-                  : mode === "cashfree"
-                    ? `Pay ${rupees(order.amount)} via Cashfree`
-                    : `Instant Test Pay · ${rupees(order.amount)}`}
+              <Icon name="refresh" size={16} />
+              Check payment status
             </button>
+          )}
 
-            <p className="mt-2 text-center text-[11.5px] text-mute">
-              {phase === "failed" && mode === "cashfree"
-                ? "Checks your existing payment. No new payment will be started."
-                : mode === "cashfree"
-                  ? "Official Cashfree checkout window will open securely"
-                  : "Free developer testing mode · No money deducted"}
-            </p>
-          </div>
-        )}
+          {terminal && state !== "success" && (
+            <button
+              type="button"
+              onClick={onClose}
+              className="flex h-12 w-full items-center justify-center rounded-full bg-ink text-[15px] font-semibold text-paper"
+            >
+              Back
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function Banner({
+  tone,
+  icon,
+  title,
+  children,
+}: {
+  tone: "ok" | "warn" | "bad" | "info";
+  icon: "check" | "clock" | "alert" | "ban" | "refresh" | "wifi";
+  title: string;
+  children: React.ReactNode;
+}) {
+  const cls =
+    tone === "ok"
+      ? "border-ok/30 bg-ok-soft"
+      : tone === "bad"
+        ? "border-bad/25 bg-red-50"
+        : tone === "warn"
+          ? "border-amber-300 bg-amber-50"
+          : "border-line bg-paper-2";
+  return (
+    <div className={`flex gap-3 rounded-2xl border p-4 text-sm ${cls}`} role={tone === "bad" || tone === "warn" ? "alert" : "status"}>
+      <Icon name={icon} size={20} className="mt-0.5 shrink-0 text-ink/70" />
+      <div>
+        <p className="font-semibold text-ink">{title}</p>
+        <p className="mt-0.5 leading-relaxed text-ink/75">{children}</p>
       </div>
     </div>
   );

@@ -1,327 +1,332 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
-import { CompletedScreen, ErrorScreen, IdleScreen, PinScreen, PrintingScreen, RetrievedScreen, type PinUiState } from "./screens";
-import { KIOSK_STAFF_STATUSES, type ErrorKind, type KOrder, type PrinterState } from "./types";
+import { useCallback, useEffect, useReducer, useRef, useState } from "react";
+import { pollJobRequest, startJobRequest, statusRequest, verifyPinRequest } from "./api";
+import { COMPLETED_RETURN_S, idleDecision, secondsUntilReset } from "./idle";
+import { KIOSK_KEY_EVENT, keyEventToInput, parseExternalKeyName, shouldPreventDefaultForInput, type KioskInput } from "./input";
+import {
+  ActionBar,
+  CompletedScreen,
+  ConfirmScreen,
+  IdleWarning,
+  LeaveModal,
+  PinScreen,
+  PreparingScreen,
+  PrintingScreen,
+  ProblemScreen,
+  ScanScreen,
+  SummaryScreen,
+  VerifyingScreen,
+  WelcomeScreen,
+} from "./screens";
+import {
+  MAX_PIN_ATTEMPTS_UI,
+  actionsFor,
+  classifyOrder,
+  enterAction,
+  escapeAction,
+  initialState,
+  persistableOrderId,
+  reduce,
+  shouldPollOrder,
+  type ActionSpec,
+} from "./state";
 
-type Screen = "idle" | "pin" | "retrieved" | "printing" | "completed" | "error";
+const RESUME_KEY = "pb_kiosk_resume_order";
+const HEARTBEAT_MS = 2500;
+const POLL_MS = 1000;
 
-const FAIL_TO_ERROR: Record<string, ErrorKind> = {
-  offline: "printer_offline",
-  paper_out: "paper_out",
-  paper_jam: "paper_jam",
-  error: "print_failed",
-};
-const STATE_TO_ERROR: Record<string, ErrorKind> = FAIL_TO_ERROR;
+function safeSession(op: "get" | "set" | "remove", value?: string): string | null {
+  try {
+    if (op === "get") return window.sessionStorage.getItem(RESUME_KEY);
+    if (op === "set" && value) window.sessionStorage.setItem(RESUME_KEY, value);
+    if (op === "remove") window.sessionStorage.removeItem(RESUME_KEY);
+  } catch {
+    /* storage unavailable: resume simply does not work */
+  }
+  return null;
+}
 
 export function KioskApp() {
-  const [screen, setScreen] = useState<Screen>("idle");
-  const [digits, setDigits] = useState("");
-  const [pinState, setPinState] = useState<PinUiState>("entering");
-  const [attempts, setAttempts] = useState(0);
-  const [order, setOrder] = useState<KOrder | null>(null);
-  const [errorKind, setErrorKind] = useState<ErrorKind>("network");
-  const [errorMsg, setErrorMsg] = useState<string | undefined>();
-  const [printer, setPrinter] = useState<PrinterState>("ready");
-  const [online, setOnline] = useState(true);
-  const [busy, setBusy] = useState(false);
-  const [secondsLeft, setSecondsLeft] = useState(25);
-  const [origin, setOrigin] = useState("https://printbar.example");
-  const lastTouch = useRef(Date.now());
-  const screenRef = useRef(screen);
-  screenRef.current = screen;
-  const errorKindRef = useRef(errorKind);
+  const [state, dispatch] = useReducer(reduce, undefined, initialState);
+  // Only used to build the QR code in a client effect, never rendered as markup (no hydration mismatch).
+  const [origin] = useState(() => (typeof window === "undefined" ? "https://printbar.example" : window.location.origin));
+  const [tick, setTick] = useState(0); // seconds on the Completed screen
+  const [idleLeft, setIdleLeft] = useState(0);
+  const stateRef = useRef(state);
+  const lastActivity = useRef(0);
+  const started = useRef(new Set<string>()); // request ids already sent: StrictMode / re-render safe
+  const rootRef = useRef<HTMLDivElement>(null);
+
   useEffect(() => {
-    errorKindRef.current = errorKind;
-  }, [errorKind]);
-
-  useEffect(() => setOrigin(window.location.origin), []);
-
-  const touch = useCallback(() => {
-    lastTouch.current = Date.now();
+    stateRef.current = state;
+  });
+  useEffect(() => {
+    lastActivity.current = Date.now();
   }, []);
 
-  const reset = useCallback(() => {
-    setScreen("idle");
-    setDigits("");
-    setPinState("entering");
-    setAttempts(0);
-    setOrder(null);
-    setErrorMsg(undefined);
-  }, []);
-
-  const showError = useCallback((k: ErrorKind, msg?: string) => {
-    setErrorKind(k);
-    setErrorMsg(msg);
-    setScreen("error");
-  }, []);
-
-  /* Printer + network heartbeat */
+  /* ---------- printer + network heartbeat ---------- */
   useEffect(() => {
     let alive = true;
     const beat = async () => {
-      try {
-        const r = await fetch("/api/kiosk/status", { cache: "no-store" });
-        if (!r.ok) throw new Error();
-        const j = await r.json();
-        if (!alive) return;
-        setOnline(true);
-        setPrinter(j.state as PrinterState);
-      } catch {
-        if (alive) setOnline(false);
+      const r = await statusRequest();
+      if (!alive) return;
+      if (r.kind === "status") {
+        dispatch({ type: "ONLINE", online: true });
+        dispatch({ type: "PRINTER", state: r.printer });
+      } else if ("unauthorized" in r && r.unauthorized) {
+        // Kiosk session revoked/expired: the server decides where /kiosk goes next.
+        window.location.replace("/kiosk");
+      } else {
+        dispatch({ type: "ONLINE", online: false });
       }
     };
     void beat();
-    const id = setInterval(beat, 2500);
+    const id = setInterval(beat, HEARTBEAT_MS);
     return () => {
       alive = false;
       clearInterval(id);
     };
   }, []);
 
-  /* Out-of-service handling when idle (no job in progress) */
+  /* ---------- requests driven by `pending` (each request id is sent at most once) ---------- */
   useEffect(() => {
-    if (!online) {
-      if (screen !== "error" || errorKind !== "network") {
-        if (screen === "idle" || screen === "pin" || screen === "retrieved" || screen === "error") showError("network");
-      }
-      return;
+    const s = state;
+    if (!s.pending) return;
+    const id = `${s.gen}:${s.seq}:${s.pending}`;
+    if (started.current.has(id)) return;
+    started.current.add(id);
+    const { gen, seq } = s;
+    if (s.pending === "verify") {
+      void verifyPinRequest(s.verifyPin).then((result) => dispatch({ type: "VERIFY_RESULT", gen, seq, result }));
+    } else if (s.pending === "start" && s.order) {
+      void startJobRequest(s.order.orderId, classifyOrder(s.order.status) === "failed" ? "resume" : "start").then((result) => dispatch({ type: "START_RESULT", gen, seq, result }));
+    } else if (s.pending === "retry") {
+      void statusRequest().then((r) => dispatch({ type: "STATUS_RESULT", gen, seq, result: r.kind === "status" ? { kind: "status", printer: r.printer } : { kind: "network" } }));
     }
-    if (screen === "error" && errorKind === "network") reset();
-    if (screen === "idle" && printer !== "ready") showError(STATE_TO_ERROR[printer] ?? "print_failed");
-    if (screen === "error" && printer === "ready" && !order && ["printer_offline", "paper_out", "paper_jam", "print_failed"].includes(errorKind)) reset();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [online, printer, screen]);
+  }, [state]);
 
-  /* Inactivity return-to-start */
+  /* ---------- job polling: real progress only; errors are surfaced, never ignored ---------- */
+  const polling = shouldPollOrder(state);
+  const pollId = state.order?.orderId;
+  const pollGen = state.gen;
   useEffect(() => {
-    const id = setInterval(() => {
-      const s = screenRef.current;
-      if ((s === "pin" || s === "retrieved") && Date.now() - lastTouch.current > 60000) reset();
-      // Don't block the kiosk for the next customer after a "needs staff" notice.
-      if (s === "error" && errorKindRef.current === "needs_staff" && Date.now() - lastTouch.current > 60000) reset();
-    }, 2000);
-    return () => clearInterval(id);
-  }, [reset]);
-
-  /* Job polling while printing */
-  useEffect(() => {
-    if (screen !== "printing" || !order) return;
+    if (!polling || !pollId) return;
     let alive = true;
-    const id = setInterval(async () => {
-      try {
-        const r = await fetch(`/api/kiosk/jobs/${order.orderId}`, { cache: "no-store" });
-        if (!r.ok) return;
-        const j = (await r.json()) as KOrder;
-        if (!alive) return;
-        setOrder(j);
-        if (j.status === "completed") {
-          setSecondsLeft(25);
-          setScreen("completed");
-        } else if (j.status === "failed") {
-          showError(FAIL_TO_ERROR[j.failureReason ?? "error"] ?? "print_failed");
-        } else if ((KIOSK_STAFF_STATUSES as readonly string[]).includes(j.status)) {
-          // Printing has stopped and a person must decide; never leave the customer on 0%.
-          showError("needs_staff");
-        }
-      } catch {
-        if (alive) setOnline(false);
-      }
-    }, 600);
+    let busy = false;
+    const run = async () => {
+      if (busy) return;
+      busy = true;
+      const r = await pollJobRequest(pollId);
+      busy = false;
+      if (!alive) return;
+      if (r.kind === "order") {
+        dispatch({ type: "ONLINE", online: true });
+        dispatch({ type: "ORDER_UPDATE", gen: pollGen, order: r.order });
+      } else if (r.kind === "gone") dispatch({ type: "ORDER_GONE", gen: pollGen });
+      else if (r.kind === "network") dispatch({ type: "ONLINE", online: false });
+    };
+    void run();
+    const id = setInterval(run, POLL_MS);
     return () => {
       alive = false;
       clearInterval(id);
     };
-  }, [screen, order?.orderId, showError]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [polling, pollId, pollGen]);
 
-  /* Completed countdown */
+  /* ---------- reload recovery: only an order id is stored; it is cleared on reset/terminal states ---------- */
+  const persistId = persistableOrderId(state);
   useEffect(() => {
-    if (screen !== "completed") return;
+    if (persistId) safeSession("set", persistId);
+    else safeSession("remove");
+  }, [persistId]);
+  useEffect(() => {
+    const id = safeSession("get");
+    if (!id) return;
+    let alive = true;
+    void pollJobRequest(id).then((r) => {
+      if (!alive) return;
+      if (r.kind === "order") dispatch({ type: "RESUME_ORDER", gen: stateRef.current.gen, order: r.order });
+      else if (r.kind === "gone") safeSession("remove");
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  /* ---------- idle policy (keyboard and pointer both count as activity) ---------- */
+  useEffect(() => {
+    lastActivity.current = Date.now();
+  }, [state.screen]);
+  useEffect(() => {
     const id = setInterval(() => {
-      setSecondsLeft((s) => {
-        if (s <= 1) {
-          reset();
-          return 25;
-        }
-        return s - 1;
-      });
+      const s = stateRef.current;
+      const idleMs = Date.now() - lastActivity.current;
+      const d = idleDecision(s.screen, idleMs);
+      if (d === "reset") dispatch({ type: "IDLE_RESET" });
+      else if (d === "warn") {
+        setIdleLeft(secondsUntilReset(idleMs));
+        dispatch({ type: "IDLE_WARN" });
+      }
     }, 1000);
     return () => clearInterval(id);
-  }, [screen, reset]);
+  }, []);
 
-  /* ---------- PIN ---------- */
-  const pressKey = useCallback(
-    (d: string) => {
-      touch();
-      setPinState("entering");
-      setDigits((v) => (v.length < 4 ? v + d : v));
-    },
-    [touch],
-  );
+  /* ---------- completed: auto-return countdown (a screen reset, never a cancel) ---------- */
+  const onCompleted = state.screen === "completed";
+  useEffect(() => {
+    if (!onCompleted) return;
+    let n = 0;
+    const id = setInterval(() => {
+      n += 1;
+      setTick(n);
+      if (n >= COMPLETED_RETURN_S) dispatch({ type: "RESET" });
+    }, 1000);
+    return () => {
+      clearInterval(id);
+      setTick(0);
+    };
+  }, [onCompleted]);
 
-  const confirm = useCallback(async () => {
-    if (digits.length !== 4 || pinState === "checking") return;
-    touch();
-    setPinState("checking");
-    try {
-      const r = await fetch("/api/kiosk/verify-pin", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ pin: digits }),
-      });
-      const j = await r.json();
-      if (r.ok) {
-        setPinState("ok");
-        const o = j as KOrder;
-        setOrder(o);
-        setTimeout(() => {
-          if (o.status === "printing") setScreen("printing");
-          else if (o.status === "failed") showError(FAIL_TO_ERROR[o.failureReason ?? "error"] ?? "print_failed");
-          else setScreen("retrieved");
-        }, 900);
+  /* ---------- input: keyboard / keypad -> KioskInput -> events ---------- */
+  const handleInput = useCallback((i: KioskInput, target: Element | null) => {
+    const s = stateRef.current;
+    const onButton = !!target && (target.tagName === "BUTTON" || target.tagName === "A");
+    switch (i.kind) {
+      case "digit":
+        return dispatch({ type: "INPUT_DIGIT", digit: i.digit });
+      case "backspace":
+        return dispatch({ type: "INPUT_BACKSPACE" });
+      case "clear":
+        return dispatch({ type: "INPUT_CLEAR" });
+      case "enter": {
+        if (onButton) return; // the focused button handles Enter natively (no double fire)
+        const a = enterAction(s);
+        if (a) dispatch(a.event);
         return;
       }
-      if (r.status === 410) return showError("expired_pin");
-      if (r.status === 429) {
-        setPinState("locked");
+      case "escape": {
+        const a = escapeAction(s);
+        if (a) dispatch(a.event);
         return;
       }
-      const n = attempts + 1;
-      setAttempts(n);
-      if (n >= 3) {
-        showError("invalid_pin");
-        setDigits("");
-        setPinState("entering");
-      } else {
-        setPinState("invalid");
-        setTimeout(() => {
-          setDigits("");
-          setPinState("entering");
-        }, 1100);
+      case "nav": {
+        const scope = s.modal ? "[data-kiosk-modal]" : "[data-kiosk-actions]";
+        const btns = Array.from(rootRef.current?.querySelectorAll<HTMLButtonElement>(`${scope} button:not(:disabled)`) ?? []);
+        if (!btns.length) return;
+        const at = btns.indexOf(document.activeElement as HTMLButtonElement);
+        const next = i.dir === "next" ? (at + 1) % btns.length : (at - 1 + btns.length) % btns.length;
+        btns[at < 0 ? 0 : next].focus();
+        return;
       }
-    } catch {
-      setOnline(false);
     }
-  }, [digits, pinState, attempts, touch, showError]);
+  }, []);
 
   useEffect(() => {
-    if (screen !== "pin") return;
-    const on = (e: KeyboardEvent) => {
-      if (/^\d$/.test(e.key)) pressKey(e.key);
-      else if (e.key === "Backspace") setDigits((v) => v.slice(0, -1));
-      else if (e.key === "Enter") void confirm();
-      else if (e.key === "Escape") reset();
-    };
-    window.addEventListener("keydown", on);
-    return () => window.removeEventListener("keydown", on);
-  }, [screen, pressKey, confirm, reset]);
-
-  /* ---------- Job actions ---------- */
-  async function jobAction(action: "start" | "resume") {
-    if (!order) return;
-    touch();
-    setBusy(true);
-    try {
-      const r = await fetch(`/api/kiosk/jobs/${order.orderId}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action }),
-      });
-      const j = await r.json();
-      if (r.status === 409) {
-        showError(STATE_TO_ERROR[j.error] ?? "print_failed");
+    const onKey = (e: KeyboardEvent) => {
+      lastActivity.current = Date.now();
+      const s = stateRef.current;
+      if (s.idleWarning) {
+        // First key only dismisses the warning.
+        e.preventDefault();
+        dispatch({ type: "ACTIVITY" });
         return;
       }
-      if (r.ok) {
-        setOrder(j as KOrder);
-        setScreen("printing");
-      }
-    } catch {
-      setOnline(false);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function errorPrimary() {
-    touch();
-    if (errorKind === "invalid_pin") {
-      setAttempts(0);
-      setDigits("");
-      setPinState("entering");
-      return setScreen("pin");
-    }
-    if (errorKind === "expired_pin" || errorKind === "needs_staff") return reset();
-    if (errorKind === "network") {
-      setBusy(true);
-      try {
-        const r = await fetch("/api/kiosk/status", { cache: "no-store" });
-        if (r.ok) {
-          setOnline(true);
-          reset();
+      if (e.key === "Tab" && s.modal) {
+        const btns = Array.from(rootRef.current?.querySelectorAll<HTMLButtonElement>("[data-kiosk-modal] button:not(:disabled)") ?? []);
+        if (btns.length) {
+          e.preventDefault();
+          const at = btns.indexOf(document.activeElement as HTMLButtonElement);
+          btns[(at + (e.shiftKey ? -1 : 1) + btns.length) % btns.length].focus();
         }
-      } catch {
-        /* still offline */
+        return;
       }
-      return setBusy(false);
-    }
-    // printer faults: re-check state, resume a saved job if there is one
-    setBusy(true);
-    try {
-      const r = await fetch("/api/kiosk/status", { cache: "no-store" });
-      const j = await r.json();
-      setPrinter(j.state);
-      if (j.state === "ready") {
-        if (order && (order.status === "failed" || order.status === "pin_accepted")) {
-          await jobAction(order.status === "failed" ? "resume" : "start");
-        } else reset();
+      const input = keyEventToInput(e);
+      if (!input) return;
+      if (e.repeat && (input.kind === "enter" || input.kind === "escape" || input.kind === "digit")) {
+        e.preventDefault();
+        return;
       }
-    } catch {
-      setOnline(false);
-    } finally {
-      setBusy(false);
-    }
+      if (shouldPreventDefaultForInput(input, e.target as Element | null)) e.preventDefault();
+      handleInput(input, e.target as Element | null);
+    };
+    const onExternal = (e: Event) => {
+      lastActivity.current = Date.now();
+      const input = parseExternalKeyName((e as CustomEvent).detail);
+      if (input) handleInput(input, null);
+    };
+    const onPointer = () => {
+      lastActivity.current = Date.now();
+      if (stateRef.current.idleWarning) dispatch({ type: "ACTIVITY" });
+    };
+    window.addEventListener("keydown", onKey);
+    window.addEventListener(KIOSK_KEY_EVENT, onExternal);
+    window.addEventListener("pointerdown", onPointer);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener(KIOSK_KEY_EVENT, onExternal);
+      window.removeEventListener("pointerdown", onPointer);
+    };
+  }, [handleInput]);
+
+  /* ---------- focus management: a sensible target after every screen/modal change ---------- */
+  useEffect(() => {
+    const raf = requestAnimationFrame(() => {
+      const root = rootRef.current;
+      if (!root) return;
+      const modal = root.querySelector<HTMLButtonElement>("[data-kiosk-modal] [data-kiosk-primary]:not(:disabled)");
+      const primary = root.querySelector<HTMLButtonElement>("[data-kiosk-actions] [data-kiosk-primary]:not(:disabled)");
+      (modal ?? primary ?? root).focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [state.screen, state.modal]);
+
+  /* ---------- render ---------- */
+  const onAction = (a: ActionSpec) => dispatch(a.event);
+  const bar = <ActionBar actions={actionsFor({ ...state, modal: null })} onAction={onAction} />;
+  const common = { printer: state.printer, online: state.online, bar } as const;
+  const order = state.order;
+
+  let screen: React.ReactNode;
+  switch (state.screen) {
+    case "welcome":
+      screen = <WelcomeScreen {...common} url={`${origin}/print`} />;
+      break;
+    case "scan":
+      screen = <ScanScreen {...common} url={`${origin}/print`} />;
+      break;
+    case "pin":
+      screen = <PinScreen {...common} digits={state.pin} notice={state.pinNotice} attemptsLeft={MAX_PIN_ATTEMPTS_UI - state.attempts} />;
+      break;
+    case "verifying":
+      screen = <VerifyingScreen {...common} />;
+      break;
+    case "summary":
+      screen = order ? <SummaryScreen {...common} order={order} /> : <ProblemScreen {...common} kind="order_not_found" />;
+      break;
+    case "print_confirm":
+      screen = order ? <ConfirmScreen {...common} order={order} /> : <ProblemScreen {...common} kind="order_not_found" />;
+      break;
+    case "preparing":
+      screen = order ? <PreparingScreen {...common} order={order} /> : <ProblemScreen {...common} kind="order_not_found" />;
+      break;
+    case "printing":
+      screen = order ? <PrintingScreen {...common} order={order} /> : <ProblemScreen {...common} kind="order_not_found" />;
+      break;
+    case "completed":
+      screen = order ? <CompletedScreen {...common} order={order} secondsLeft={Math.max(0, COMPLETED_RETURN_S - tick)} /> : <ProblemScreen {...common} kind="order_not_found" />;
+      break;
+    default:
+      screen = <ProblemScreen {...common} kind={state.reason ?? "needs_staff"} order={order} message={state.message} busy={state.pending === "retry"} />;
   }
 
   return (
-    <div onPointerDown={touch} className="h-full w-full">
-      {screen === "idle" && (
-        <IdleScreen
-          printer={printer}
-          url={`${origin}/print`}
-          onStart={() => {
-            touch();
-            setDigits("");
-            setPinState("entering");
-            setAttempts(0);
-            setScreen("pin");
-          }}
-        />
-      )}
-      {screen === "pin" && (
-        <PinScreen
-          digits={digits}
-          state={pinState}
-          attemptsLeft={3 - attempts}
-          printer={printer}
-          onKey={pressKey}
-          onBackspace={() => {
-            touch();
-            setDigits((v) => v.slice(0, -1));
-          }}
-          onClear={() => {
-            touch();
-            setDigits("");
-          }}
-          onConfirm={confirm}
-          onCancel={reset}
-        />
-      )}
-      {screen === "retrieved" && order && <RetrievedScreen order={order} printer={printer} onStart={() => jobAction("start")} onCancel={reset} />}
-      {screen === "printing" && order && <PrintingScreen order={order} printer={printer} />}
-      {screen === "completed" && order && <CompletedScreen order={order} secondsLeft={secondsLeft} onDone={reset} />}
-      {screen === "error" && <ErrorScreen kind={errorKind} order={order} message={errorMsg} busy={busy} onPrimary={errorPrimary} onSecondary={reset} />}
-      {busy && screen === "retrieved" && <div className="absolute inset-0 bg-white/30" />}
+    <div ref={rootRef} tabIndex={-1} className="relative h-[800px] w-[1280px] overflow-hidden" style={{ outline: "none" }}>
+      <div key={state.screen} className="h-full w-full" inert={!!state.modal}>
+        {screen}
+      </div>
+      {state.idleWarning && <IdleWarning seconds={idleLeft} />}
+      {state.modal && <LeaveModal orderId={order?.orderId} actions={actionsFor(state)} onAction={onAction} />}
     </div>
   );
 }

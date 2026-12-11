@@ -4,19 +4,43 @@
  * Uses the Cashfree Payments API v2023-08-01 directly via HTTP.
  * All requests are server-side only.
  *
- * Documentation:
- *   - Orders & Payments: https://docs.cashfree.com/reference/pg-new-apis-endpoint
- *   - Refunds: https://docs.cashfree.com/reference/createrefund
- *   - Webhook security: https://docs.cashfree.com/docs/webhook-security
+ * Documentation (checked 2026-12; the code pins x-api-version 2023-08-01 on purpose:
+ * webhook payloads are versioned per endpoint, so bumping the header is a deliberate
+ * dashboard + code change, not a drive-by):
+ *   - Create Order:  https://www.cashfree.com/docs/api-reference/payments/latest/orders/create
+ *       (order_id unique -> 409 order_already_exists; returns payment_session_id)
+ *   - Get Order:     https://www.cashfree.com/docs/api-reference/payments/latest/orders/get
+ *       (order_status ACTIVE|PAID|EXPIRED|TERMINATION_REQUESTED|TERMINATED; returns payment_session_id)
+ *   - Get Payments:  https://www.cashfree.com/docs/api-reference/payments/latest/payments/get-payments-for-order
+ *   - Order Pay:     https://www.cashfree.com/docs/api-reference/payments/latest/payments/order-pay
+ *   - Refunds:       https://www.cashfree.com/docs/api-reference/payments/latest/refunds/create
+ *   - Webhook signature: https://www.cashfree.com/docs/payments/online/webhooks/signature-verification
+ *   - JS SDK (browser): https://www.cashfree.com/docs/payments/online/web/redirect
  */
 import "server-only";
 import {
   cashfreeHttp,
   normalisePaymentList,
   resolveCashfreeConfig,
+  sanitiseQrImage,
+  sanitiseUpiIntentLinks,
+  uuidFromKey,
   verifyWebhookSignature,
   type CashfreeConfig,
+  type GatewayOrderSnapshot,
 } from "@/lib/server/payments-core";
+
+/** A Cashfree API answer that was not 2xx. `status` 409 + code order_already_exists means the gateway order exists. */
+export class CashfreeApiError extends Error {
+  status: number;
+  code: string;
+  constructor(message: string, status: number, code: string) {
+    super(message);
+    this.name = "CashfreeApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
 
 /**
  * The only reader of Cashfree env vars (see resolveCashfreeConfig for the
@@ -59,7 +83,8 @@ export type CashfreeRefundResult = {
   refundId:          string;
   refundAmount:      number;
   refundCurrency:    string;
-  refundStatus:      "SUCCESS" | "PENDING" | "FAILED";
+  /** Raw Cashfree refund_status (SUCCESS, PENDING, PENDING_APPROVAL, CANCELLED, ONHOLD, REJECTED, ...). Use normaliseRefundStatus(). */
+  refundStatus:      string;
   refundNote:        string;
   statusDescription?: string;
   processedAt?:      string;
@@ -83,8 +108,8 @@ async function cfRequest<T>(
  * The cfOrderId is stored in our DB; never sent to the browser as authoritative.
  */
 export async function createCashfreeOrder(params: {
-  internalOrderId: string;  // Our PB-YYYY-NNNNN reference
-  amount:          number;  // Rupees (integer)
+  internalOrderId: string;  // Our PB-YYYY-NNNNN reference; sent as Cashfree order_id (unique per gateway order)
+  amount:          number;  // Rupees. Callers pass expectedPaise(order) / 100 so create and verify agree exactly.
   token?:          string;  // Session token for return URL
   customerPhone?:  string;  // Optional — Cashfree can pre-fill
 }) {
@@ -139,22 +164,32 @@ export async function createCashfreeOrder(params: {
     body:   payload,
   });
 
-  if (!result.ok || !result.data.cf_order_id || !result.data.payment_session_id) {
-    throw new Error(result.error ?? "Failed to create Cashfree payment order");
+  if (!result.ok) {
+    const code = (result.data as { code?: string })?.code ?? "";
+    throw new CashfreeApiError(result.error ?? "Failed to create Cashfree payment order", result.status, code);
+  }
+  if (!result.data.cf_order_id || !result.data.payment_session_id) {
+    throw new CashfreeApiError("Cashfree returned an incomplete order", 502, "incomplete_order");
   }
 
-  const checkoutUrl =
-    env === "production"
-      ? `https://payments.cashfree.com/order/#${result.data.payment_session_id}`
-      : `https://payments-test.cashfree.com/order/#${result.data.payment_session_id}`;
-
   return {
-    cfOrderId:   result.data.cf_order_id,
+    cfOrderId:   String(result.data.cf_order_id),
     sessionId:   result.data.payment_session_id,
-    checkoutUrl,
+    checkoutUrl: checkoutUrlFor(result.data.payment_session_id),
     expiresAt:   result.data.order_expiry_time ?? "",
     orderId:     params.internalOrderId,
   };
+}
+
+/**
+ * Hosted-checkout redirect used ONLY as a last-resort fallback when the JS SDK cannot load.
+ * UNCHECKED against current docs (the documented browser integration is the JS SDK
+ * https://www.cashfree.com/docs/payments/online/web/redirect); kept because it already shipped.
+ */
+export function checkoutUrlFor(sessionId: string): string {
+  return getCashfreeConfig().env === "production"
+    ? `https://payments.cashfree.com/order/#${sessionId}`
+    : `https://payments-test.cashfree.com/order/#${sessionId}`;
 }
 
 // ─── Verify payment status ─────────────────────────────────────────────────────
@@ -195,7 +230,7 @@ export async function verifyCashfreePayment(orderId: string): Promise<{
       paymentId:     latestPayment?.cf_payment_id != null ? String(latestPayment.cf_payment_id) : "",
       paymentStatus: latestPayment?.payment_status ?? "PENDING",
       amount:        latestPayment?.payment_amount ?? 0,
-      currency:      latestPayment?.payment_currency ?? "INR",
+      currency:      latestPayment?.payment_currency ?? "",
       paymentMethod: extractPaymentMethod(latestPayment?.payment_method ?? {}),
       paymentTime:   latestPayment?.payment_time ?? "",
     };
@@ -206,9 +241,82 @@ export async function verifyCashfreePayment(orderId: string): Promise<{
     paymentId:     String(successPayment.cf_payment_id ?? ""),
     paymentStatus: "SUCCESS",
     amount:        successPayment.payment_amount ?? 0,
-    currency:      successPayment.payment_currency ?? "INR",
+    // A missing currency must NOT default to INR: the caller requires an explicit INR.
+    currency:      successPayment.payment_currency ?? "",
     paymentMethod: extractPaymentMethod(successPayment.payment_method ?? {}),
     paymentTime:   successPayment.payment_time ?? "",
+  };
+}
+
+/**
+ * Get Order, tolerant of "not found": returns null on 404 so callers can tell
+ * "no gateway order yet" from "gateway unreachable" (which throws).
+ * Includes payment_session_id, so a refresh can reuse the existing session
+ * instead of creating a second gateway order.
+ * Doc: https://www.cashfree.com/docs/api-reference/payments/latest/orders/get
+ */
+export async function findCashfreeOrder(orderId: string): Promise<GatewayOrderSnapshot | null> {
+  const result = await cfRequest<{
+    cf_order_id?: string | number;
+    order_amount?: number;
+    order_status?: string;
+    payment_session_id?: string;
+    order_expiry_time?: string;
+  }>(`/orders/${encodeURIComponent(orderId)}`, { method: "GET" });
+  if (result.status === 404) return null;
+  if (!result.ok) {
+    throw new CashfreeApiError(result.error ?? "Failed to fetch Cashfree order", result.status, (result.data as { code?: string })?.code ?? "");
+  }
+  return {
+    cfOrderId: result.data.cf_order_id != null ? String(result.data.cf_order_id) : undefined,
+    orderStatus: result.data.order_status,
+    orderAmount: typeof result.data.order_amount === "number" ? result.data.order_amount : undefined,
+    sessionId: result.data.payment_session_id,
+    expiresAt: result.data.order_expiry_time,
+  };
+}
+
+// ─── Order Pay: UPI QR / intent (server-side, opt-in) ───────────────────────────
+
+/** UPI via Order Pay needs the S2S flag enabled on the Cashfree account; off unless explicitly enabled. */
+export function isUpiDirectEnabled(env: Record<string, string | undefined> = process.env): boolean {
+  return (env.CASHFREE_ORDER_PAY_UPI ?? "").trim() === "true";
+}
+
+/**
+ * Starts a UPI payment on an existing session. Channels (docs): `link` = intent,
+ * `qrcode` = dynamic QR. NO card fields are ever handled here (cards need the PCI DSS flag
+ * and go through the hosted checkout only).
+ * Doc: https://www.cashfree.com/docs/api-reference/payments/latest/payments/order-pay
+ * Response shapes were taken from the docs and are validated defensively; confirm against
+ * the sandbox before enabling (BLOCKED_EXTERNAL).
+ */
+export async function startCashfreeUpiPayment(params: {
+  sessionId: string;
+  channel: "link" | "qrcode";
+}): Promise<{ cfPaymentId: string; intentLinks: Record<string, string>; qrImage: string | null }> {
+  const result = await cfRequest<{
+    cf_payment_id?: string | number;
+    channel?: string;
+    data?: { payload?: Record<string, unknown> | string; url?: string | null };
+  }>("/orders/sessions", {
+    method: "POST",
+    body: {
+      payment_session_id: params.sessionId,
+      payment_method: { upi: { channel: params.channel, upi_expiry_minutes: 10 } },
+    },
+  });
+  if (!result.ok) {
+    throw new CashfreeApiError(result.error ?? "Failed to start UPI payment", result.status, (result.data as { code?: string })?.code ?? "");
+  }
+  const payload = result.data.data?.payload;
+  return {
+    cfPaymentId: result.data.cf_payment_id != null ? String(result.data.cf_payment_id) : "",
+    intentLinks: params.channel === "link" ? sanitiseUpiIntentLinks(payload) : {},
+    qrImage:
+      params.channel === "qrcode"
+        ? sanitiseQrImage(typeof payload === "string" ? payload : (payload as Record<string, unknown> | undefined)?.qrcode)
+        : null,
   };
 }
 
@@ -264,14 +372,15 @@ export async function createCashfreeRefund(params: {
     refund_id?:          string;
     refund_amount?:      number;
     refund_currency?:    string;
-    refund_status?:      "SUCCESS" | "PENDING" | "FAILED";
+    refund_status?:      string;
     refund_note?:        string;
     status_description?: string;
     created_at?:         string;
     message?:            string;
   }>(`/orders/${encodeURIComponent(params.orderId)}/refunds`, {
     method: "POST",
-    idempotencyKey: params.refundId,
+    // Cashfree documents x-idempotency-key as a UUID; derive one deterministically from the refund id.
+    idempotencyKey: uuidFromKey(params.refundId),
     body: {
       refund_amount: params.refundAmount,
       refund_id:     params.refundId,
@@ -313,7 +422,7 @@ export async function getCashfreeRefundStatus(
     refund_id?:          string;
     refund_amount?:      number;
     refund_currency?:    string;
-    refund_status?:      "SUCCESS" | "PENDING" | "FAILED";
+    refund_status?:      string;
     refund_note?:        string;
     status_description?: string;
     created_at?:         string;

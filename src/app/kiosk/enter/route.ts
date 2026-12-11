@@ -6,7 +6,8 @@
  * "only available on a PrintBar kiosk" page.
  */
 import { KIOSK_COOKIE, redeemEnterToken } from "@/lib/server/kiosk-identity-core";
-import { clientIpOf, identityStore } from "@/lib/server/kiosk-identity";
+import { identityStore } from "@/lib/server/kiosk-identity";
+import { clientIpFromHeaders } from "@/lib/server/security";
 
 export const dynamic = "force-dynamic";
 
@@ -21,7 +22,7 @@ export async function GET(req: Request) {
   const token = url.searchParams.get("token") ?? "";
   let r: Awaited<ReturnType<typeof redeemEnterToken>>;
   try {
-    r = await redeemEnterToken(identityStore, token, clientIpOf(req));
+    r = await redeemEnterToken(identityStore, token, clientIpFromHeaders(req.headers));
   } catch {
     r = { ok: false };
   }

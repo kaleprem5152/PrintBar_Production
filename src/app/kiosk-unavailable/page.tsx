@@ -4,8 +4,8 @@ export const metadata: Metadata = { title: "PrintBar", robots: { index: false, f
 
 export default function KioskUnavailable() {
   return (
-    <main style={{ minHeight: "100vh", display: "grid", placeItems: "center", fontFamily: "system-ui, sans-serif", padding: 24, textAlign: "center" }}>
-      <p style={{ fontSize: 18 }}>This page is only available on a PrintBar kiosk.</p>
+    <main style={{ height: "100dvh", width: "100vw", overflow: "hidden", display: "grid", placeItems: "center", fontFamily: "system-ui, sans-serif", padding: 32, textAlign: "center", userSelect: "none" }}>
+      <p style={{ fontSize: 32 }}>This page is only available on a PrintBar kiosk.</p>
     </main>
   );
 }

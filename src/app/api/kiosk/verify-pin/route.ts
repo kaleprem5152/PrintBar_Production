@@ -8,30 +8,33 @@
  * - Supports hashed PIN comparison with constant-time matching.
  * - Transitions order from 'paid' to 'pin_accepted'.
  */
-import { and, eq } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, or, sql } from "drizzle-orm";
 import { db } from "@/db";
-import { orders } from "@/db/schema";
+import { auditEvents, orders } from "@/db/schema";
+import { clientIpFromHeaders } from "@/lib/server/security";
 import { requireKioskSession } from "@/lib/server/kiosk-identity";
 import { pinMatchesOrder, recordWrongPinAtomic, resetPinAttempts } from "@/lib/server/kiosk-orders";
 import {
   findByOrderId,
   findOrderByPin,
   countRecentPinFailures,
+  hashPin,
   toPublic,
   logAuditEvent,
   syncOrderToPrintJob,
 } from "@/lib/server/orders";
+import { DEVICE_WINDOW_MS, createSlidingLimiter, deviceLockRemainingSec, isReplayOfAcceptedPin } from "./limiter";
 
 export const dynamic = "force-dynamic";
 
-// IP-based sliding rate limiter
-const ipAttempts = new Map<string, number[]>();
-const MAX_IP_ATTEMPTS = 10;
-const WINDOW_MS = 60_000;
+// Per-terminal sliding failure limiter (bounded memory; see limiter.ts)
+const limiter = createSlidingLimiter(10, 60_000);
 // Global cap (all clients, stored in the DB): PINs are only 4 digits, so total
 // wrong guesses must be bounded no matter how many IPs the caller claims.
 const PIN_LOCK_SECS = 15 * 60;
-const MAX_GLOBAL_FAILURES = 20;
+// Fleet-wide backstop only. Raised from 20: the per-terminal/IP escalating lockout above is the real
+// brute-force bound, and a low shared cap let one person lock PIN entry on every kiosk.
+const MAX_GLOBAL_FAILURES = 60;
 const GLOBAL_WINDOW_MS = 10 * 60_000;
 
 export async function POST(req: Request) {
@@ -41,27 +44,52 @@ export async function POST(req: Request) {
   const deviceId = gate.session.deviceId;
 
   const now = Date.now();
-  // Limiter keyed on the authenticated device (X-Forwarded-For is spoofable); IP kept for audit only.
+  // Limiter keyed on the authenticated device (forwarded-for headers are spoofable); IP kept for audit only.
   const clientIp = deviceId;
-  const reqIp = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || undefined;
+  // Hop-aware: only the entry added by our own trusted proxy, never a client-supplied leftmost value.
+  const reqIp = clientIpFromHeaders(req.headers) || undefined;
 
-  // Sliding window cleanup for IP rate limiting
-  const currentAttempts = (ipAttempts.get(clientIp) || []).filter((t) => now - t < WINDOW_MS);
-  if (currentAttempts.length >= MAX_IP_ATTEMPTS) {
+  const gateCheck = limiter.check(clientIp, now);
+  if (!gateCheck.allowed) {
     return Response.json(
-      { error: "Too many attempts from this terminal. Please wait 1 minute." },
-      { status: 429 }
+      { error: "Too many attempts from this terminal. Please wait 1 minute.", retryAfter: gateCheck.retryAfterSec },
+      { status: 429, headers: { "Retry-After": String(gateCheck.retryAfterSec) } },
     );
   }
 
-  const { pin, orderId } = (await req.json().catch(() => ({}))) as { pin?: string; orderId?: string };
-  if (!pin || !/^\d{4}$/.test(pin.trim())) {
-    currentAttempts.push(now);
-    ipAttempts.set(clientIp, currentAttempts);
+  const { pin, orderId } = (await req.json().catch(() => ({}))) as { pin?: unknown; orderId?: unknown };
+  if (typeof pin !== "string" || !/^\d{4}$/.test(pin.trim())) {
+    limiter.record(clientIp, now);
     return Response.json({ error: "Invalid PIN format. Enter 4 digits." }, { status: 400 });
   }
 
   const cleanPin = pin.trim();
+
+  // Binding control: escalating lockout per authenticated terminal AND per client IP, from DB-recorded
+  // wrong PINs. Fail closed if the count cannot be read: a PIN guess must not bypass the limiter.
+  try {
+    const since = new Date(now - DEVICE_WINDOW_MS);
+    const [row] = await db
+      .select({ n: sql<number>`count(*)::int`, last: sql<Date | null>`max(${auditEvents.createdAt})` })
+      .from(auditEvents)
+      .where(
+        and(
+          eq(auditEvents.eventType, "pin_verified"),
+          gt(auditEvents.createdAt, since),
+          sql`${auditEvents.details}->>'outcome' = 'failed_not_found'`,
+          reqIp ? or(eq(auditEvents.deviceId, deviceId), eq(auditEvents.ipAddress, reqIp)) : eq(auditEvents.deviceId, deviceId),
+        ),
+      );
+    const remaining = row?.last ? deviceLockRemainingSec(row.n, new Date(row.last).getTime(), now) : 0;
+    if (remaining > 0) {
+      return Response.json(
+        { error: "Too many attempts from this terminal. Please wait.", retryAfter: remaining },
+        { status: 429, headers: { "Retry-After": String(remaining) } },
+      );
+    }
+  } catch {
+    return Response.json({ error: "Temporarily unavailable." }, { status: 503 });
+  }
 
   if ((await countRecentPinFailures(GLOBAL_WINDOW_MS)) >= MAX_GLOBAL_FAILURES) {
     return Response.json(
@@ -81,8 +109,7 @@ export async function POST(req: Request) {
       }
       if (!pinMatchesOrder(ctx, cleanPin)) {
         const r = await recordWrongPinAtomic(ctx.orderId);
-        currentAttempts.push(now);
-        ipAttempts.set(clientIp, currentAttempts);
+        limiter.record(clientIp, now);
         await logAuditEvent({
           eventType: "pin_verified",
           orderId: ctx.orderId,
@@ -104,8 +131,22 @@ export async function POST(req: Request) {
   const o = await findOrderByPin(cleanPin);
 
   if (!o) {
-    currentAttempts.push(now);
-    ipAttempts.set(clientIp, currentAttempts);
+    // Lost-response recovery: this same terminal already had this PIN accepted moments ago, so the
+    // retry gets the same order back (read-only; nothing is re-claimed or re-queued) instead of a
+    // misleading "invalid PIN". Not counted as a failure.
+    try {
+      const [replay] = await db
+        .select()
+        .from(orders)
+        .where(and(or(eq(orders.pin, cleanPin), eq(orders.pinHash, hashPin(cleanPin))), inArray(orders.status, ["pin_accepted", "queued", "claimed"]), eq(orders.deviceId, deviceId)))
+        .orderBy(desc(orders.id))
+        .limit(1);
+      if (replay && isReplayOfAcceptedPin(replay, deviceId, now)) return Response.json(toPublic(replay, false));
+    } catch {
+      /* fall through to the normal not-found answer */
+    }
+
+    limiter.record(clientIp, now);
 
     await logAuditEvent({
       eventType: "pin_verified",

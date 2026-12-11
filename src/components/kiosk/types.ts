@@ -26,13 +26,11 @@ export type ErrorKind =
   | "paper_jam"
   | "network"
   | "print_failed"
-  | "needs_staff";
+  | "needs_staff"
+  | "printer_error"
+  | "order_not_found";
 
-/**
- * Order statuses after which the kiosk must stop showing the Printing screen.
- * `completed` and `failed` have their own screens; the rest need a person.
- */
-export const KIOSK_STAFF_STATUSES = ["requires_manual_review", "refund_pending", "refunded", "cancelled"] as const;
+// KIOSK_STAFF_STATUSES (statuses that need a person) lives in ./state so tests can import it.
 
 export const SAMPLE_ORDER: KOrder = {
   orderId: "PB-2026-00142",

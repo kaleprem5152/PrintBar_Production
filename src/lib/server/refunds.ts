@@ -4,7 +4,7 @@ import { db } from "@/db";
 import { orders, refundTransactions, type OrderRow } from "@/db/schema";
 import { createCashfreeRefund, getCashfreeRefundStatus } from "./cashfree";
 import { logAuditEvent, syncOrderToPrintJob } from "./orders";
-import { deriveRefundId, isPgUniqueViolation } from "./payments-core";
+import { deriveRefundId, isPgUniqueViolation, merchantRefundIdOf, normaliseRefundStatus, sumCompletedRefunds } from "./payments-core";
 
 export type RefundScenario =
   | "kiosk_unreachable"
@@ -181,7 +181,6 @@ export async function executeOrderRefund(params: {
   const now = new Date();
 
   // Insert a new row, or overwrite the ambiguous failed row when re-using its refund id.
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const writeRefundRow = async (tx: any, values: typeof refundTransactions.$inferInsert) => {
     if (ambiguous) {
       const { createdAt: _c, ...rest } = values;
@@ -245,12 +244,11 @@ export async function executeOrderRefund(params: {
       refundNote:   params.reason,
     });
 
-    const isSuccess = cfRefund.refundStatus === "SUCCESS";
-    const dbStatus = isSuccess
-      ? "REFUNDED"
-      : cfRefund.refundStatus === "FAILED"
-        ? "REFUND_FAILED"
-        : "REFUND_PROCESSING";
+    // Cashfree statuses: SUCCESS | PENDING | PENDING_APPROVAL | ONHOLD (in flight) | CANCELLED | REJECTED (dead).
+    // https://www.cashfree.com/docs/api-reference/payments/latest/refunds/create
+    const gwStatus = normaliseRefundStatus(cfRefund.refundStatus);
+    const isSuccess = gwStatus === "SUCCESS";
+    const dbStatus = isSuccess ? "REFUNDED" : gwStatus === "FAILED" ? "REFUND_FAILED" : "REFUND_PROCESSING";
 
     await db.transaction(async (tx) => {
       // Insert into refund_transactions
@@ -276,7 +274,8 @@ export async function executeOrderRefund(params: {
       await tx
         .update(orders)
         .set({
-          status:         isSuccess ? "refunded" : "refund_pending",
+          // "refunded" only when the whole amount is back; a partial refund leaves the order's own status.
+          status:         isSuccess ? (alreadyRefunded + refundAmount >= order.amount ? "refunded" : order.status) : "refund_pending",
           refundStatus:   dbStatus,
           refundedAmount: alreadyRefunded + (isSuccess ? refundAmount : 0),
           updatedAt:      now,
@@ -368,12 +367,16 @@ export async function syncPendingRefunds(): Promise<{ synced: number; completed:
 
   for (const ref of pendingRefunds) {
     try {
-      const statusRes = await getCashfreeRefundStatus(ref.orderId, ref.cashfreeRefundId);
+      // Cashfree's GET refund path takes OUR merchant refund_id. cashfree_refund_id may hold
+      // Cashfree's numeric cf_refund_id (set after a successful create), which always 404ed here.
+      const statusRes = await getCashfreeRefundStatus(ref.orderId, merchantRefundIdOf(ref));
       const now = new Date();
+      const gw = normaliseRefundStatus(statusRes.refundStatus);
 
-      if (statusRes.refundStatus === "SUCCESS") {
+      if (gw === "SUCCESS") {
         await db.transaction(async (tx) => {
-          await tx
+          // Guarded: only a still-processing row completes (a duplicate sync is a no-op).
+          const [done] = await tx
             .update(refundTransactions)
             .set({
               status:          "REFUNDED",
@@ -381,21 +384,28 @@ export async function syncPendingRefunds(): Promise<{ synced: number; completed:
               completedAt:     now,
               updatedAt:       now,
             })
-            .where(eq(refundTransactions.id, ref.id));
-
+            .where(and(eq(refundTransactions.id, ref.id), eq(refundTransactions.status, "REFUND_PROCESSING")))
+            .returning();
+          if (!done) return;
+          // Total = sum of completed rows (a partial refund used to overwrite the running total).
+          const rows = await tx.select().from(refundTransactions).where(eq(refundTransactions.orderId, ref.orderId));
+          const total = sumCompletedRefunds(rows);
+          const [ord] = await tx.select().from(orders).where(eq(orders.orderId, ref.orderId));
+          const full = !!ord && total >= ord.amount;
           await tx
             .update(orders)
             .set({
-              status:         "refunded",
-              refundStatus:   "REFUNDED",
-              refundedAmount: statusRes.refundAmount,
+              // Only a full refund moves the order to "refunded"; a partial one keeps its status.
+              ...(full ? { status: "refunded" as const } : {}),
+              refundStatus:   full ? "REFUNDED" : "PARTIALLY_REFUNDED",
+              refundedAmount: total,
               updatedAt:      now,
             })
             .where(eq(orders.orderId, ref.orderId));
         });
         await syncOrderToPrintJob(ref.orderId);
         completed++;
-      } else if (statusRes.refundStatus === "FAILED") {
+      } else if (gw === "FAILED") {
         await db
           .update(refundTransactions)
           .set({
@@ -403,7 +413,7 @@ export async function syncPendingRefunds(): Promise<{ synced: number; completed:
             failureReason: statusRes.statusDescription || "Cashfree reported refund failure",
             updatedAt:     now,
           })
-          .where(eq(refundTransactions.id, ref.id));
+          .where(and(eq(refundTransactions.id, ref.id), eq(refundTransactions.status, "REFUND_PROCESSING")));
         failed++;
       }
     } catch (e) {

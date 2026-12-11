@@ -1,0 +1,48 @@
+/* Kiosk terminal: fixed 1280x800 canvas, no selection, no scrollbars, loud keyboard focus. */
+html:has(.kiosk-stage),
+body:has(.kiosk-stage) {
+  overflow: hidden;
+  height: 100dvh;
+  width: 100vw;
+  margin: 0;
+  overscroll-behavior: none;
+  background: #0b0c0f;
+}
+
+.kiosk-stage,
+.kiosk-stage * {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-user-drag: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.kiosk-stage {
+  touch-action: none;
+  overscroll-behavior: none;
+  scrollbar-width: none;
+}
+
+.kiosk-stage ::-webkit-scrollbar {
+  display: none;
+}
+
+/* Visible focus on a keyboard-only device: thick two-tone ring that works on light and dark buttons. */
+.kiosk-stage :focus {
+  outline: none;
+}
+
+.kiosk-stage :focus-visible,
+.kiosk-stage [data-focus-ring="true"] {
+  outline: 6px solid #1d4ed8;
+  outline-offset: 4px;
+  box-shadow: 0 0 0 4px #ffffff;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .kiosk-stage * {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+}

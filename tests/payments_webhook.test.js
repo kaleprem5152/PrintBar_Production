@@ -142,9 +142,18 @@ test("refund events are routed to the refund handler", async () => {
   assert.deepEqual(state.refunds, ["REFUND_STATUS_WEBHOOK"]);
 });
 
-test("route wires the real handler and reads the RAW body before parsing", () => {
-  const src = readFileSync(new URL("../src/app/api/payments/webhook/route.ts", import.meta.url), "utf8");
+test("the shared handler wires the real logic and reads the RAW body before parsing", () => {
+  const src = readFileSync(new URL("../src/app/api/payments/webhook/handler.ts", import.meta.url), "utf8");
   assert.match(src, /await req\.text\(\)/);
   assert.match(src, /processCashfreeWebhook\(/);
   assert.doesNotMatch(src, /req\.json\(\)/);
+});
+
+test("BOTH webhook URLs delegate to the one handler and carry no logic of their own", () => {
+  for (const p of ["src/app/api/payments/webhook/route.ts", "src/app/api/webhooks/cashfree/route.ts"]) {
+    const s = readFileSync(new URL(`../${p}`, import.meta.url), "utf8");
+    assert.match(s, /handleCashfreeWebhook\(req\)/, p);
+    assert.match(s, /export const runtime = "nodejs"/, p);
+    assert.doesNotMatch(s, /verifyWebhookSignature|createHmac|req\.json\(|db\./, p);
+  }
 });

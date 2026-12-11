@@ -6,7 +6,7 @@
  * tests can import this exact file (tests/payments_*.test.js) and exercise
  * the real code with injected fetch / clock / stores.
  */
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 
 // ─── Configuration (single place that reads Cashfree env vars) ────────────────
 
@@ -271,6 +271,10 @@ export type WebhookOrder = {
   status: string;
   amount: number;
   amountPaise?: number | null;
+  /** Stored cf_order_id (or "sim_..."); used to bind a webhook to the gateway order we created. */
+  cashfreeOrderId?: string | null;
+  /** Payment id that settled the order, if any (used to spot a second, different payment). */
+  cashfreePaymentId?: string | null;
 };
 
 export type WebhookDeps = {
@@ -359,12 +363,33 @@ export async function processCashfreeWebhook(
     const cfPaymentId = pay.cf_payment_id != null ? String(pay.cf_payment_id) : "";
 
     if (status === "SUCCESS") {
-      if (!deps.isPayable(order.status)) return ack(); // duplicate / late event: idempotent no-op
+      if (!deps.isPayable(order.status)) {
+        // Duplicate / late event for the same payment: idempotent no-op. A DIFFERENT
+        // successful payment id on an order that is already settled (or no longer
+        // payable) means the customer was charged twice or paid a dead order: record it
+        // so an operator can refund it. Never settles, never issues a second PIN.
+        if (cfPaymentId && order.cashfreePaymentId !== cfPaymentId) {
+          await deps.recordRejected({
+            orderId,
+            reason: "duplicate_or_late_payment",
+            details: { orderStatus: order.status, cfPaymentId, settledPaymentId: order.cashfreePaymentId ?? null, receivedAmount: pay.payment_amount ?? null },
+          });
+        }
+        return ack();
+      }
       if (!cfPaymentId) {
         await deps.recordRejected({ orderId, reason: "missing_payment_id", details: { eventType } });
         return ack();
       }
-      const currency = pay.payment_currency ?? data.order?.order_currency ?? "INR";
+      // Order-id binding: when the payload names Cashfree's own order id it must be the
+      // one we stored for THIS order (payment for gateway order A can never settle order B).
+      const payloadCfOrderId = data.order?.cf_order_id != null ? String(data.order.cf_order_id) : "";
+      if (payloadCfOrderId && order.cashfreeOrderId && !order.cashfreeOrderId.startsWith("sim_") && payloadCfOrderId !== order.cashfreeOrderId) {
+        await deps.recordRejected({ orderId, reason: "gateway_order_mismatch", details: { cfPaymentId, payloadCfOrderId } });
+        return ack();
+      }
+      // Currency must be PRESENT and INR (a missing currency used to default to INR).
+      const currency = pay.payment_currency ?? data.order?.order_currency ?? "";
       const orderAmountOk = data.order?.order_amount === undefined || amountMatches(data.order.order_amount, order);
       if (!amountMatches(pay.payment_amount, order) || !orderAmountOk || currency !== "INR") {
         await deps.recordRejected({
@@ -460,4 +485,180 @@ export async function reconcileOrderState(
       : { status: "not_paid", message: `Cashfree order is ${st.orderStatus}; local order was not in a pending state.` };
   }
   return { status: "not_paid", message: "Cashfree reports the order is still awaiting payment." };
+}
+
+// ─── Simulation gate ──────────────────────────────────────────────────────────
+
+/**
+ * Fake payments are possible ONLY outside production AND with an explicit flag.
+ * Nothing the browser sends (isSimulation, method, ...) can switch this on.
+ */
+export function isSimulationEnabled(env: Env = process.env): boolean {
+  return env.NODE_ENV !== "production" && clean(env.ALLOW_PAYMENT_SIMULATION) === "true";
+}
+
+// ─── Gateway ids / idempotency ────────────────────────────────────────────────
+
+/**
+ * Deterministic UUID-shaped string from a key. Cashfree documents x-idempotency-key
+ * as a UUID (https://www.cashfree.com/docs/api-reference/payments/latest/refunds/create),
+ * so a human key like "idemp_ref_PB-1_1" is converted rather than sent verbatim.
+ * Same key -> same UUID, which is what makes a retry idempotent.
+ */
+export function uuidFromKey(key: string): string {
+  const h = createHash("sha256").update(key).digest("hex");
+  const variant = ((parseInt(h.slice(16, 18), 16) & 0x3f) | 0x80).toString(16).padStart(2, "0");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-5${h.slice(13, 16)}-${variant}${h.slice(18, 20)}-${h.slice(20, 32)}`;
+}
+
+// ─── Gateway order interpretation (create-order reuse) ────────────────────────
+
+export type GatewayOrderSnapshot = {
+  cfOrderId?: string;
+  orderStatus?: string;
+  /** Rupees, as Cashfree reports it. */
+  orderAmount?: number;
+  sessionId?: string;
+  /** ISO string from Cashfree (order_expiry_time). */
+  expiresAt?: string;
+};
+
+export type SessionDecision =
+  | { action: "reuse"; sessionId: string; expiresAt: string }
+  | { action: "check_paid" } // gateway says PAID: settle through confirmAndSettleOrder, never create another order
+  | { action: "expired" }
+  | { action: "amount_mismatch" }
+  | { action: "unusable" };
+
+/**
+ * What to do with a gateway order that already exists for this internal order
+ * (refresh, retry, double click, 409 order_already_exists, create timeout).
+ * Docs: Get Order returns order_status ACTIVE|PAID|EXPIRED|TERMINATION_REQUESTED|TERMINATED
+ * and payment_session_id: https://www.cashfree.com/docs/api-reference/payments/latest/orders/get
+ * One internal order maps to exactly one gateway order (order_id = internal id).
+ */
+export function decideSessionAction(
+  g: GatewayOrderSnapshot,
+  order: { amount: number; amountPaise?: number | null },
+  nowMs: number,
+): SessionDecision {
+  const st = (g.orderStatus ?? "").toUpperCase();
+  if (st === "PAID") return { action: "check_paid" };
+  if (st === "EXPIRED" || st === "TERMINATED" || st === "TERMINATION_REQUESTED") return { action: "expired" };
+  if (st !== "ACTIVE") return { action: "unusable" };
+  if (g.orderAmount !== undefined && !amountMatches(g.orderAmount, order)) return { action: "amount_mismatch" };
+  const exp = g.expiresAt ? Date.parse(g.expiresAt) : NaN;
+  if (Number.isFinite(exp) && exp <= nowMs) return { action: "expired" };
+  if (!g.sessionId) return { action: "unusable" };
+  return { action: "reuse", sessionId: g.sessionId, expiresAt: g.expiresAt ?? "" };
+}
+
+// ─── Customer-facing payment state ────────────────────────────────────────────
+
+export type PaymentUiState = "pending" | "success" | "failed" | "cancelled" | "expired" | "refunded";
+
+const SUCCESS_FAMILY = new Set(["paid", "pin_accepted", "queued", "claimed", "processing", "printing", "fallback_pending", "fallback_printing", "completed", "failed", "requires_manual_review"]);
+
+/**
+ * Local order status (+ optional live gateway order status) -> the state the sheet shows.
+ * `failed` as an ORDER status is a failed PRINT after payment, so money-wise it is "success".
+ * A payment_failed order stays payable (a later success can still settle it), so the UI
+ * offers retry/check rather than treating it as final.
+ */
+export function derivePaymentUiState(localStatus: string, gatewayOrderStatus?: string): PaymentUiState {
+  if (SUCCESS_FAMILY.has(localStatus)) return "success";
+  if (localStatus === "refund_pending" || localStatus === "refunded") return "refunded";
+  if (localStatus === "cancelled") return "cancelled";
+  const g = (gatewayOrderStatus ?? "").toUpperCase();
+  if (g === "EXPIRED" || g === "TERMINATED" || g === "TERMINATION_REQUESTED") return "expired";
+  if (localStatus === "payment_failed") return "failed";
+  return "pending";
+}
+
+// ─── Refund status handling ───────────────────────────────────────────────────
+
+export type NormalisedRefundStatus = "SUCCESS" | "FAILED" | "PROCESSING";
+
+/**
+ * Cashfree refund_status values: SUCCESS, PENDING, PENDING_APPROVAL, CANCELLED, ONHOLD, REJECTED
+ * (https://www.cashfree.com/docs/api-reference/payments/latest/refunds/create). Older code
+ * also saw FAILED. Anything unknown is "still processing" (never success).
+ */
+export function normaliseRefundStatus(s: unknown): NormalisedRefundStatus {
+  switch (String(s ?? "").toUpperCase()) {
+    case "SUCCESS":
+      return "SUCCESS";
+    case "FAILED":
+    case "CANCELLED":
+    case "REJECTED":
+      return "FAILED";
+    default:
+      return "PROCESSING";
+  }
+}
+
+const REFUND_DONE = new Set(["REFUNDED", "SUCCESS"]);
+
+/** Refund state only moves forward: a done refund is never downgraded; failed -> success is allowed (gateway is the authority). */
+export function planRefundTransition(current: string, gateway: NormalisedRefundStatus): "apply_success" | "apply_failed" | "ignore" {
+  if (REFUND_DONE.has(current)) return "ignore";
+  if (gateway === "SUCCESS") return "apply_success";
+  if (gateway === "FAILED") return current === "REFUND_FAILED" ? "ignore" : "apply_failed";
+  return "ignore";
+}
+
+export type RefundRowLite = { cashfreeRefundId: string; idempotencyKey: string; status: string; completedAmount?: number | null };
+
+/** Find our refund row for a gateway refund: stored cf_refund_id, or merchant refund_id (stored as id or inside the idempotency key). */
+export function matchRefundRow<T extends RefundRowLite>(rows: T[], refund: { cf_refund_id?: unknown; refund_id?: unknown }): T | undefined {
+  const cf = refund.cf_refund_id != null ? String(refund.cf_refund_id) : "";
+  const mid = refund.refund_id != null ? String(refund.refund_id) : "";
+  return rows.find(
+    (r) => (cf && r.cashfreeRefundId === cf) || (mid && (r.cashfreeRefundId === mid || r.idempotencyKey === `idemp_${mid}`)),
+  );
+}
+
+/** Total refunded (rupees) = sum of completed rows, so duplicates and partial refunds never over/under count. */
+export function sumCompletedRefunds(rows: Array<{ status: string; completedAmount?: number | null }>): number {
+  return Math.round(rows.filter((r) => REFUND_DONE.has(r.status)).reduce((a, r) => a + (r.completedAmount ?? 0), 0));
+}
+
+/** The merchant refund_id used with Cashfree for a stored row (cashfree_refund_id may hold Cashfree's own numeric id). */
+export function merchantRefundIdOf(row: { cashfreeRefundId: string; idempotencyKey: string; cfResponse?: unknown }): string {
+  const fromResponse = (row.cfResponse as { refundId?: unknown } | null | undefined)?.refundId;
+  if (typeof fromResponse === "string" && fromResponse) return fromResponse;
+  if (row.idempotencyKey.startsWith("idemp_")) return row.idempotencyKey.slice("idemp_".length);
+  return row.cashfreeRefundId;
+}
+
+// ─── Order Pay (UPI) response handling ────────────────────────────────────────
+
+const INTENT_SCHEMES = ["upi:", "tez:", "gpay:", "phonepe:", "paytmmp:", "paytm:", "bhim:", "credpay:"];
+
+/**
+ * Cashfree Order Pay UPI intent ("link" channel) returns links under data.payload
+ * (keys such as default, gpay, phonepe, paytm, bhim, web). Only known UPI app schemes
+ * (or https for `web`) are ever allowed through to an href, so a malformed or hostile
+ * value can never become a javascript:/data: link.
+ * Doc: https://www.cashfree.com/docs/api-reference/payments/latest/payments/order-pay
+ */
+export function sanitiseUpiIntentLinks(payload: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!payload || typeof payload !== "object") return out;
+  for (const [k, v] of Object.entries(payload as Record<string, unknown>)) {
+    if (typeof v !== "string" || v.length > 2048 || !/^[a-z]+$/i.test(k)) continue;
+    const lower = v.trim().toLowerCase();
+    const ok = INTENT_SCHEMES.some((s) => lower.startsWith(s)) || (k === "web" && lower.startsWith("https://"));
+    if (ok) out[k] = v.trim();
+  }
+  return out;
+}
+
+/** QR image from the Order Pay `qrcode` channel; accepts a data:image URL or bare base64, rejects everything else. */
+export function sanitiseQrImage(value: unknown): string | null {
+  if (typeof value !== "string" || value.length > 200_000) return null;
+  const v = value.trim();
+  if (/^data:image\/(png|jpeg);base64,[A-Za-z0-9+/=]+$/.test(v)) return v;
+  if (/^[A-Za-z0-9+/=]{100,}$/.test(v)) return `data:image/png;base64,${v}`;
+  return null;
 }
