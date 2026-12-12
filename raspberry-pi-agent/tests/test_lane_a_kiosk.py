@@ -146,8 +146,11 @@ class KioskScriptBehaviour(unittest.TestCase):
         page.write_text("<html></html>")
         log = self.tmp / "chromium.log"
         pidf = self.tmp / "chromium.pid"
-        (fake / "chromium").write_text(
-            f"#!/usr/bin/env bash\necho start >> '{_posix(log)}'\necho $$ > '{_posix(pidf)}'\nexec sleep 300\n", newline="\n")
+        # start-kiosk.sh prefers chromium-browser, then chromium, then google-chrome; CI runners ship a real
+        # browser under one of these names, so every candidate must be shadowed by the fake.
+        for name in ("chromium-browser", "chromium", "google-chrome"):
+            (fake / name).write_text(
+                f"#!/usr/bin/env bash\necho start >> '{_posix(log)}'\necho $$ > '{_posix(pidf)}'\nexec sleep 300\n", newline="\n")
         counter = self.tmp / "curl.count"
         after = -1 if curl_ok_after is None else curl_ok_after
         (fake / "curl").write_text(
