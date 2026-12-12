@@ -135,9 +135,15 @@ install_units() {
     if [[ ${SKIP_KIOSK} -eq 0 ]]; then
         resolve_kiosk_user
         render_template "${SELF_DIR}/printbar-kiosk.service" "${PB_SYSTEMD_DIR}/printbar-kiosk.service" "${agent_dir}"
+        # Starts the kiosk again when /etc/printbar/kiosk-maintenance is removed (no placeholders: plain copy).
+        install -m 0644 -o root -g root "${SELF_DIR}/printbar-kiosk-maintenance.path" "${PB_SYSTEMD_DIR}/printbar-kiosk-maintenance.path"
         install_chromium_policy
     fi
     systemctl daemon-reload
+    if [[ ${SKIP_KIOSK} -eq 0 ]]; then
+        systemctl enable --now printbar-kiosk-maintenance.path >/dev/null 2>&1 \
+            || warn "could not enable printbar-kiosk-maintenance.path: after maintenance run 'sudo systemctl start printbar-kiosk'"
+    fi
     pass "systemd units rendered"
 }
 

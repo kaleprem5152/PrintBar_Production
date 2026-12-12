@@ -30,6 +30,10 @@ if [[ ${PURGE} -eq 1 && ${YES} -eq 0 ]]; then
     [[ "${ans}" == "PURGE" ]] || die "aborted"
 fi
 
+# The .path unit first: otherwise it would restart the kiosk right after we stop it.
+systemctl stop printbar-kiosk-maintenance.path 2>/dev/null || true
+systemctl disable printbar-kiosk-maintenance.path 2>/dev/null || true
+rm -f "${PB_SYSTEMD_DIR}/printbar-kiosk-maintenance.path"
 for u in printbar-kiosk printbar-agent; do
     systemctl stop "${u}" 2>/dev/null || true
     systemctl disable "${u}" 2>/dev/null || true

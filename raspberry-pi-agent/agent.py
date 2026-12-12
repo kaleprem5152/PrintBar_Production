@@ -77,6 +77,8 @@ from db import (
     save_outbox_event,
     get_pending_outbox,
     has_older_blocking_outbox,
+    supersede_older_progress,
+    get_oldest_unsynced_outbox_order,
     mark_outbox_synced,
     schedule_outbox_retry,
     get_outbox_stats,
@@ -155,6 +157,37 @@ def _admin_state(state: str) -> str:
     return "error"  # online-unverified, error, paper-out, jam
 
 
+class _InertThermal:
+    """Stand-in used only when the real ThermalController cannot even be constructed: reports a fault,
+    drives nothing, and never raises, so the agent and printing keep working."""
+
+    def __init__(self, error: str = ""):
+        self.error = error
+
+    def start(self) -> None:
+        return None
+
+    def shutdown(self) -> None:
+        return None
+
+    def snapshot(self) -> Dict[str, Any]:
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + "000Z"
+        return {
+            "cpuTempC": None, "fanState": "unknown", "controlMode": "auto",
+            "lastTransitionAt": None, "lastTransitionReason": None, "activeJob": False,
+            "fault": "controller_error", "telemetryAt": now,
+        }
+
+    def set_override(self, state: str, duration_s: float) -> Dict[str, Any]:
+        return {"ok": False, "error": "fan controller unavailable (construction failed)"}
+
+    def clear_override(self) -> bool:
+        return False
+
+    def run_loop(self, stop_event: threading.Event, job_active_fn: Any) -> None:
+        stop_event.wait()
+
+
 class PrintBarAgent:
     # Pre-flight: how often to re-probe printers before declaring a pre-print failure.
     PREFLIGHT_RETRIES = 3
@@ -211,7 +244,11 @@ class PrintBarAgent:
         # known, safe state (ON) before the slower startup work below. It never raises into the print path.
         self._thermal_stop = threading.Event()
         self._thermal_thread: Optional[threading.Thread] = None
-        self.thermal = ThermalController(load_fan_config())
+        try:
+            self.thermal = ThermalController(load_fan_config())
+        except Exception as exc:  # a fan-config/constructor bug must never stop the agent or prints
+            logger.error("Fan controller could not be constructed: %s", exc, exc_info=True)
+            self.thermal = _InertThermal(str(exc))
         try:
             self.thermal.start()
         except Exception as exc:  # pragma: no cover - start() is defensive; belt and braces
@@ -899,6 +936,14 @@ class PrintBarAgent:
             "estimated": {"sheets": estimated, "source": "cloud-counter"},
         }
 
+    def _liveness_order(self) -> Optional[str]:
+        if self._active_order:
+            return self._active_order
+        try:
+            return get_oldest_unsynced_outbox_order()
+        except Exception:
+            return None
+
     def send_heartbeat(self) -> None:
         """Report hardware status and telemetry to cloud."""
         now = time.time()
@@ -936,7 +981,9 @@ class PrintBarAgent:
             "paper": {"kyocera": k_paper, "canon": c_paper},
             "tonerOk": None,  # not measured as a single boolean; see per-printer markers
             "draining": self.draining,
-            "activeJob": self._active_order,
+            # Liveness: the order being printed, else the order whose events still wait in the outbox
+            # (backoff can be 30 min), so the cloud sees the kiosk is alive and still holds this order.
+            "activeJob": self._liveness_order(),
             "outbox": outbox_stats,
             "thermal": thermal,
         }
@@ -1010,6 +1057,18 @@ class PrintBarAgent:
         with self._send_lock:
             # Per-order FIFO: never overtake an older pending event of the same order (the backend answers
             # an early `complete` with 422 and that counts towards parking the event).
+            try:
+                # Progress is droppable: a newer progress or a terminal event (complete/fail) supersedes
+                # older unsent progress of the order, so a progress stuck in backoff can never delay it.
+                is_progress = method == "PATCH" and "?action=" not in url
+                is_terminal = "?action=complete" in url or "?action=fail" in url
+                if is_progress or is_terminal:
+                    dropped = supersede_older_progress(req_payload.get("orderId"), row_id)
+                    if dropped:
+                        logger.info("Outbox: %d older progress event(s) of order %s superseded by #%s.",
+                                    dropped, req_payload.get("orderId"), event_id)
+            except Exception as exc:
+                logger.warning("Outbox progress coalescing failed (%s); continuing.", exc)
             try:
                 if has_older_blocking_outbox(req_payload.get("orderId"), row_id):
                     logger.debug("Outbox event %s waits for an older event of order %s.", event_id, req_payload.get("orderId"))

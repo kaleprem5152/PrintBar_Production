@@ -323,6 +323,32 @@ class FaultTests(unittest.TestCase):
         self.assertEqual(snap["fault"], "gpio_write_failed")
         self.assertEqual(snap["fanState"], "unknown")
 
+    def test_open_readback_mismatch_leaves_driver_closed_and_reports_write_fault(self):
+        # R26: the line is claimed, the verify fails: driver state and fault string must agree.
+        r = Rig()
+        r.backend.stuck_level = 1 - r.driver.level_for_fan(True)      # line stuck at the wrong level
+        r.start()
+        self.assertFalse(r.driver.is_open)                             # not left "open" after raising
+        self.assertIsNone(r.driver.fan_on)
+        self.assertEqual(r.backend.close_calls, 1)                     # line released
+        snap = r.ctl.snapshot()
+        self.assertEqual(snap["fault"], "gpio_write_failed")           # a mismatch, not "gpio_unavailable"
+        self.assertEqual(snap["fanState"], "unknown")
+        with self.assertRaises(GpioError):
+            r.driver.set_fan(True)                                     # honestly closed
+        # relay recovers: reopen after the rate-limit interval clears the fault
+        r.backend.stuck_level = None
+        r.step(40, temp=80)
+        snap = r.ctl.snapshot()
+        self.assertIsNone(snap["fault"])
+        self.assertEqual(snap["fanState"], "on")
+
+    def test_plain_open_failure_is_still_gpio_unavailable(self):
+        r = Rig()
+        r.backend.fail_open = True
+        r.start()
+        self.assertEqual(r.ctl.snapshot()["fault"], "gpio_unavailable")
+
     def test_tick_never_raises_even_if_reader_and_backend_misbehave(self):
         r = Rig().start()
         r.temp = ValueError("x")

@@ -11,7 +11,7 @@ unit tests only cover the scripts and the policy file.
 | Fixed scale, no pinch/gesture zoom, no swipe-back | `--force-device-scale-factor=1`, `--disable-pinch`, `--overscroll-history-navigation=0` |
 | Only the PrintBar site | Managed policy `URLBlocklist: ["*", ...]` + `URLAllowlist` (rendered by `install.sh` from `CLOUD_API_URL`, plus payment origins and the local offline page). Allowlist takes precedence over blocklist |
 | No devtools, downloads, extensions, incognito, guest, new profiles, file pickers, printing, sync, password manager | policy keys in `raspberry-pi-agent/packaging/chromium-policy-printbar.json` |
-| No browser error pages on start | `--noerrdialogs`; if the launch URL cannot be minted, `start-kiosk.sh` shows `/usr/share/printbar/kiosk/offline.html` for 30 s, then exits so systemd restarts and re-mints |
+| No browser error pages on start | `--noerrdialogs`; if the launch URL cannot be minted, `start-kiosk.sh` keeps Chromium on `/usr/share/printbar/kiosk/offline.html` and polls the backend (see section 5), then exits so systemd restarts and re-mints |
 | Crash recovery | `Restart=always`, `RestartSec=15`, **no start limit** (a limit tripped during a slow boot would leave the panel dark) |
 | Secrets | the kiosk user cannot read `/etc/printbar/printbar.env`; the browser only receives a one-time URL token |
 
@@ -39,7 +39,14 @@ sudo systemctl stop printbar-kiosk             # close the browser now
 ```
 While the flag exists the unit is skipped on every start (`ConditionPathExists=!...`) and `start-kiosk.sh` exits 64
 (`RestartPreventExitStatus=64`): the desktop stays reachable. The agent keeps printing; only the browser is off.
-To leave: `sudo rm /etc/printbar/kiosk-maintenance && sudo systemctl start printbar-kiosk`.
+To leave: `sudo rm /etc/printbar/kiosk-maintenance`. The installed `printbar-kiosk-maintenance.path` unit
+(`PathChanged=/etc/printbar/kiosk-maintenance`, `Unit=printbar-kiosk.service`) then starts the kiosk by itself.
+(Exit 64 leaves the service dead, so without that unit someone would have to run `systemctl start printbar-kiosk`.)
+It also fires when the flag is created; that start is skipped by `ConditionPathExists=!...`, so it is harmless.
+`install.sh` installs and enables the path unit (and `upgrade.sh` enables it on kiosks installed by an older
+release); `uninstall.sh` removes it. Check: `systemctl status printbar-kiosk-maintenance.path`. If it is not active,
+fall back to `sudo systemctl start printbar-kiosk`. UNVERIFIED on a real Pi: the path-unit trigger on file removal
+has not been exercised on hardware (only the unit text and the scripts are unit-tested).
 Do not leave a kiosk in maintenance mode: check `ls /etc/printbar/kiosk-maintenance` after any visit.
 
 ## 3. Recovery paths (the lock-down never removes OS/admin access)
@@ -62,8 +69,13 @@ Chromium policy. Afterwards: `systemctl status printbar-kiosk printbar-agent`, c
 Chromium itself is updated by `apt`; re-check flags/policy after a major version (flag and policy names change).
 
 ## 5. Offline and restart behaviour
-- Boot without network: the mint step fails softly, the offline page shows for 30 s, then the unit restarts (15 s delay)
-  and retries. There is no limit on retries by design.
+- Boot without network / backend outage: the mint step fails softly and Chromium stays up on the local offline page.
+  `start-kiosk.sh` polls the backend health URL (`<CLOUD_API_URL>/api/health`, written for it by `mint-kiosk-url.sh` to
+  `/run/printbar-kiosk/probe-url`) every `KIOSK_OFFLINE_POLL_SECONDS` (default 10). When it answers, the script exits so
+  systemd restarts the unit (15 s delay, one bare-desktop gap per outage) and mints a fresh token. The loop is bounded by
+  `KIOSK_OFFLINE_MAX_SECONDS` (default 3600), after which it restarts and re-mints anyway. If no probe URL or no `curl`
+  is available it falls back to the old cycle: offline page for `KIOSK_OFFLINE_RETRY_SECONDS` (30), then restart.
+  There is no limit on retries by design. (Chromium itself is not run by the tests: fakes stand in for it.)
 - Chromium crash: restart after 15 s with a fresh one-time token (session cookie lasts 12 h, so a returning kiosk usually
   resumes without losing the page).
 - If the launch token is stale after a slow display start (more than 25 s), the script exits and re-mints.

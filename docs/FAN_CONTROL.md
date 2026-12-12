@@ -34,6 +34,9 @@ validation). It runs as a thread inside `agent.py`; there is no second service.
 ### Failure handling
 - GPIO/relay unreachable (`gpio_unavailable`, `gpio_write_failed`, read-back mismatch): reported in telemetry, retried
   (re-open every 30 s), and **never** propagated to the print path. `fanState` is `unknown`.
+  A read-back mismatch right after opening the line releases the line again and reports `gpio_write_failed`
+  (the driver is never left "open" while the fault says otherwise). If the controller cannot even be constructed,
+  the agent substitutes an inert stand-in that reports `controller_error`; printing is unaffected.
 - A stalled control thread is reported as `controller_stalled` once no tick has run for max(30 s, 6 x interval).
 - `FAN_CONTROL_ENABLED=false` (default) never touches the pin; telemetry reports `fault: fan_control_disabled`.
 

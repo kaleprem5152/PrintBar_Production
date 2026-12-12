@@ -7,8 +7,10 @@
 #
 # Maintenance: if the flag file exists (default /etc/printbar/kiosk-maintenance) this script exits 64,
 # which the unit lists in RestartPreventExitStatus=, so systemd leaves the desktop free for an admin.
-# Offline: if no launch URL could be minted (backend unreachable / not paired) a local page is shown
-# for KIOSK_OFFLINE_RETRY_SECONDS, then the script exits 1 so systemd restarts it and mints again.
+# Offline: if no launch URL could be minted (backend unreachable / not paired) a local page is shown and
+# Chromium STAYS UP while this script polls the backend health URL (KIOSK_OFFLINE_POLL_SECONDS, bounded by
+# KIOSK_OFFLINE_MAX_SECONDS); when it answers the script exits 1 so systemd restarts it and mints again.
+# If no probe URL is known it falls back to KIOSK_OFFLINE_RETRY_SECONDS, then exit 1.
 # The browser never shows its own error page for the first load.
 # ==============================================================================
 set -euo pipefail
@@ -110,8 +112,39 @@ CHROMIUM_ARGS=(
 )
 
 if [[ ${OFFLINE} -eq 1 ]]; then
-    # Bounded: after the retry window systemd restarts us and a fresh token is minted.
-    timeout "${OFFLINE_RETRY_SECONDS}" "${CHROMIUM_BIN}" "${CHROMIUM_ARGS[@]}" "${EXTRA_FLAGS[@]}" "${LAUNCH_URL}" || true
+    # Keep Chromium ALIVE on the local offline page (a bare desktop must not show during an outage) and poll
+    # from here, in a bounded loop. When the backend answers its health URL (written by mint-kiosk-url.sh), or
+    # a launch URL has appeared, we leave on purpose: systemd restarts the unit, mints a fresh token and the
+    # kiosk opens the real page (about RestartSec of bare desktop ONCE per outage, not on every retry).
+    # Without a probe URL or curl the old behaviour remains: show the page for OFFLINE_RETRY_SECONDS, then restart.
+    PROBE_FILE="$(dirname "${URL_FILE}")/probe-url"
+    PROBE_URL=""
+    [[ -s "${PROBE_FILE}" ]] && PROBE_URL="$(head -n1 "${PROBE_FILE}")"
+    case "${PROBE_URL}" in http://*|https://*) ;; *) PROBE_URL="" ;; esac
+    command -v curl >/dev/null 2>&1 || PROBE_URL=""
+    POLL="${KIOSK_OFFLINE_POLL_SECONDS:-10}"
+    if [[ -n "${PROBE_URL}" ]]; then
+        MAX_WAIT="${KIOSK_OFFLINE_MAX_SECONDS:-3600}"   # safety net: restart (re-mint) at least hourly
+    else
+        MAX_WAIT="${OFFLINE_RETRY_SECONDS}"
+    fi
+    "${CHROMIUM_BIN}" "${CHROMIUM_ARGS[@]}" "${EXTRA_FLAGS[@]}" "${LAUNCH_URL}" &
+    CHROMIUM_PID=$!
+    trap 'kill "${CHROMIUM_PID}" 2>/dev/null || true' EXIT
+    waited=0
+    while kill -0 "${CHROMIUM_PID}" 2>/dev/null; do
+        sleep "${POLL}"
+        waited=$(( waited + POLL ))
+        if [[ -s "${URL_FILE}" ]]; then
+            echo "[INFO] a launch URL appeared while offline: restarting to open it" >&2
+            break
+        fi
+        if [[ -n "${PROBE_URL}" ]] && curl -fsS -o /dev/null --max-time 5 "${PROBE_URL}" 2>/dev/null; then
+            echo "[INFO] backend reachable again: restarting to mint a fresh launch URL" >&2
+            break
+        fi
+        if [[ ${waited} -ge ${MAX_WAIT} ]]; then break; fi
+    done
     exit 1
 fi
 exec "${CHROMIUM_BIN}" "${CHROMIUM_ARGS[@]}" "${EXTRA_FLAGS[@]}" "${LAUNCH_URL}"

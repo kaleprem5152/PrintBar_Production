@@ -28,6 +28,10 @@ class GpioError(RuntimeError):
     """The GPIO line could not be opened, written or verified."""
 
 
+class GpioVerifyError(GpioError):
+    """The line opened but the read-back did not match what was written (relay not following the drive)."""
+
+
 class RelayBackend:
     """Minimal line interface. Levels are 0/1 (electrical)."""
 
@@ -218,7 +222,18 @@ class RelayDriver:
                 raise GpioError(f"backend open failed: {exc}") from exc
             self._open = True
             self.fan_on = initial_fan_on
-            self._verify(level)
+            try:
+                self._verify(level)
+            except GpioError:
+                # Claimed but not trustworthy: release the line and report NOT open, so the caller's
+                # fault string and the driver state agree (and the reopen timer retries it).
+                self._open = False
+                self.fan_on = None
+                try:
+                    self.backend.close()
+                except Exception:
+                    pass
+                raise GpioVerifyError(f"relay read-back mismatch after open (expected level {level})") from None
 
     def set_fan(self, fan_on: bool) -> None:
         with self._lock:

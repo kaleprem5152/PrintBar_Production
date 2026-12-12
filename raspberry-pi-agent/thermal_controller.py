@@ -32,7 +32,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 
 from fan_config import FanConfig
-from gpio_manager import GpioError, RelayDriver, create_backend
+from gpio_manager import GpioError, GpioVerifyError, RelayDriver, create_backend
 
 logger = logging.getLogger("printbar.thermal")
 
@@ -130,7 +130,8 @@ class ThermalController:
         try:
             self._driver.open(initial_fan_on=True)
         except GpioError as exc:
-            self._gpio_fault = "gpio_unavailable"
+            # A read-back mismatch is "the relay does not follow the drive", not "the line is missing".
+            self._gpio_fault = "gpio_write_failed" if isinstance(exc, GpioVerifyError) else "gpio_unavailable"
             self._next_reopen_mono = self._clock() + GPIO_REOPEN_INTERVAL_S
             self._log("gpio_open_failed", logging.ERROR, error=str(exc), retry_in_s=GPIO_REOPEN_INTERVAL_S)
             return False

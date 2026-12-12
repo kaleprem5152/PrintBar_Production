@@ -67,6 +67,29 @@ class PolicyStaticTests(unittest.TestCase):
             self.assertIn(needle, unit)
         self.assertNotRegex(unit, r"EnvironmentFile=-?/etc/printbar/printbar\.env")
 
+    def test_maintenance_path_unit_restarts_kiosk_and_is_wired_everywhere(self):
+        path_unit = read("printbar-kiosk-maintenance.path")
+        self.assertIn("PathChanged=/etc/printbar/kiosk-maintenance", path_unit)
+        self.assertIn("Unit=printbar-kiosk.service", path_unit)
+        self.assertIn("[Install]", path_unit)
+        # the flag the unit watches is the one the kiosk unit and script use
+        self.assertIn("ConditionPathExists=!/etc/printbar/kiosk-maintenance", read("printbar-kiosk.service"))
+        self.assertIn("/etc/printbar/kiosk-maintenance", read("start-kiosk.sh"))
+        self.assertIn("printbar-kiosk-maintenance.path", read("install.sh"))
+        self.assertIn("enable --now printbar-kiosk-maintenance.path", read("install.sh"))
+        self.assertIn("printbar-kiosk-maintenance.path", read("upgrade.sh"))
+        un = read("uninstall.sh")
+        self.assertIn("disable printbar-kiosk-maintenance.path", un)
+        self.assertIn('rm -f "${PB_SYSTEMD_DIR}/printbar-kiosk-maintenance.path"', un)
+
+    def test_release_builder_ships_every_unit_file(self):
+        import re
+        text = read("release/build-release.sh")
+        data = re.search(r"DATA_FILES=\(([^)]*)\)", text).group(1).split()
+        units = sorted(p.name for p in AGENT_DIR.iterdir() if p.suffix in (".service", ".path", ".timer", ".socket"))
+        self.assertIn("printbar-kiosk-maintenance.path", units)
+        self.assertEqual([u for u in units if u not in data], [])
+
     def test_chromium_flags_present(self):
         s = read("start-kiosk.sh")
         for flag in ("--kiosk", "--disable-pinch", "--overscroll-history-navigation=0",
@@ -110,6 +133,94 @@ class KioskScriptBehaviour(unittest.TestCase):
         # No display in the test environment: it must reach the display check (exit 1) AFTER choosing offline mode.
         self.assertIn("Showing the offline page", r.stderr)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+
+    # -- offline mode with a fake Chromium / curl on PATH (no real browser, no network) -------------------------
+    def _offline_run(self, curl_ok_after=None, probe=True, extra_env=None, url_after=None):
+        """Run start-kiosk.sh offline with fakes. Returns (rc, stderr, chromium_start_count, chromium_alive_after)."""
+        import time
+        fake = self.tmp / "fakebin"
+        fake.mkdir()
+        run = self.tmp / "run"
+        run.mkdir()
+        page = self.tmp / "offline.html"
+        page.write_text("<html></html>")
+        log = self.tmp / "chromium.log"
+        pidf = self.tmp / "chromium.pid"
+        (fake / "chromium").write_text(
+            f"#!/usr/bin/env bash\necho start >> '{_posix(log)}'\necho $$ > '{_posix(pidf)}'\nexec sleep 300\n", newline="\n")
+        counter = self.tmp / "curl.count"
+        after = -1 if curl_ok_after is None else curl_ok_after
+        (fake / "curl").write_text(
+            f"#!/usr/bin/env bash\nn=$(cat '{_posix(counter)}' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{_posix(counter)}'\n"
+            f"[ {after} -ge 0 ] && [ $n -ge {after} ] && exit 0\nexit 22\n", newline="\n")
+        if probe:
+            (run / "probe-url").write_text("https://backend.invalid/api/health\n")
+        env = {
+            "PB_KIOSK_MAINTENANCE_FLAG": _posix(self.tmp / "none"),
+            "PB_KIOSK_RUN_DIR": _posix(run),
+            "PB_KIOSK_OFFLINE_PAGE": _posix(page),
+            "KIOSK_WAIT_DISPLAY_SECONDS": "5",
+            "XDG_RUNTIME_DIR": _posix(self.tmp / "xdg"),
+            "DISPLAY": ":0",
+            "KIOSK_OFFLINE_POLL_SECONDS": "1",
+        }
+        env.update(extra_env or {})
+        wrapper = f"export PATH='{_posix(fake)}':\"$PATH\"; chmod +x '{_posix(fake)}'/*; exec bash '{_posix(AGENT_DIR / 'start-kiosk.sh')}'"
+        full = dict(os.environ)
+        full.update(env)
+        if url_after:
+            import threading
+            threading.Timer(url_after, lambda: (run / "url").write_text("https://x.invalid/launch\n")).start()
+        r = subprocess.run([BASH, "-c", wrapper], capture_output=True, text=True, env=full, timeout=60)
+        starts = len(log.read_text().split()) if log.exists() else 0
+        alive = False
+        if pidf.exists():
+            time.sleep(0.5)
+            alive = subprocess.run([BASH, "-c", f"kill -0 $(cat '{_posix(pidf)}') 2>/dev/null"]).returncode == 0
+            if alive:
+                subprocess.run([BASH, "-c", f"kill $(cat '{_posix(pidf)}') 2>/dev/null"])
+        return r.returncode, r.stderr, starts, alive
+
+    def test_offline_keeps_chromium_up_and_leaves_when_backend_returns(self):
+        import time
+        t0 = time.time()
+        rc, err, starts, alive = self._offline_run(curl_ok_after=3, extra_env={"KIOSK_OFFLINE_MAX_SECONDS": "30"})
+        elapsed = time.time() - t0
+        self.assertEqual(rc, 1, err)
+        self.assertIn("backend reachable again", err)
+        self.assertEqual(starts, 1)                       # ONE Chromium for the whole outage, not one per retry
+        self.assertFalse(alive)                           # and it is cleaned up when the script leaves
+        self.assertLess(elapsed, 25)
+
+    def test_offline_poll_is_bounded_when_backend_never_returns(self):
+        rc, err, starts, alive = self._offline_run(curl_ok_after=None, extra_env={"KIOSK_OFFLINE_MAX_SECONDS": "3"})
+        self.assertEqual(rc, 1, err)
+        self.assertNotIn("backend reachable again", err)
+        self.assertEqual(starts, 1)
+        self.assertFalse(alive)
+
+    def test_offline_without_probe_falls_back_to_the_retry_window(self):
+        rc, err, starts, alive = self._offline_run(probe=False, extra_env={"KIOSK_OFFLINE_RETRY_SECONDS": "2"})
+        self.assertEqual(rc, 1, err)
+        self.assertEqual(starts, 1)
+        self.assertFalse(alive)
+
+    def test_offline_leaves_when_a_launch_url_appears(self):
+        rc, err, starts, alive = self._offline_run(curl_ok_after=None, url_after=1.5,
+                                                   extra_env={"KIOSK_OFFLINE_MAX_SECONDS": "30"})
+        self.assertEqual(rc, 1, err)
+        self.assertIn("launch URL appeared", err)
+        self.assertFalse(alive)
+
+    def test_mint_writes_probe_url_from_cloud_api_url(self):
+        envf = self.tmp / "printbar.env"
+        envf.write_text("CLOUD_API_URL=https://print.example.org/\nDEVICE_ID=X\nDEVICE_AUTH_SECRET=s\n")
+        kenv = self.tmp / "kiosk.env"
+        kenv.write_text("KIOSK_USER=nobody\n")
+        run = self.tmp / "run"
+        self._run("mint-kiosk-url.sh", {"PB_ENV_FILE": _posix(envf), "PB_KIOSK_ENV_FILE": _posix(kenv),
+                                        "PB_KIOSK_RUN_DIR": _posix(run), "KIOSK_USER": "nobody"})
+        self.assertEqual((run / "probe-url").read_text().strip(), "https://print.example.org/api/health")
 
     def test_missing_url_and_missing_offline_page_fails_clearly(self):
         r = self._run("start-kiosk.sh", {

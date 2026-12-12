@@ -103,6 +103,19 @@ class HeartbeatThermalTests(FanAgent):
         self.assertEqual(rec["fail"], [])
         self.assertEqual(len(rec["complete"]), 1)
 
+    def test_thermal_constructor_failure_never_stops_the_agent_or_prints(self):
+        # R25: constructing the controller is inside the try
+        with patch("agent.ThermalController", side_effect=RuntimeError("ctor boom")):
+            a = self.make_agent()
+        snap = a.thermal_telemetry()
+        self.assertEqual(snap["fault"], "controller_error")
+        self.assertEqual(set(snap), THERMAL_KEYS)
+        self.assertFalse(a.thermal.set_override("on", 60)["ok"])
+        self.assertFalse(a.thermal.clear_override())
+        rec = self.run_pipeline(a)
+        self.assertEqual(rec["fail"], [])
+        self.assertEqual(len(rec["complete"]), 1)
+
     def test_job_signal_covers_claim_before_thread_start(self):
         a = self.make_agent()
         self.assertFalse(a._fan_job_active())
@@ -210,6 +223,106 @@ class OutboxOrderingTests(th.AgentTestCase):
 
     def test_no_job_id_means_no_ordering_constraint(self):
         self.assertFalse(db.has_older_blocking_outbox(None, 99))
+
+    # -- R22: progress is droppable and never blocks / delays a terminal event ---------------------------------
+    def _backoff_all(self):
+        with db.get_connection() as c:
+            c.execute("UPDATE outbox_events SET next_retry_at = datetime('now','+1800 seconds') WHERE synced = 0")
+            c.commit()
+
+    def _down_patch(self):
+        return patch("agent.requests.patch", side_effect=ConnectionError("down"))
+
+    def test_complete_is_not_blocked_by_an_older_unsynced_progress(self):
+        a = self.make_agent()
+        with self._down_patch():
+            a._report_progress("ORD-R", 1, "Q-1", attempt_id="ATT-1", printer="kyocera_pa3500x")
+        self._backoff_all()                                    # progress sits in 30 min backoff
+        with patch("agent.requests.post", side_effect=ack_post) as post:
+            ok = a._report_complete("ORD-R", 4, "Q-1", attempt_id="ATT-1", printer="kyocera_pa3500x")
+        self.assertTrue(ok)
+        post.assert_called_once()                              # complete went out immediately
+        rows = {r["event_id"]: r for r in self._all_rows()}
+        self.assertEqual(rows["cmp_ATT-1"]["synced"], 1)
+        self.assertEqual([r["backlog_status"] for r in rows.values() if r["event_id"] != "cmp_ATT-1"], ["superseded"])
+
+    def test_fail_is_not_blocked_by_older_progress(self):
+        a = self.make_agent()
+        with self._down_patch():
+            a._report_progress("ORD-R2", 1, "Q-1", attempt_id="ATT-1", printer="kyocera_pa3500x")
+        with patch("agent.requests.post", side_effect=ack_post):
+            self.assertTrue(a._report_failure("ORD-R2", 0, "jam", attempt_id="ATT-REAL1"))
+
+    def test_bind_still_precedes_complete_even_with_progress_in_between(self):
+        a = self.make_agent()
+        with patch("agent.requests.post", side_effect=ConnectionError("down")), self._down_patch():
+            a._bind_attempt("ORD-B", "ATT-1", "kyocera_pa3500x", "Q-1")
+            a._report_progress("ORD-B", 1, "Q-1", attempt_id="ATT-1", printer="kyocera_pa3500x")
+            ok = a._report_complete("ORD-B", 4, "Q-1", attempt_id="ATT-1", printer="kyocera_pa3500x")
+        self.assertFalse(ok)                                   # complete waited behind the bind
+        order = []
+
+        def good(url, data=None, headers=None, timeout=None):
+            order.append(url.split("?action=")[1])
+            return ack_post(url, data)
+
+        self._make_due()
+        with patch("agent.requests.post", side_effect=good), \
+             patch("agent.requests.patch", side_effect=lambda *x, **k: order.append("progress") or ack_post(*x, **k)):
+            a.flush_outbox(force=True)
+        self.assertEqual(order, ["bind", "complete"])          # stale progress was superseded, never sent
+        self.assertTrue(all(r["synced"] == 1 for r in self._all_rows()))
+
+    def test_newer_progress_coalesces_older_progress(self):
+        a = self.make_agent()
+        with self._down_patch():
+            for n in (1, 2, 3):
+                a._report_progress("ORD-C", n, "Q-1", attempt_id="ATT-1", printer="kyocera_pa3500x")
+        sent = []
+
+        def good(url, data=None, headers=None, timeout=None):
+            sent.append(json.loads(data)["pagesPrinted"])
+            return ack_post(url, data)
+
+        self._make_due()
+        with patch("agent.requests.patch", side_effect=good):
+            a.flush_outbox(force=True)
+            a.flush_outbox(force=True)
+        self.assertEqual(sent, [3])                            # only the latest progress reached the cloud
+        self.assertTrue(all(r["synced"] == 1 for r in self._all_rows()))
+
+    def test_no_permanent_wedge_progress_never_blocks_anything(self):
+        a = self.make_agent()
+        with self._down_patch():
+            a._report_progress("ORD-W", 1, "Q-1", attempt_id="ATT-1", printer="kyocera_pa3500x")
+        first = self._all_rows()[0]["id"]
+        self.assertFalse(db.has_older_blocking_outbox("ORD-W", first + 1))
+        with patch("agent.requests.post", side_effect=ack_post):
+            self.assertTrue(a._report_processing("ORD-W"))     # non-terminal event also passes an old progress
+
+    def test_progress_parsing_is_conservative(self):
+        self.assertFalse(db.outbox_payload_is_progress("not json"))
+        self.assertFalse(db.outbox_payload_is_progress(json.dumps({"_method": "PATCH", "_url": "x/jobs/A?action=bind"})))
+        self.assertFalse(db.outbox_payload_is_progress(json.dumps({"_method": "POST", "_url": "x/jobs/A"})))
+        self.assertTrue(db.outbox_payload_is_progress(json.dumps({"_method": "PATCH", "_url": "x/jobs/A"})))
+
+    def test_heartbeat_names_the_order_while_its_events_wait_in_the_outbox(self):
+        a = self.make_agent()
+        self.assertIsNone(a._liveness_order())
+        with patch("agent.requests.post", side_effect=ConnectionError("down")):
+            a._report_complete("ORD-H", 4, "Q-1", attempt_id="ATT-1", printer="kyocera_pa3500x")
+        self.assertEqual(a._liveness_order(), "ORD-H")         # no active print thread, but a complete is pending
+        sent = {}
+
+        def post(url, data=None, headers=None, timeout=None):
+            sent[url.rsplit("/api/", 1)[1]] = json.loads(data.decode("utf-8"))
+            return MagicMock(status_code=500, text="")
+
+        a.last_heartbeat_time = 0.0
+        with patch("agent.requests.post", side_effect=post), \
+             patch.object(a, "_get_printer_states", return_value={"kyocera": {}, "canon": {}}):
+            a.send_heartbeat()                                 # heartbeat is independent of outbox backoff
+        self.assertEqual(sent["device/heartbeat"]["activeJob"], "ORD-H")
 
 
 class BackoffJitterTests(th.AgentTestCase):

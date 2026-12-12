@@ -27,6 +27,20 @@ chmod 0700 "${OUT_DIR}"
 chown "${KIOSK_USER}" "${OUT_DIR}" 2>/dev/null || true
 rm -f "${OUT}"
 
+# Non-secret liveness URL for start-kiosk.sh: while the offline page is shown it polls this to learn
+# when the backend is back (the kiosk user cannot mint a token itself; it has no secret).
+PROBE="${OUT_DIR}/probe-url"
+rm -f "${PROBE}"
+CLOUD_URL="$(sed -n 's/^CLOUD_API_URL=//p' "${ENV_FILE}" | tail -n1 | tr -d "\"'\r" || true)"
+CLOUD_URL="${CLOUD_URL%/}"
+case "${CLOUD_URL}" in
+    http://*|https://*)
+        printf '%s/api/health\n' "${CLOUD_URL}" > "${PROBE}"
+        chown "${KIOSK_USER}" "${PROBE}" 2>/dev/null || true
+        chmod 0600 "${PROBE}"
+        ;;
+esac
+
 # config.py (imported via auth.py) creates data dirs: point it at throwaway locations.
 TMPDATA="$(mktemp -d)"
 trap 'rm -rf "${TMPDATA}"' EXIT

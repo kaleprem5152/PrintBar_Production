@@ -39,7 +39,7 @@ PY_FILES=(agent.py auth.py config.py cups_manager.py db.py ipp_query.py kiosk_se
           reconcile_order.py)
 SH_FILES=(install.sh upgrade.sh uninstall.sh doctor.sh configure-printers.sh mint-kiosk-url.sh start-kiosk.sh pi_checks.sh)
 [[ -f "${SRC}/setup.sh" ]] && SH_FILES+=(setup.sh)
-DATA_FILES=(VERSION requirements.txt printbar-agent.service printbar-kiosk.service .env.example README.md)
+DATA_FILES=(VERSION requirements.txt printbar-agent.service printbar-kiosk.service printbar-kiosk-maintenance.path .env.example README.md)
 
 for f in "${PY_FILES[@]}" "${SH_FILES[@]}" "${DATA_FILES[@]}" lib/common.sh bin/printbar \
          packaging/50-printbar-cups.rules packaging/chromium-policy-printbar.json \

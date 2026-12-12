@@ -657,6 +657,58 @@ def has_unsynced_outbox(job_id: str) -> bool:
         return row is not None
 
 
+def get_oldest_unsynced_outbox_order() -> Optional[str]:
+    """Order id of the oldest event still waiting in the outbox (not parked), or None."""
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT job_id FROM outbox_events WHERE synced = 0 AND job_id IS NOT NULL "
+            "AND coalesce(backlog_status, 'pending') != 'parked' ORDER BY id ASC LIMIT 1"
+        ).fetchone()
+        return row["job_id"] if row else None
+
+
+def outbox_payload_is_progress(payload_json: Any) -> bool:
+    """
+    True for a pure progress event (PATCH on /api/device/jobs/<id> WITHOUT `?action=`).
+    Progress is droppable telemetry: the cloud only needs the latest one, and a terminal event
+    (complete/fail) carries the final page count itself. Anything we cannot parse is NOT progress
+    (so it keeps blocking, the conservative choice).
+    """
+    try:
+        p = json.loads(payload_json) if isinstance(payload_json, (str, bytes)) else dict(payload_json or {})
+    except Exception:
+        return False
+    if str(p.get("_method", "POST")).upper() != "PATCH":
+        return False
+    return "?action=" not in str(p.get("_url", ""))
+
+
+def supersede_older_progress(job_id: Optional[str], row_id: int) -> int:
+    """
+    Coalesce progress: mark every OLDER unsynced, non-parked progress event of the same order as
+    superseded (synced=1, backlog_status='superseded', never sent). Called when a newer progress or a
+    terminal event of that order is about to be sent. Returns the number of rows superseded.
+    """
+    if not job_id:
+        return 0
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT id, payload_json FROM outbox_events WHERE synced = 0 AND job_id = ? AND id < ? "
+            "AND coalesce(backlog_status, 'pending') != 'parked'",
+            (job_id, row_id),
+        ).fetchall()
+        ids = [r["id"] for r in rows if outbox_payload_is_progress(r["payload_json"])]
+        for rid in ids:
+            conn.execute(
+                "UPDATE outbox_events SET synced = 1, backlog_status = 'superseded', "
+                "last_error = 'superseded by a newer event', synced_at = CURRENT_TIMESTAMP WHERE id = ? AND synced = 0",
+                (rid,),
+            )
+        if ids:
+            conn.commit()
+        return len(ids)
+
+
 def has_older_blocking_outbox(job_id: Optional[str], row_id: int, give_up_after: int = 10) -> bool:
     """
     Per-order FIFO. True if an OLDER unsynced event of the same order is still being retried.
@@ -665,16 +717,19 @@ def has_older_blocking_outbox(job_id: Optional[str], row_id: int, give_up_after:
     counts towards PARKING the event. So an event must not be sent while an older one for the same
     order is still pending. Parked events do not block (they need an operator and would otherwise wedge
     the order for good); neither do events retried `give_up_after` times already.
+
+    Older PROGRESS events never block (they are droppable telemetry; see supersede_older_progress):
+    otherwise a stuck progress under 30-minute backoff would delay a `complete`/`fail` by the same time.
     """
     if not job_id:
         return False
     with get_connection() as conn:
-        row = conn.execute(
-            "SELECT 1 FROM outbox_events WHERE synced = 0 AND job_id = ? AND id < ? "
-            "AND coalesce(backlog_status, 'pending') != 'parked' AND coalesce(retry_count, 0) < ? LIMIT 1",
+        rows = conn.execute(
+            "SELECT payload_json FROM outbox_events WHERE synced = 0 AND job_id = ? AND id < ? "
+            "AND coalesce(backlog_status, 'pending') != 'parked' AND coalesce(retry_count, 0) < ?",
             (job_id, row_id, give_up_after),
-        ).fetchone()
-        return row is not None
+        ).fetchall()
+        return any(not outbox_payload_is_progress(r["payload_json"]) for r in rows)
 
 
 def mark_outbox_synced(event_id_or_row_id: Any) -> None:

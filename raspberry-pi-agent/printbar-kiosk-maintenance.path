@@ -1,0 +1,17 @@
+# Installed verbatim by install.sh (no placeholders). Leaves maintenance mode on its own.
+#
+# Maintenance mode = the flag file /etc/printbar/kiosk-maintenance exists. printbar-kiosk.service then
+# exits 64 (RestartPreventExitStatus=64) and stays down so an admin has the desktop. Without this unit
+# the kiosk would stay dark after `sudo rm /etc/printbar/kiosk-maintenance` until someone ran
+# `systemctl start printbar-kiosk`. This unit starts the kiosk when the flag is created OR removed
+# (PathChanged fires on either); creating it is harmless, because the kiosk unit's
+# ConditionPathExists=!<flag> skips the start while the flag exists.
+[Unit]
+Description=Start the PrintBar kiosk browser when maintenance mode ends
+
+[Path]
+PathChanged=/etc/printbar/kiosk-maintenance
+Unit=printbar-kiosk.service
+
+[Install]
+WantedBy=paths.target

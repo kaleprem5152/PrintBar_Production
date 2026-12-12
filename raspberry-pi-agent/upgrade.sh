@@ -342,6 +342,9 @@ else
 fi
 
 if systemctl is-enabled --quiet printbar-kiosk.service 2>/dev/null; then
+    # install.sh --units-only (step above) installed the .path unit; make sure it is enabled on hosts upgraded from older releases.
+    [[ -e "${PB_SYSTEMD_DIR}/printbar-kiosk-maintenance.path" ]] \
+        && { systemctl enable --now printbar-kiosk-maintenance.path >/dev/null 2>&1 || warn "could not enable printbar-kiosk-maintenance.path"; }
     systemctl restart printbar-kiosk.service || warn "kiosk restart failed (check: printbar logs kiosk)"
 fi
 
