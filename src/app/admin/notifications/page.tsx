@@ -1,4 +1,4 @@
-import Notifications from "@/components/pages/notifications";
+import Notifications from "@/components/admin/pages/notifications";
 
 export const metadata = { title: "Notifications" };
 export default function Page() {

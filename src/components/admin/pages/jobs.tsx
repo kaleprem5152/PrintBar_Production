@@ -2,7 +2,7 @@
 
 import { useSearchParams } from "next/navigation";
 import { useMemo, useState } from "react";
-import { presetRange, type Range } from "@/components/ui";
+import { presetRange, type Range } from "../ui";
 import { qs, useApi, useCan, useDebounced } from "@/lib/client";
 import { dateTime, inr, relTime } from "@/lib/format";
 import { JobBadge, ModeText, PayBadge, type Row } from "../domain";

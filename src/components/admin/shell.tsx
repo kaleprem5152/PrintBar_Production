@@ -2,10 +2,9 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useCallback, useState, type ReactNode } from "react";
+import { useCallback, useState, useSyncExternalStore, type ReactNode } from "react";
 import { api, MeContext, useApi, useMe, type Me } from "@/lib/client";
 import { ROLES } from "@/lib/rbac";
-import { UiProvider as LegacyUiProvider } from "@/components/ui";
 import { Badge, Button, cx, FOCUS, Icon, Modal, Skeleton, UiProvider, useOnline, useUi } from "./ui";
 import { canDo } from "./logic";
 
@@ -36,17 +35,33 @@ const ALL_ITEMS = NAV_GROUPS.flatMap((g) => g.items);
 const isActive = (path: string, href: string) => (href === "/admin" ? path === "/admin" : path.startsWith(href));
 
 export function AdminShell({ children }: { children: ReactNode }) {
-  // The legacy provider stays mounted so the not-yet-migrated pages (analytics, audit, customers, notifications, pricing, settings) keep working.
   return (
-    <LegacyUiProvider>
-      <UiProvider>
-        <ShellInner>{children}</ShellInner>
-      </UiProvider>
-    </LegacyUiProvider>
+    <UiProvider>
+      <ShellInner>{children}</ShellInner>
+    </UiProvider>
   );
 }
 
+type InstallEvt = Event & { prompt: () => Promise<void> };
+/** PWA install prompt. The shell mounts it for the whole session so the early `beforeinstallprompt` event is never missed. */
+const installStore = { evt: null as InstallEvt | null, installed: false, listeners: new Set<() => void>() };
+const emitInstall = () => installStore.listeners.forEach((l) => l());
+function subscribeInstall(cb: () => void) {
+  installStore.listeners.add(cb);
+  const onPrompt = (e: Event) => { e.preventDefault(); installStore.evt = e as InstallEvt; emitInstall(); };
+  const onInstalled = () => { installStore.installed = true; emitInstall(); };
+  window.addEventListener("beforeinstallprompt", onPrompt);
+  window.addEventListener("appinstalled", onInstalled);
+  return () => { installStore.listeners.delete(cb); window.removeEventListener("beforeinstallprompt", onPrompt); window.removeEventListener("appinstalled", onInstalled); };
+}
+export function useInstall() {
+  const evt = useSyncExternalStore(subscribeInstall, () => installStore.evt, () => null);
+  const standalone = useSyncExternalStore(subscribeInstall, () => installStore.installed || window.matchMedia("(display-mode: standalone)").matches, () => false);
+  return { canInstall: !!evt && !standalone, installed: standalone, install: async () => { const e = installStore.evt; installStore.evt = null; emitInstall(); await e?.prompt(); } };
+}
+
 function ShellInner({ children }: { children: ReactNode }) {
+  useInstall();
   const path = usePathname();
   const router = useRouter();
   const { data: me, error: meError, reload } = useApi<Me>("/api/admin/session", { interval: 20000 });

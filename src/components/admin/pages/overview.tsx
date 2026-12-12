@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
-import { presetRange } from "@/components/ui";
+import { presetRange } from "../ui";
 import { qs, useApi, useCan } from "@/lib/client";
 import { dateTime, inr, num, relTime } from "@/lib/format";
 import { AlertRow, JobBadge, KioskBadge, PaperGauge, PrinterBadge, type Row } from "../domain";
