@@ -115,9 +115,13 @@ export function PaymentSheet({
   const poll = useCallback(
     async (gateway: boolean) => {
       try {
-        const q = new URLSearchParams({ orderId: order.orderId, k: order.token });
+        // Token in a header, not the URL (URLs end up in logs and Referer).
+        const q = new URLSearchParams({ orderId: order.orderId });
         if (gateway) q.set("refresh", "1");
-        const res = await fetch(`/api/payments/status?${q.toString()}`, { cache: "no-store" });
+        const res = await fetch(`/api/payments/status?${q.toString()}`, {
+          cache: "no-store",
+          headers: { Authorization: `Bearer ${order.token}` },
+        });
         if (!res.ok) return null;
         const data = (await res.json()) as PayStatus;
         setStatus(data);

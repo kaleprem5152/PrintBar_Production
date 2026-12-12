@@ -29,27 +29,50 @@ const read = (p) => readFileSync(new URL(p, root), "utf8");
 const T0 = new Date("2026-12-12T10:00:00Z");
 const min = (n) => n * 60_000;
 
-function makeStore(rows, { raceOnce = false } = {}) {
+// In-memory store emulating the SQL contract. `transaction` snapshots and restores on throw (atomic unit).
+// Hooks: `beforeLock(id)` runs just before the locked read (a concurrent writer winning between snapshot and lock),
+// `listCandidates` can be overridden to return a STALE snapshot or to page.
+function makeStore(rows, { raceOnce = false, leaseHeld = false, failAuditFor = null } = {}) {
   const orders = new Map(rows.map((r) => [r.orderId, { pin: null, updatedAt: T0, ...r }]));
   const audits = [];
   const flagged = [];
+  const leaseCalls = [];
+  const hooks = { beforeLock: null, listCandidates: null };
   let raced = raceOnce;
   const store = {
     orders,
     audits,
     flagged,
-    async lock(id) { const r = orders.get(id); return r ? { ...r } : null; },
-    async cas(id, from, patch) {
+    hooks,
+    leaseCalls,
+    async lock(id) { if (hooks.beforeLock) await hooks.beforeLock(id); const r = orders.get(id); return r ? { ...r } : null; },
+    async cas(id, from, patch, guard) {
       const r = orders.get(id);
       if (raced) { raced = false; r.status = "cancelled"; } // another writer wins between lock and update
       if (!r || !from.includes(r.status)) return null;
+      if (guard && (r.updatedAt?.getTime() ?? null) !== (guard.updatedAt?.getTime() ?? null)) return null;
       Object.assign(r, patch);
       return { ...r };
     },
-    async audit(e) { audits.push(e); },
-    async listCandidates() { return [...orders.values()]; },
+    async audit(e) { if (failAuditFor === e.orderId) throw new Error("audit write failed"); audits.push(e); },
+    async listCandidates(now, policy, limit, exclude) {
+      if (hooks.listCandidates) return hooks.listCandidates(now, policy, limit, exclude);
+      return [...orders.values()].filter((r) => !exclude.includes(r.orderId)).slice(0, limit);
+    },
     async flagOpenAttempts(id, reason) { flagged.push([id, reason]); return 1; },
     async releasePin(id) { const r = orders.get(id); if (!r?.pin) return false; r.pin = null; r.pinHash = null; return true; },
+    async transaction(fn) {
+      const snap = new Map([...orders].map(([k, v]) => [k, { ...v }]));
+      const a = audits.length;
+      const f = flagged.length;
+      try { return await fn(store); } catch (e) {
+        orders.clear(); for (const [k, v] of snap) orders.set(k, v);
+        audits.length = a; flagged.length = f;
+        throw e;
+      }
+    },
+    async tryAcquireLease(now, ms) { leaseCalls.push(["acquire", ms]); return !leaseHeld; },
+    async releaseLease() { leaseCalls.push(["release"]); },
   };
   return store;
 }
@@ -61,7 +84,10 @@ test("table: every status is covered, terminal ones have no exits, mirrors of th
   // index list in schema.ts / payments-001 sql
   const sql = read("drizzle/manual/payments-001-active-pin-unique.sql");
   for (const s of ACTIVE_PIN_STATUSES) assert.ok(sql.includes(`'${s}'`), `index lacks ${s}`);
-  assert.equal(ACTIVE_PIN_STATUSES.length, 9);
+  // R13: `failed` releases its PIN (the sweeper releases it too), so it is not a PIN-holding status.
+  assert.equal(ACTIVE_PIN_STATUSES.length, 8);
+  assert.ok(!ACTIVE_PIN_STATUSES.includes("failed"));
+  assert.equal(holdsPin("failed"), false);
 });
 
 test("transitions: the gaps the audit found are closed", () => {
@@ -302,4 +328,66 @@ test("[source] file download is gated by order status", () => {
 
 test("[source] client ip uses the trusted-proxy aware helper", () => {
   assert.ok(read("src/lib/server/kiosk-identity.ts").includes("clientIpFromHeaders(req.headers)"));
+});
+
+// ── H5: payment / cleanup writers go through the audited, table-checked path ──
+
+test("settlementAudit: paid + PIN issued row shape, PIN never logged", async () => {
+  const { settlementAudit } = await import("../src/lib/server/order-state.ts");
+  const a = settlementAudit({ orderId: "O1", from: "payment_pending", source: "webhook", paymentId: "cf_1" });
+  assert.equal(a.to, "paid");
+  assert.equal(a.from, "payment_pending");
+  assert.equal(a.noop, false);
+  assert.equal(a.details.pinIssued, true);
+  assert.equal("pin" in a.details, false);
+  assert.ok(isValidTransition(a.from, a.to), "payable -> paid is in the table");
+});
+
+test("markPaymentFailed shape: only pending_payment/payment_pending move, audited once, paid is refused", async () => {
+  const s = makeStore([
+    { orderId: "A", status: "payment_pending" },
+    { orderId: "B", status: "paid", pin: "1234" },
+  ]);
+  const req = (orderId) => ({ orderId, to: "payment_failed", from: ["pending_payment", "payment_pending"], actor: "system:payment", reason: "payment_failed" });
+  const a = await runTransition(s, req("A"));
+  assert.equal(a.ok && !a.noop, true);
+  assert.equal(s.orders.get("A").status, "payment_failed");
+  assert.equal(s.audits.filter((e) => e.orderId === "A" && !e.noop).length, 1);
+  const b = await runTransition(s, req("B"));
+  assert.equal(b.ok, false);
+  assert.equal(s.orders.get("B").status, "paid");
+  assert.equal(s.orders.get("B").pin, "1234");
+  const again = await runTransition(s, req("A"));
+  assert.equal(again.ok && again.noop, true);
+});
+
+test("cleanup expireUnpaid shape: from-guard on the snapshot status, table-valid targets", async () => {
+  for (const [from, to] of [["created", "cancelled"], ["pending_payment", "cancelled"], ["payment_pending", "payment_failed"]]) {
+    assert.ok(isValidTransition(from, to), `${from} -> ${to}`);
+    const s = makeStore([{ orderId: "X", status: from }]);
+    const r = await runTransition(s, { orderId: "X", to, from: [from], actor: "system:cleanup", reason: "expired_unpaid", set: { failureReason: "expired_unpaid" } });
+    assert.equal(r.ok && !r.noop, true);
+    assert.equal(s.orders.get("X").failureReason, "expired_unpaid");
+  }
+  // status moved on since the snapshot (e.g. paid): refused, untouched
+  const s = makeStore([{ orderId: "Y", status: "paid", pin: "4321" }]);
+  const r = await runTransition(s, { orderId: "Y", to: "cancelled", from: ["pending_payment"], actor: "system:cleanup", reason: "expired_unpaid" });
+  assert.equal(r.ok, false);
+  assert.equal(s.orders.get("Y").status, "paid");
+});
+
+test("[source] settleOnce keeps its single guarded UPDATE and audits in the same transaction; writers routed", () => {
+  const o = read("src/lib/server/orders.ts");
+  const settle = o.slice(o.indexOf("async function settleOnce"), o.indexOf("export async function markPaymentFailed"));
+  assert.match(settle, /inArray\(orders\.status, \[\.\.\.PAYABLE_STATUSES\]\)/);
+  assert.match(settle, /settlementAudit\(/);
+  assert.ok(settle.indexOf("settlementAudit(") < settle.indexOf("insert(paymentTransactions)"), "audit sits inside the transitioned branch");
+  const failed = o.slice(o.indexOf("export async function markPaymentFailed"), o.indexOf("export async function findOrderByPin"));
+  assert.match(failed, /transitionOrder\(/);
+  assert.doesNotMatch(failed, /\.update\(orders\)/);
+  const c = read("src/lib/server/cleanup.ts");
+  const exp = c.slice(c.indexOf("async expireUnpaid"), c.indexOf("async markCleaned"));
+  assert.match(exp, /transitionOrder\(/);
+  assert.doesNotMatch(exp, /\.update\(orders\)/);
+  assert.match(o, /attempt_reserved/); // countRecentPinFailures counts crashed (stale) reservations
 });

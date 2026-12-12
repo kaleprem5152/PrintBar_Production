@@ -4,8 +4,8 @@ import { useMemo, useState } from "react";
 import { api, useApi, useCan } from "@/lib/client";
 import { dateTime, inr, relTime } from "@/lib/format";
 import { JobBadge, ModeText, PayBadge, RefundBadge, type Row } from "../domain";
-import { Badge, Button, Drawer, ErrorState, Field, Input, KV, Notice, Skeleton, useUi } from "../ui";
-import { toMs } from "../logic";
+import { Badge, Button, Drawer, ErrorState, Field, Input, KV, Notice, Select, Skeleton, Textarea, useUi } from "../ui";
+import { isManualReviewJob, toMs } from "../logic";
 
 type TimelineItem = { at: number; label: string; detail?: string; tone: "good" | "bad" | "warn" | "info" | "neutral"; kind: string };
 
@@ -48,7 +48,11 @@ export function JobDrawer({ id, onClose, onChanged }: { id: string | null; onClo
   const [reason, setReason] = useState("");
   const timeline = useMemo(() => (data ? buildTimeline(data) : []), [data]);
 
-  const act = async (action: string, extra: Row = {}): Promise<boolean> => {
+  const [resolution, setResolution] = useState<"" | "printed" | "not_printed">("");
+  const [note, setNote] = useState("");
+  const [resolveError, setResolveError] = useState<string | null>(null);
+
+  const act = async (action: string, extra: Row = {}, onError?: (m: string) => void): Promise<boolean> => {
     if (!id) return false;
     setBusy(action);
     try {
@@ -60,14 +64,19 @@ export function JobDrawer({ id, onClose, onChanged }: { id: string | null; onClo
       return true;
     } catch (e) {
       toast("error", (e as Error).message);
+      onError?.((e as Error).message);
       return false;
     } finally {
       setBusy(null);
     }
   };
 
-  const close = () => { setFindings(null); setRefundOpen(false); setReason(""); onClose(); };
+  const close = () => { setFindings(null); setRefundOpen(false); setReason(""); setResolution(""); setNote(""); setResolveError(null); onClose(); };
   const job = data?.job;
+  const inReview = isManualReviewJob(job);
+  const noteOk = note.trim().length >= 10;
+  // Server rule: "printed" is blocked while any non-failed refund exists. Mirrors it so the option is disabled up front.
+  const printedBlocked = ((data?.refunds ?? []) as Row[]).some((r) => !["failed", "REFUND_FAILED"].includes(String(r.status)));
   const total = job ? job.pages * job.copies : 0;
   const reasonOk = reason.trim().length >= 5;
 
@@ -105,7 +114,6 @@ export function JobDrawer({ id, onClose, onChanged }: { id: string | null; onClo
                 onClick={async () => { if (await confirm({ title: "Reconcile this job?", message: "Re-checks the job, print attempts and payment records for inconsistencies and applies safe fixes. Findings are shown afterwards.", confirmLabel: "Reconcile", tone: "primary" })) void act("reconcile"); }}>Reconcile records</Button>
               <Button variant="secondary" icon="undo" disabled={!data.refund.ok || !can("refunds.manage")}
                 onClick={() => { setAmount((data.refund.eligiblePaise / 100).toFixed(2)); setReason("Print failed: refund for unprinted pages"); setRefundOpen((o) => !o); }} aria-expanded={refundOpen}>Refund...</Button>
-              <Button variant="secondary" icon="retry" disabled>Retry print</Button>
             </div>
             <ul className="mt-2 space-y-1 text-xs text-slate-500">
               {!data.retry.ok && <li>Retry unavailable: {data.retry.reason}</li>}
@@ -115,6 +123,45 @@ export function JobDrawer({ id, onClose, onChanged }: { id: string | null; onClo
               {!can("refunds.manage") && <li>Your role cannot issue refunds (refunds.manage).</li>}
             </ul>
           </section>
+
+          {inReview && (
+            <section aria-label="Resolve manual review" className="space-y-3 rounded-lg border border-amber-200 bg-amber-50/50 p-4">
+              <h3 className="text-sm font-semibold text-slate-900">Resolve manual review</h3>
+              <p className="text-xs text-slate-600">The kiosk could not prove how many pages printed. Check the physical output, then record what happened. The job is never reprinted automatically.</p>
+              {!can("jobs.manage") ? <p className="text-xs text-slate-500">Your role cannot resolve manual reviews (jobs.manage).</p> : (
+                <>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <Field label="Outcome" hint={printedBlocked ? "Marking as printed is blocked because a refund exists or is in progress." : undefined}>
+                      <Select value={resolution} onChange={(e) => setResolution(e.target.value as "" | "printed" | "not_printed")}>
+                        <option value="">Choose an outcome</option>
+                        <option value="printed" disabled={printedBlocked}>It was printed (complete the order)</option>
+                        <option value="not_printed">It was not printed (fail the order)</option>
+                      </Select>
+                    </Field>
+                    <Field label="Note (audit trail, at least 10 characters)" error={note && !noteOk ? "At least 10 characters" : undefined}>
+                      <Textarea rows={2} value={note} onChange={(e) => setNote(e.target.value)} maxLength={300} />
+                    </Field>
+                  </div>
+                  {resolveError && <p role="alert" className="text-xs text-red-700">{resolveError}</p>}
+                  <Button variant="primary" icon="check" loading={busy === "resolve_review"} disabled={!resolution || !noteOk} onClick={async () => {
+                    if (!resolution) return;
+                    const printed = resolution === "printed";
+                    const ok = await confirm({
+                      title: printed ? "Mark this order as printed?" : "Mark this order as not printed?",
+                      message: printed
+                        ? <>The order becomes <b>Completed</b>. No refund will be offered for it. This cannot be undone from this console. Note: <i>{note.trim()}</i></>
+                        : <>The order becomes <b>Failed</b> and is eligible for a refund. It will not be reprinted automatically; issue the refund separately. Note: <i>{note.trim()}</i></>,
+                      confirmLabel: printed ? "Mark printed" : "Mark not printed",
+                      tone: "danger",
+                    });
+                    if (!ok) return;
+                    setResolveError(null);
+                    if (await act("resolve_review", { resolution, note: note.trim() }, setResolveError)) { setResolution(""); setNote(""); }
+                  }}>Resolve review</Button>
+                </>
+              )}
+            </section>
+          )}
 
           {refundOpen && data.refund.ok && (
             <section aria-label="Refund" className="space-y-3 rounded-lg border border-amber-200 bg-amber-50/50 p-4">

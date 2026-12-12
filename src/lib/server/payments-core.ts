@@ -112,6 +112,35 @@ export function verifyWebhookSignature(rawBody: string, timestamp: string, signa
   }
 }
 
+/**
+ * Order bearer token for GET /api/payments/status. Preferred: `Authorization: Bearer <token>` (or `x-order-token`),
+ * which stays out of access logs, browser history and Referer. The legacy `?k=` query form still works for one release.
+ */
+export function extractOrderToken(
+  headers: { get(name: string): string | null },
+  queryToken: string | null,
+): { token: string | null; via: "header" | "query" | "none" } {
+  const auth = headers.get("authorization") ?? "";
+  const m = /^Bearer\s+(\S+)$/i.exec(auth.trim());
+  if (m) return { token: m[1], via: "header" };
+  const x = (headers.get("x-order-token") ?? "").trim();
+  if (x) return { token: x, via: "header" };
+  if (queryToken) return { token: queryToken, via: "query" };
+  return { token: null, via: "none" };
+}
+
+/**
+ * The webhook secret, or "" when it cannot be read (missing / broken config). An empty secret makes
+ * processCashfreeWebhook answer the documented structured 503 instead of the route crashing with a bare 500.
+ */
+export function resolveWebhookSecret(read: () => string): string {
+  try {
+    return read() || "";
+  } catch {
+    return "";
+  }
+}
+
 /** Default replay window. Cashfree's docs state no tolerance, so this is our own conservative choice. */
 export const DEFAULT_WEBHOOK_TOLERANCE_SECONDS = 15 * 60;
 
@@ -186,7 +215,7 @@ export function backoffDelayMs(attempt: number, base: number, max: number, rando
 export async function cashfreeHttp<T>(
   cfg: Pick<CashfreeConfig, "clientId" | "clientSecret" | "baseUrl" | "apiVersion">,
   path: string,
-  options: { method: "GET" | "POST"; body?: unknown; idempotencyKey?: string },
+  options: { method: "GET" | "POST" | "PATCH"; body?: unknown; idempotencyKey?: string },
   deps: HttpDeps = {},
 ): Promise<{ ok: boolean; data: T; status: number; error?: string }> {
   if (!cfg.clientId || !cfg.clientSecret) {
@@ -526,9 +555,50 @@ export type GatewayOrderSnapshot = {
 export type SessionDecision =
   | { action: "reuse"; sessionId: string; expiresAt: string }
   | { action: "check_paid" } // gateway says PAID: settle through confirmAndSettleOrder, never create another order
-  | { action: "expired" }
+  /** `terminate`: the gateway order is still ACTIVE although PrintBar's payable window is over, so close it at the gateway. */
+  | { action: "expired"; terminate?: boolean }
   | { action: "amount_mismatch" }
   | { action: "unusable" };
+
+// ─── Payable window (privacy promise: unpaid documents are deleted within 30 minutes) ─────────
+
+/** An unpaid order may be paid for at most this long after orders.created_at. */
+export const PAYABLE_WINDOW_MS = 30 * 60_000;
+/** Length of one checkout session (the gateway order expiry used when the window allows it). */
+export const GATEWAY_SESSION_MS = 20 * 60_000;
+/**
+ * Below this much remaining window we refuse to open a gateway order (a customer cannot realistically pay).
+ * This is PrintBar policy, NOT a documented Cashfree minimum (the Create Order doc states none; unchecked in sandbox).
+ */
+export const MIN_GATEWAY_EXPIRY_MS = 2 * 60_000;
+
+const toMs = (d: Date | string | number | null | undefined): number => {
+  if (d == null) return NaN;
+  return d instanceof Date ? d.getTime() : typeof d === "number" ? d : Date.parse(d);
+};
+
+/**
+ * order_expiry_time for a NEW gateway order: min(now + 20 min, created_at + 30 min).
+ * Never in the past; `{ expired: true }` when less than MIN_GATEWAY_EXPIRY_MS of the window is left.
+ * Unknown created_at falls back to a plain 20-minute session.
+ */
+export function gatewayExpiryFor(
+  createdAt: Date | string | number | null | undefined,
+  nowMs: number,
+): { expired: false; expiresAt: Date } | { expired: true } {
+  const created = toMs(createdAt);
+  const sessionEnd = nowMs + GATEWAY_SESSION_MS;
+  if (!Number.isFinite(created)) return { expired: false, expiresAt: new Date(sessionEnd) };
+  const end = Math.min(sessionEnd, created + PAYABLE_WINDOW_MS);
+  if (end - nowMs < MIN_GATEWAY_EXPIRY_MS) return { expired: true };
+  return { expired: false, expiresAt: new Date(end) };
+}
+
+/** True once created_at + 30 min has passed (unknown created_at is never "past"). */
+export function isPastPayableWindow(createdAt: Date | string | number | null | undefined, nowMs: number): boolean {
+  const created = toMs(createdAt);
+  return Number.isFinite(created) && nowMs >= created + PAYABLE_WINDOW_MS;
+}
 
 /**
  * What to do with a gateway order that already exists for this internal order
@@ -539,7 +609,7 @@ export type SessionDecision =
  */
 export function decideSessionAction(
   g: GatewayOrderSnapshot,
-  order: { amount: number; amountPaise?: number | null },
+  order: { amount: number; amountPaise?: number | null; createdAt?: Date | string | null },
   nowMs: number,
 ): SessionDecision {
   const st = (g.orderStatus ?? "").toUpperCase();
@@ -549,6 +619,9 @@ export function decideSessionAction(
   if (g.orderAmount !== undefined && !amountMatches(g.orderAmount, order)) return { action: "amount_mismatch" };
   const exp = g.expiresAt ? Date.parse(g.expiresAt) : NaN;
   if (Number.isFinite(exp) && exp <= nowMs) return { action: "expired" };
+  // Gateway order still ACTIVE but PrintBar's 30-minute payable window is over (an order created long ago
+  // whose gateway session was opened late): never hand out the session, and ask the caller to terminate it.
+  if (isPastPayableWindow(order.createdAt, nowMs)) return { action: "expired", terminate: true };
   if (!g.sessionId) return { action: "unusable" };
   return { action: "reuse", sessionId: g.sessionId, expiresAt: g.expiresAt ?? "" };
 }
@@ -595,6 +668,84 @@ export function normaliseRefundStatus(s: unknown): NormalisedRefundStatus {
     default:
       return "PROCESSING";
   }
+}
+
+/**
+ * Refund vocabulary (refund_transactions.status and orders.refund_status):
+ *   REFUND_REQUESTED | REFUND_PROCESSING | REFUNDED | REFUND_FAILED | REFUND_REQUIRES_REVIEW
+ *   (orders.refund_status additionally: NOT_REQUIRED | PARTIALLY_REFUNDED).
+ * ACTIVE (in flight, blocks a second refund) MUST equal the WHERE list of the partial unique index
+ * rt_one_active_per_order_uidx (drizzle/0003_constraints_guarded.sql, src/db/schema.ts).
+ * "PENDING" / "SUCCESS" are legacy values written by pre-hotfix code: still read (treated as live / done) but
+ * NOT covered by that index.
+ */
+export const ACTIVE_REFUND_STATUSES = ["REFUND_REQUESTED", "REFUND_PROCESSING", "REFUND_REQUIRES_REVIEW"] as const;
+export const LEGACY_LIVE_REFUND_STATUSES = ["PENDING"] as const;
+/** Admin console ledger (refunds.status, lower case): in flight. Mirrors index refunds_one_active. */
+export const ADMIN_ACTIVE_REFUND_STATUSES = ["requested", "processing"] as const;
+
+export function isActiveRefundStatus(s: string): boolean {
+  return (ACTIVE_REFUND_STATUSES as readonly string[]).includes(s) || (LEGACY_LIVE_REFUND_STATUSES as readonly string[]).includes(s);
+}
+
+/**
+ * One active refund per order across BOTH ledgers. A live refund_transactions row of a DIFFERENT amount, or any in-flight
+ * admin `refunds` row, blocks a new payments-ledger refund (a same-amount live row is the idempotent retry case and is
+ * handled by the caller). Returns what blocks, or null.
+ */
+export function crossLedgerRefundBlock(
+  rtRows: Array<{ status: string; requestedAmount: number; cashfreeRefundId: string }>,
+  adminActiveRows: Array<{ refundRef: string }>,
+  amountRupees: number,
+): { ledger: "refund_transactions"; status: string; refundId: string } | { ledger: "admin_refunds"; status: "REFUND_PROCESSING"; refundId: string } | null {
+  const other = rtRows.find((r) => r.requestedAmount !== amountRupees && isActiveRefundStatus(r.status));
+  if (other) return { ledger: "refund_transactions", status: other.status, refundId: other.cashfreeRefundId };
+  if (adminActiveRows.length > 0) return { ledger: "admin_refunds", status: "REFUND_PROCESSING", refundId: adminActiveRows[0].refundRef };
+  return null;
+}
+
+/** What Cashfree actually collected, in paise: the verified paid amount, else the quoted amount_paise, else rupees * 100. */
+export function paidPaiseOf(order: { amount: number; amountPaise?: number | null; paidAmountPaise?: number | null }): number {
+  if (order.paidAmountPaise && order.paidAmountPaise > 0) return order.paidAmountPaise;
+  return expectedPaise(order);
+}
+
+/**
+ * Whole rupees that can ever be refunded for an order. refund_transactions.requested_amount is an integer of rupees
+ * and `orders.amount` is round(amount_paise / 100), which can exceed what was collected (10.50 -> 11), so the
+ * ceiling is floor(paid paise / 100): a refund can never exceed the payment.
+ */
+export function refundCeilingRupees(order: { amount: number; amountPaise?: number | null; paidAmountPaise?: number | null }): number {
+  return Math.floor(paidPaiseOf(order) / 100);
+}
+
+/** Everything refundable (in whole rupees) is back. */
+export function isFullyRefunded(totalRefundedRupees: number, order: { amount: number; amountPaise?: number | null; paidAmountPaise?: number | null }): boolean {
+  return totalRefundedRupees >= refundCeilingRupees(order);
+}
+
+/**
+ * Proration for a partly printed order, from the PAID amount in paise (never from orders.rate_applied, an integer of
+ * rupees that rounds a non-whole-rupee admin price). earned = round(paid * printed / expected), capped at paid;
+ * the refundable rupee figure is floored so it never exceeds the unearned paise.
+ */
+export function prorateRefundPaise(paidPaise: number, sheetsExpected: number, sheetsPrinted: number): {
+  earnedPaise: number;
+  refundablePaise: number;
+  refundableRupees: number;
+  earnedRupees: number;
+} {
+  const paid = Math.max(0, Math.round(paidPaise));
+  const expected = Math.max(1, Math.floor(sheetsExpected));
+  const printed = Math.max(0, Math.min(expected, Math.floor(sheetsPrinted)));
+  const earnedPaise = Math.min(paid, Math.round((paid * printed) / expected));
+  const refundablePaise = paid - earnedPaise;
+  return {
+    earnedPaise,
+    refundablePaise,
+    refundableRupees: Math.floor(refundablePaise / 100),
+    earnedRupees: Math.ceil(earnedPaise / 100),
+  };
 }
 
 const REFUND_DONE = new Set(["REFUNDED", "SUCCESS"]);

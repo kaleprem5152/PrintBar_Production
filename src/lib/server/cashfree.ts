@@ -9,6 +9,7 @@
  * dashboard + code change, not a drive-by):
  *   - Create Order:  https://www.cashfree.com/docs/api-reference/payments/latest/orders/create
  *       (order_id unique -> 409 order_already_exists; returns payment_session_id)
+ *   - Terminate:     https://www.cashfree.com/docs/api-reference/payments/latest/orders/terminate
  *   - Get Order:     https://www.cashfree.com/docs/api-reference/payments/latest/orders/get
  *       (order_status ACTIVE|PAID|EXPIRED|TERMINATION_REQUESTED|TERMINATED; returns payment_session_id)
  *   - Get Payments:  https://www.cashfree.com/docs/api-reference/payments/latest/payments/get-payments-for-order
@@ -94,9 +95,9 @@ export type CashfreeRefundResult = {
 
 async function cfRequest<T>(
   path: string,
-  options: { method: "GET" | "POST"; body?: unknown; idempotencyKey?: string }
+  options: { method: "GET" | "POST" | "PATCH"; body?: unknown; idempotencyKey?: string }
 ): Promise<{ ok: boolean; data: T; status: number; error?: string }> {
-  // 10s timeout; GETs are retried (2x, exponential backoff + jitter), POSTs never are.
+  // 10s timeout; GETs are retried (2x, exponential backoff + jitter), POST / PATCH never are.
   return cashfreeHttp<T>(getCashfreeConfig(), path, options);
 }
 
@@ -112,6 +113,11 @@ export async function createCashfreeOrder(params: {
   amount:          number;  // Rupees. Callers pass expectedPaise(order) / 100 so create and verify agree exactly.
   token?:          string;  // Session token for return URL
   customerPhone?:  string;  // Optional — Cashfree can pre-fill
+  /**
+   * order_expiry_time (see gatewayExpiryFor: min(now + 20 min, orders.created_at + 30 min)). Defaults to
+   * now + 20 min only for callers without a created_at.
+   */
+  expiresAt?:      Date;
 }) {
   const { env, appBaseUrl } = getCashfreeConfig();
   const isHttps = appBaseUrl.startsWith("https://");
@@ -138,9 +144,10 @@ export async function createCashfreeOrder(params: {
     order_id:       params.internalOrderId,
     order_amount:   params.amount,
     order_currency: "INR",
-    // Unpaid checkouts expire on Cashfree's side too, so the cleanup worker can
-    // see EXPIRED and delete the documents. (Cashfree enforces its own minimum; unchecked.)
-    order_expiry_time: new Date(Date.now() + 20 * 60_000).toISOString(),
+    // Unpaid checkouts expire on Cashfree's side too, so the cleanup worker can see EXPIRED and delete the
+    // documents. Doc: "Customers will not be able to make the payment beyond the time specified here"
+    // (ISO 8601; the doc states no minimum or maximum, so any Cashfree-side limit is unchecked until sandbox).
+    order_expiry_time: (params.expiresAt ?? new Date(Date.now() + 20 * 60_000)).toISOString(),
     customer_details: {
       customer_id:    params.internalOrderId,
       customer_phone: params.customerPhone ?? "9999999999",
@@ -179,6 +186,31 @@ export async function createCashfreeOrder(params: {
     expiresAt:   result.data.order_expiry_time ?? "",
     orderId:     params.internalOrderId,
   };
+}
+
+/**
+ * Terminate Order: PATCH /orders/{order_id} {"order_status":"TERMINATED"}.
+ * Doc (checked 2026-12): https://www.cashfree.com/docs/api-reference/payments/latest/orders/terminate
+ * The doc says termination is asynchronous (TERMINATION_REQUESTED -> TERMINATED) and that an order with a payment
+ * that moved to success "might not get terminated", so the response order_status must be checked. The doc page is the
+ * "latest" API version (default x-api-version 2026-01-01); this client pins 2023-08-01, and whether that version
+ * serves the same PATCH is NOT verified (BLOCKED_EXTERNAL: sandbox).
+ * Best effort: never throws, because it runs on a customer request that must still answer "expired".
+ * Only call it for an order that is unpaid locally.
+ */
+export async function terminateCashfreeOrder(orderId: string): Promise<{ requested: boolean; orderStatus?: string; error?: string }> {
+  try {
+    const result = await cfRequest<{ order_status?: string; message?: string }>(`/orders/${encodeURIComponent(orderId)}`, {
+      method: "PATCH",
+      body: { order_status: "TERMINATED" },
+      idempotencyKey: uuidFromKey(`terminate_${orderId}`),
+    });
+    if (!result.ok) return { requested: false, error: `HTTP ${result.status}` };
+    const st = (result.data.order_status ?? "").toUpperCase();
+    return { requested: st === "TERMINATED" || st === "TERMINATION_REQUESTED", orderStatus: st };
+  } catch (err) {
+    return { requested: false, error: (err as Error).name };
+  }
 }
 
 /**

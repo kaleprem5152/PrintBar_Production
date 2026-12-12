@@ -4,10 +4,12 @@ import { useMemo, useState } from "react";
 import { api, useApi, useCan } from "@/lib/client";
 import { dateTime, relTime } from "@/lib/format";
 import { KioskBadge, PrinterBadge, type Row } from "../domain";
-import { classifyFreshness, extractThermal } from "../logic";
-import { Badge, Button, Card, DataTable, EmptyState, ErrorState, Field, Freshness, Input, KV, Modal, Notice, PageHeader, Skeleton, StaleBanner, Tabs, Toggle, UpdatedAt, useNow, useUi, type Col } from "../ui";
+import { buildFanOverrideBody, classifyFreshness, extractThermal, FAN_OVERRIDE_MINUTES } from "../logic";
+import { Badge, Button, Card, DataTable, EmptyState, ErrorState, Field, Freshness, Input, KV, Modal, Notice, PageHeader, Select, Skeleton, StaleBanner, Tabs, Toggle, UpdatedAt, useNow, useUi, type Col } from "../ui";
 
 const UNAVAILABLE = <span className="text-slate-400">Unavailable</span>;
+/** Thermal reports ride the heartbeat; older than this (about 3 missed beats) is shown as stale, using the report's own telemetryAt. */
+const THERMAL_STALE_MS = 90_000;
 
 export default function Kiosks() {
   const can = useCan();
@@ -29,7 +31,18 @@ export default function Kiosks() {
     { key: "hb", header: "Last heartbeat", render: (k) => <Freshness at={k.lastHeartbeat} nowMs={now} serverOnline={k.online} /> },
     { key: "ver", header: "Agent version", render: (k) => (k.softwareVersion ? `v${k.softwareVersion}` : UNAVAILABLE) },
     { key: "temp", header: "CPU temp", render: (k) => (k.piTempC == null ? UNAVAILABLE : <span className="tabular">{k.piTempC}°C</span>) },
-    { key: "fan", header: "Fan / cooling", hideBelow: "lg", render: (k) => (extractThermal(k)?.fanState ?? UNAVAILABLE) },
+    { key: "fan", header: "Fan / cooling", hideBelow: "lg", render: (k) => {
+      const t = extractThermal(k);
+      if (!t || t.fanState === null) return UNAVAILABLE;
+      const stale = classifyFreshness(t.telemetryAt, now, THERMAL_STALE_MS).state !== "current";
+      return (
+        <span className={stale ? "text-slate-400" : undefined}>
+          {t.fanState}{t.controlMode === "override" ? " (override)" : ""}
+          {t.fault ? <Badge tone="bad">Fault</Badge> : null}
+          {stale ? <span className="ml-1 text-xs">stale</span> : null}
+        </span>
+      );
+    } },
     { key: "printers", header: "Printers", hideBelow: "lg", render: (k) => <div className="flex flex-wrap gap-1">{(k.printers as Row[]).map((p) => <PrinterBadge key={p.id} s={p.live} />)}</div> },
     { key: "alerts", header: "Open alerts", render: (k) => (can("overview.view") ? (alertsByKiosk[k.id] ? <Badge tone="bad">{alertsByKiosk[k.id]}</Badge> : "None") : UNAVAILABLE) },
     { key: "cmd", header: "Queued commands", hideBelow: "xl", render: (k) => (k.pendingCommands ? <Badge tone="warn">{k.pendingCommands}</Badge> : "None") },
@@ -44,7 +57,7 @@ export default function Kiosks() {
           <DataTable caption="Kiosks" rows={data?.kiosks} cols={cols} rowKey={(k) => k.id} onRowClick={(k) => setOpenId(k.id)} rowLabel={(k) => `Manage kiosk ${k.name}`} empty={<EmptyState icon="kiosk" title="No kiosks registered" hint="Kiosks appear once a device is paired and its agent sends a heartbeat." />} />
         )}
       </Card>
-      <KioskDetail id={openId} onClose={() => setOpenId(null)} onChanged={reload} />
+      <KioskDetail id={openId} listRow={openId ? (data?.kiosks as Row[] | undefined)?.find((x) => x.id === openId) : undefined} onClose={() => setOpenId(null)} onChanged={reload} />
     </div>
   );
 }
@@ -52,7 +65,7 @@ export default function Kiosks() {
 type Tab = "health" | "controls" | "logs" | "connectivity";
 type Code = { deviceId: string; code: string; expiresAt: string; message: string };
 
-function KioskDetail({ id, onClose, onChanged }: { id: string | null; onClose: () => void; onChanged: () => void }) {
+function KioskDetail({ id, listRow, onClose, onChanged }: { id: string | null; listRow?: Row; onClose: () => void; onChanged: () => void }) {
   const { data, error, reload } = useApi<Row>(id ? `/api/admin/kiosks/${id}` : null, { interval: id ? 10000 : undefined });
   const [tab, setTab] = useState<Tab>("health");
   const [busy, setBusy] = useState<string | null>(null);
@@ -61,8 +74,12 @@ function KioskDetail({ id, onClose, onChanged }: { id: string | null; onClose: (
   const { toast, confirm } = useUi();
   const can = useCan();
   const k = data?.kiosk;
-  const thermal = extractThermal(k);
   const now = useNow();
+  // GET /api/admin/kiosks/[id] returns kiosk.thermal (same shape as the list endpoint); the list row is only a fallback while it loads.
+  const thermal = extractThermal(k) ?? extractThermal(listRow);
+  const thermalFresh = thermal ? classifyFreshness(thermal.telemetryAt, now, THERMAL_STALE_MS) : null;
+  const [fanForm, setFanForm] = useState<{ state: "on" | "off"; minutes: number } | null>(null);
+  const queuedFan = ((data?.commands ?? []) as Row[]).filter((c) => c.status === "queued" && (c.command === "fan_override" || c.command === "fan_auto"));
 
   const done = async (r: Row) => { toast("success", r.message); await reload(); onChanged(); };
   const patch = async (body: Row, key: string) => {
@@ -73,6 +90,34 @@ function KioskDetail({ id, onClose, onChanged }: { id: string | null; onClose: (
     if (!(await confirm({ title: opts.title, message: opts.message, confirmLabel: "Send command", tone: opts.danger ? "danger" : "primary" }))) return;
     setBusy(command);
     try { await done(await api<Row>(`/api/admin/kiosks/${id}`, { method: "POST", body: { command, confirm: needsServerConfirm } })); } catch (e) { toast("error", (e as Error).message); } finally { setBusy(null); }
+  };
+  const fanOverride = async () => {
+    if (!fanForm) return;
+    const body = buildFanOverrideBody(fanForm.state, fanForm.minutes);
+    if (!body) { toast("error", "Choose On or Off and a duration of 1 to 30 minutes."); return; }
+    const off = body.state === "off";
+    const ok = await confirm({
+      title: off ? `Force the fan OFF for ${fanForm.minutes} min?` : `Force the fan ON for ${fanForm.minutes} min?`,
+      message: (
+        <div className="space-y-2">
+          <p>The override expires automatically after {fanForm.minutes} minute{fanForm.minutes > 1 ? "s" : ""}; it is never permanent.</p>
+          <p>The fan returns to ON automatically if a print job is active or the CPU reaches 65°C, even before the override ends.</p>
+          <p>The command is delivered when the kiosk agent next polls, not instantly.</p>
+          {off && <p className="font-medium text-red-700">Turning the fan off can let the Raspberry Pi heat up. Confirm only if you are sure.</p>}
+        </div>
+      ),
+      confirmLabel: off ? "Turn fan off" : "Turn fan on",
+      tone: off ? "danger" : "primary",
+      requireText: off ? "off" : undefined,
+    });
+    if (!ok) return;
+    setBusy("fan_override");
+    try { await done(await api<Row>(`/api/admin/kiosks/${id}`, { method: "POST", body })); setFanForm(null); } catch (e) { toast("error", (e as Error).message); } finally { setBusy(null); }
+  };
+  const fanAuto = async () => {
+    if (!(await confirm({ title: "Return the fan to automatic control?", message: "Cancels any manual override. The agent controls the fan from CPU temperature again. Delivered on the agent's next poll.", confirmLabel: "Return to automatic", tone: "primary" }))) return;
+    setBusy("fan_auto");
+    try { await done(await api<Row>(`/api/admin/kiosks/${id}`, { method: "POST", body: { command: "fan_auto" } })); } catch (e) { toast("error", (e as Error).message); } finally { setBusy(null); }
   };
   const credential = async (kind: "pair" | "rotate" | "revoke") => {
     const meta = {
@@ -120,18 +165,23 @@ function KioskDetail({ id, onClose, onChanged }: { id: string | null; onClose: (
                 <section aria-label="Thermal and cooling">
                   <h3 className="mb-2 text-sm font-semibold text-slate-900">Thermal and cooling</h3>
                   {thermal ? (
+                    <div className="space-y-3">
+                    {thermal.fault && <Notice tone="bad" title="Cooling fault reported">{thermal.fault}</Notice>}
+                    {thermalFresh?.state !== "current" && <Notice tone="warn" title={thermalFresh?.state === "stale" ? "Thermal telemetry is stale" : "Thermal telemetry has no timestamp"}>{thermalFresh?.state === "stale" ? `Last thermal report was ${relTime(thermal.telemetryAt)}. ` : ""}Values below are last known and may not reflect the current fan or temperature.</Notice>}
                     <dl className="grid grid-cols-2 gap-x-4 gap-y-3 rounded-lg border border-slate-200 p-3 md:grid-cols-3">
                       <KV label="CPU temperature">{thermal.cpuTempC != null ? `${thermal.cpuTempC}°C` : UNAVAILABLE}</KV>
                       <KV label="Fan state">{thermal.fanState ?? UNAVAILABLE}</KV>
-                      <KV label="Control mode">{thermal.controlMode ?? UNAVAILABLE}</KV>
+                      <KV label="Control mode">{thermal.controlMode === "override" ? <Badge tone="warn">Override (manual)</Badge> : thermal.controlMode ?? UNAVAILABLE}</KV>
                       <KV label="Last transition">{thermal.lastTransitionAt ? `${dateTime(thermal.lastTransitionAt)}${thermal.lastTransitionReason ? `: ${thermal.lastTransitionReason}` : ""}` : UNAVAILABLE}</KV>
-                      <KV label="Active job">{thermal.activeJob ?? "None reported"}</KV>
+                      <KV label="Print job active">{thermal.activeJob === true ? "Yes" : thermal.activeJob === false ? "No" : thermal.activeJob ?? UNAVAILABLE}</KV>
                       <KV label="Cooling fault">{thermal.fault ?? "None reported"}</KV>
                       <KV label="Thermal telemetry time">{thermal.telemetryAt ? `${dateTime(thermal.telemetryAt)} (${relTime(thermal.telemetryAt)})` : UNAVAILABLE}</KV>
                     </dl>
+                    <p className="text-xs text-slate-500">Fan override and return-to-automatic are on the Controls tab.</p>
+                    </div>
                   ) : (
                     <Notice tone="neutral" title="Fan and cooling telemetry unavailable">
-                      The backend does not store or return the heartbeat <code>thermal</code> block yet, so fan state, control mode, last transition, cooling faults and thermal telemetry time cannot be shown. Only the CPU temperature above is reported.
+                      This kiosk has not sent a valid thermal report yet (older agent, or none accepted). Fan state, control mode, last transition and cooling faults are shown once it does. Only the CPU temperature above is reported.
                     </Notice>
                   )}
                 </section>
@@ -164,6 +214,29 @@ function KioskDetail({ id, onClose, onChanged }: { id: string | null; onClose: (
                     onChange={async (v) => { if (!(await confirm({ title: v ? "Pause printing on this kiosk?" : "Resume printing on this kiosk?", confirmLabel: v ? "Pause" : "Resume", tone: v ? "danger" : "primary" }))) return; void patch({ printingPaused: v }, "printingPaused"); }} />
                   {(!can("kiosks.configure") || !can("kiosks.control")) && <p className="mt-2 text-xs text-slate-500">Some switches are disabled because your role lacks {!can("kiosks.configure") && "kiosks.configure"}{!can("kiosks.configure") && !can("kiosks.control") && " and "}{!can("kiosks.control") && "kiosks.control"}.</p>}
                 </Card>
+
+                <section aria-label="Fan control">
+                  <h3 className="mb-2 text-sm font-semibold text-slate-900">Fan control</h3>
+                  <div className="space-y-3 rounded-lg border border-slate-200 p-3 text-[13px]">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-slate-600">Control mode:</span>
+                      {thermal?.controlMode === "override" ? <Badge tone="warn">Override (manual)</Badge> : thermal?.controlMode ? <Badge tone="good">{thermal.controlMode === "auto" ? "Automatic" : thermal.controlMode}</Badge> : UNAVAILABLE}
+                      <span className="text-slate-600">Fan:</span><span>{thermal?.fanState ?? UNAVAILABLE}</span>
+                      {thermalFresh && thermalFresh.state !== "current" && <span className="text-xs text-amber-800">last known, not current</span>}
+                    </div>
+                    <p className="text-xs text-slate-600">Last transition: {thermal?.lastTransitionAt ? `${dateTime(thermal.lastTransitionAt)}${thermal.lastTransitionReason ? `, ${thermal.lastTransitionReason}` : ""}` : "none reported"}</p>
+                    {queuedFan.length > 0 && <Notice tone="warn" title="Fan command queued">{queuedFan.map((c) => String(c.command).replace(/_/g, " ")).join(", ")} waiting for the agent&apos;s next poll. The control mode above updates after the agent applies it and reports back.</Notice>}
+                    {!can("kiosks.control") ? <p className="text-xs text-slate-500">Fan control requires the kiosks.control permission (Super Admin or Ops Admin).</p> : (
+                      <>
+                        <div className="flex flex-wrap gap-2">
+                          <Button icon="cpu" disabled={busy === "fan_override"} onClick={() => setFanForm({ state: "on", minutes: 5 })}>Override fan</Button>
+                          <Button disabled={busy === "fan_auto"} loading={busy === "fan_auto"} onClick={() => void fanAuto()}>Return to automatic</Button>
+                        </div>
+                        <p className="text-xs text-slate-500">Overrides are time-limited and expire on their own. The fan returns to ON by itself if a job is active or the CPU reaches 65°C. Commands are delivered on the agent&apos;s next poll, not instantly.</p>
+                      </>
+                    )}
+                  </div>
+                </section>
 
                 <section aria-label="Remote commands">
                   <h3 className="mb-2 text-sm font-semibold text-slate-900">Remote commands</h3>
@@ -220,6 +293,17 @@ function KioskDetail({ id, onClose, onChanged }: { id: string | null; onClose: (
                 </ul>
               )
             )}
+          </div>
+        )}
+      </Modal>
+
+      <Modal open={!!fanForm && !!id} onClose={() => setFanForm(null)} title="Override fan" size="sm"
+        footer={<><Button onClick={() => setFanForm(null)}>Cancel</Button><Button variant={fanForm?.state === "off" ? "danger" : "primary"} loading={busy === "fan_override"} onClick={() => void fanOverride()}>Continue</Button></>}>
+        {fanForm && (
+          <div className="space-y-3">
+            <Field label="Fan state"><Select value={fanForm.state} onChange={(e) => setFanForm({ ...fanForm, state: e.target.value === "off" ? "off" : "on" })}><option value="on">On</option><option value="off">Off (needs confirmation)</option></Select></Field>
+            <Field label="Duration"><Select value={fanForm.minutes} onChange={(e) => setFanForm({ ...fanForm, minutes: Number(e.target.value) })}>{FAN_OVERRIDE_MINUTES.map((m) => <option key={m} value={m}>{m} minute{m > 1 ? "s" : ""}</option>)}</Select></Field>
+            <p className="text-xs text-slate-500">You will be asked to confirm. The override expires automatically and never becomes permanent.</p>
           </div>
         )}
       </Modal>

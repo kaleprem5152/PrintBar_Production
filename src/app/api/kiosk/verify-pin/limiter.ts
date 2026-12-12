@@ -66,6 +66,28 @@ export function deviceLockRemainingSec(failures: number, lastFailureMs: number, 
 }
 
 /**
+ * A client IP shared by several kiosks (one NAT) must not let one terminal lock the others, so the per-IP bound is a
+ * looser SECONDARY limit (4x the free failures); the binding lock is per authenticated device id.
+ */
+export const IP_FREE_FAILURES = DEVICE_FREE_FAILURES * 4;
+
+/**
+ * Remaining lock (seconds) from the counted attempts of this device and of this client IP. A "counted attempt" is a
+ * wrong PIN OR a reserved-but-unfinished attempt: the slot is taken BEFORE the PIN lookup (see route.ts), so a burst of
+ * parallel guesses sees its own in-flight siblings.
+ */
+export function reservationLockSec(
+  device: { n: number; lastMs: number | null },
+  ip: { n: number; lastMs: number | null } | null,
+  now: number,
+): number {
+  const dev = device.lastMs != null ? deviceLockRemainingSec(device.n, device.lastMs, now) : 0;
+  const byIp =
+    ip && ip.lastMs != null && ip.n >= IP_FREE_FAILURES ? deviceLockRemainingSec(ip.n - IP_FREE_FAILURES + DEVICE_FREE_FAILURES, ip.lastMs, now) : 0;
+  return Math.max(dev, byIp);
+}
+
+/**
  * Lost-response recovery: if the kiosk's request was accepted but the answer never arrived, the
  * retry must see the same order instead of "invalid PIN". Allowed only for the SAME device and only
  * shortly after acceptance.

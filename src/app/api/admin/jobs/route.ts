@@ -24,6 +24,9 @@ export const GET = route("jobs.view", async ({ req }) => {
   }
   const status = sp.get("status");
   if (status) conds.push(eq(printJobs.status, status));
+  // Manual-review orders are mirrored as status 'failed' with errorCode 'manual_review' (see orders.ts mirror).
+  const manualReview = sp.get("manualReview") === "1";
+  if (manualReview) conds.push(eq(printJobs.status, "failed"), eq(printJobs.errorCode, "manual_review"));
   const payment = sp.get("payment");
   if (payment) conds.push(eq(printJobs.paymentStatus, payment));
   const mode = sp.get("mode");
@@ -42,6 +45,11 @@ export const GET = route("jobs.view", async ({ req }) => {
   const rows = await db.select().from(printJobs).where(where).orderBy(order, desc(printJobs.id)).limit(size).offset(offset);
   const [{ total }] = await db.select({ total: count() }).from(printJobs).where(where);
   const counts = await db.select({ status: printJobs.status, n: count() }).from(printJobs).groupBy(printJobs.status);
+  const [{ manualN }] = await db
+    .select({ manualN: count() })
+    .from(printJobs)
+    .where(and(eq(printJobs.status, "failed"), eq(printJobs.errorCode, "manual_review")));
   void sql;
-  return { rows, total, page, size, statusCounts: Object.fromEntries(counts.map((c) => [c.status, c.n])) };
+  // `manual_review` is an additive, overlapping count (these jobs are also counted under `failed`).
+  return { rows, total, page, size, statusCounts: { ...Object.fromEntries(counts.map((c) => [c.status, c.n])), manual_review: manualN } };
 });

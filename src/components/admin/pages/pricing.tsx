@@ -91,8 +91,8 @@ function Editor({ data, reload }: { data: Row; reload: () => void }) {
   };
 
   const diff: [string, string, string][] = next ? [
-    ["B&W per page", inr(active.bwPaise), inr(next.bwPaise)],
-    ["Colour per page", inr(active.colorPaise), inr(next.colorPaise)],
+    ["B&W per sheet", inr(active.bwPaise), inr(next.bwPaise)],
+    ["Colour per sheet", inr(active.colorPaise), inr(next.colorPaise)],
     ["Double-sided discount", `${active.duplexDiscountPct}%`, `${next.duplexDiscountPct}%`],
     ["Minimum transaction", inr(active.minTxnPaise), inr(next.minTxnPaise)],
     ["Pages per sheet", active.config.pagesPerSheet.join(", "), next.config.pagesPerSheet.join(", ")],
@@ -106,11 +106,11 @@ function Editor({ data, reload }: { data: Row; reload: () => void }) {
     <>
       <div className="grid gap-4 lg:grid-cols-[1.3fr_1fr]">
         <div className="space-y-4">
-          <Card title="Per-page pricing">
+          <Card title="Per-sheet pricing" subtitle="Billed per physical sheet of paper (9 pages double-sided = 5 sheets)">
             <div className="grid gap-4 sm:grid-cols-2">
-              <Field label="B&W price per page (rupees)" error={errors.bw}><Input type="number" inputMode="decimal" step="0.25" min="0.01" value={form.bw} disabled={readonly} onChange={(e) => set("bw", e.target.value)} aria-invalid={!!errors.bw} /></Field>
-              <Field label="Colour price per page (rupees)" error={errors.color}><Input type="number" inputMode="decimal" step="0.25" min="0.01" value={form.color} disabled={readonly} onChange={(e) => set("color", e.target.value)} aria-invalid={!!errors.color} /></Field>
-              <Field label="Double-sided discount (%)" hint="Applied per page when double-sided is chosen" error={errors.duplex}><Input type="number" inputMode="numeric" min="0" max="90" value={form.duplex} disabled={readonly} onChange={(e) => set("duplex", e.target.value)} aria-invalid={!!errors.duplex} /></Field>
+              <Field label="B&W price per sheet (rupees)" error={errors.bw}><Input type="number" inputMode="decimal" step="0.25" min="0.01" value={form.bw} disabled={readonly} onChange={(e) => set("bw", e.target.value)} aria-invalid={!!errors.bw} /></Field>
+              <Field label="Colour price per sheet (rupees)" error={errors.color}><Input type="number" inputMode="decimal" step="0.25" min="0.01" value={form.color} disabled={readonly} onChange={(e) => set("color", e.target.value)} aria-invalid={!!errors.color} /></Field>
+              <Field label="Double-sided discount (%)" hint="Reduces the per-sheet rate when double-sided is chosen" error={errors.duplex}><Input type="number" inputMode="numeric" min="0" max="90" value={form.duplex} disabled={readonly} onChange={(e) => set("duplex", e.target.value)} aria-invalid={!!errors.duplex} /></Field>
               <Field label="Minimum transaction (rupees)" hint="0 means no minimum" error={errors.min}><Input type="number" inputMode="decimal" min="0" step="0.5" value={form.min} disabled={readonly} onChange={(e) => set("min", e.target.value)} aria-invalid={!!errors.min} /></Field>
             </div>
           </Card>
@@ -160,7 +160,7 @@ function Editor({ data, reload }: { data: Row; reload: () => void }) {
             <div className="mt-4 grid grid-cols-2 gap-3 text-[13px]">
               <div className="rounded-md border border-slate-200 p-3">
                 <p className="text-xs text-slate-500">Live price</p>
-                {qOld.valid ? <><p className="mt-1 text-xl font-semibold tabular">{inr(qOld.totalPaise)}</p><p className="text-xs text-slate-500">{qOld.printedPages} pages at {inr(qOld.perPagePaise)}, {qOld.sheets} sheets{qOld.minApplied ? ", minimum applied" : ""}</p></> : <p className="mt-1 text-xs text-slate-600">{qOld.errors.join(". ")}</p>}
+                {qOld.valid ? <><p className="mt-1 text-xl font-semibold tabular">{inr(qOld.totalPaise)}</p><p className="text-xs text-slate-500">{qOld.sheets} sheets at {inr(qOld.perPagePaise)} per sheet ({qOld.printedPages} pages){qOld.minApplied ? ", minimum applied" : ""}</p></> : <p className="mt-1 text-xs text-slate-600">{qOld.errors.join(". ")}</p>}
               </div>
               <div className={cx("rounded-md border p-3", dirty ? "border-blue-200 bg-blue-50" : "border-slate-200")}>
                 <p className="text-xs text-slate-500">{dirty ? "With your changes" : "No changes yet"}</p>

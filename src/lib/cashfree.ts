@@ -1,4 +1,4 @@
-import { resolveCashfreeConfig } from "@/lib/server/payments-core";
+import { normaliseRefundStatus, resolveCashfreeConfig, uuidFromKey } from "@/lib/server/payments-core";
 
 /**
  * Cashfree Payments (PG v2023-08-01) server-side client (admin refund engine).
@@ -9,12 +9,13 @@ import { resolveCashfreeConfig } from "@/lib/server/payments-core";
  * All reading goes through resolveCashfreeConfig (src/lib/server/payments-core.ts).
  */
 export class GatewayError extends Error {
-  constructor(
-    public status: number,
-    message: string,
-    public retryable = false,
-  ) {
+  status: number;
+  retryable: boolean;
+  // No TS parameter properties: this module is imported by tests under node's type-stripping mode.
+  constructor(status: number, message: string, retryable = false) {
     super(message);
+    this.status = status;
+    this.retryable = retryable;
   }
 }
 
@@ -60,7 +61,8 @@ export type CfRefund = { cf_refund_id?: string | number; refund_id: string; refu
 export const cfCreateRefund = (p: { orderId: string; refundId: string; amountPaise: number; note: string }) =>
   cf<CfRefund>(`/orders/${encodeURIComponent(p.orderId)}/refunds`, {
     method: "POST",
-    headers: { "x-idempotency-key": p.refundId },
+    // Cashfree documents x-idempotency-key as a UUID (same derivation as the payments ledger client).
+    headers: { "x-idempotency-key": uuidFromKey(p.refundId) },
     body: JSON.stringify({
       refund_amount: p.amountPaise / 100,
       refund_id: p.refundId,
@@ -75,15 +77,19 @@ export const cfGetRefund = (orderId: string, refundId: string) =>
 export type CfPayment = { cf_payment_id: string | number; payment_status: string; payment_amount: number; payment_method?: Record<string, unknown> };
 export const cfGetOrderPayments = (orderId: string) => cf<CfPayment[]>(`/orders/${encodeURIComponent(orderId)}/payments`);
 
-/** Map Cashfree refund status → internal status. Success only on explicit SUCCESS. */
+/**
+ * Map Cashfree refund status → admin-ledger status, through the SAME normaliser the webhook / refund_transactions
+ * path uses (normaliseRefundStatus): SUCCESS = success; FAILED / CANCELLED / REJECTED = failed;
+ * PENDING / PENDING_APPROVAL / ONHOLD / unknown = still processing. (REJECTED used to fall through to "processing"
+ * here while the webhook treated it as failed, so the two ledgers disagreed on the same refund.)
+ */
 export function mapRefundStatus(s: string | undefined): "processing" | "success" | "failed" {
-  switch ((s ?? "").toUpperCase()) {
+  switch (normaliseRefundStatus(s)) {
     case "SUCCESS":
       return "success";
-    case "CANCELLED":
     case "FAILED":
       return "failed";
     default:
-      return "processing"; // PENDING, ONHOLD, unknown
+      return "processing";
   }
 }

@@ -26,6 +26,7 @@ import {
   findCashfreeOrder,
   isCashfreeConfigured,
   isUpiDirectEnabled,
+  terminateCashfreeOrder,
 } from "@/lib/server/cashfree";
 import { confirmAndSettleOrder } from "@/lib/server/reconciliation";
 import { canMarkPaid } from "@/lib/server/security";
@@ -34,6 +35,7 @@ import {
   decideSessionAction,
   derivePaymentUiState,
   expectedPaise,
+  gatewayExpiryFor,
   isSimulationEnabled,
   type GatewayOrderSnapshot,
 } from "@/lib/server/payments-core";
@@ -69,6 +71,10 @@ export async function POST(req: Request) {
     const { eq } = await import("drizzle-orm");
     const { DEVICE_ID, KIOSK_ID } = await import("@/lib/config");
 
+    // KNOWN LIMIT (single-kiosk assumption): readiness is checked against the configured DEVICE_ID / KIOSK_ID, not the
+    // device that will print this order. orders.device_id is only bound when the PIN is accepted at a kiosk (verify-pin),
+    // so at payment time the order has NO target device; with several kiosks this would have to check the
+    // fleet (any ready kiosk), which needs a product decision. Use the order's device when it is already set.
     // Do not take money for a kiosk that cannot print: kiosk maintenance / printing paused,
     // or every printer paused (admin console flags).
     const [kiosk] = await db.select().from(kiosks).where(eq(kiosks.id, KIOSK_ID)).limit(1);
@@ -83,7 +89,7 @@ export async function POST(req: Request) {
       return Response.json({ error: "Printing is paused on this kiosk. Payment cannot be accepted at this time." }, { status: 503 });
     }
 
-    const [dev] = await db.select().from(devices).where(eq(devices.id, DEVICE_ID)).limit(1);
+    const [dev] = await db.select().from(devices).where(eq(devices.id, order.deviceId ?? DEVICE_ID)).limit(1);
     if (dev) {
       if (dev.maintenanceMode) {
         return Response.json(
@@ -182,8 +188,17 @@ export async function POST(req: Request) {
 
     // 2) No: create it. A duplicate (409) or a timeout means it may already exist, so ask the gateway.
     if (!existing) {
+      // Gateway expiry = min(now + 20 min, created_at + 30 min): an order created long ago must not stay payable
+      // beyond the 30-minute unpaid-document deletion rule. Too little window left -> no gateway order at all.
+      const win = gatewayExpiryFor(order.createdAt, Date.now());
+      if (win.expired) {
+        return Response.json(
+          { error: "This payment session has expired. Nothing was charged. Go back and place the order again.", state: "expired" },
+          { status: 410 },
+        );
+      }
       try {
-        const cfOrder = await createCashfreeOrder({ internalOrderId: order.orderId, amount: amountRupees, token: order.token });
+        const cfOrder = await createCashfreeOrder({ internalOrderId: order.orderId, amount: amountRupees, token: order.token, expiresAt: win.expiresAt });
         await updateOrderPaymentState({ orderId: order.orderId, cashfreeOrderId: cfOrder.cfOrderId, status: "pending_payment" });
         await logAuditEvent({
           eventType: "payment_initiated",
@@ -238,6 +253,15 @@ export async function POST(req: Request) {
         );
       }
       case "expired":
+        if (decision.terminate) {
+          // Window over but the gateway order is still ACTIVE: close it (best effort, audited).
+          const t = await terminateCashfreeOrder(order.orderId);
+          await logAuditEvent({
+            eventType: "payment_failed",
+            orderId: order.orderId,
+            details: { reason: "payable_window_elapsed", terminateRequested: t.requested, gatewayStatus: t.orderStatus ?? null, error: t.error ?? null },
+          });
+        }
         return Response.json(
           { error: "This payment session has expired. Nothing was charged. Go back and place the order again.", state: "expired" },
           { status: 410 },

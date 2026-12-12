@@ -156,7 +156,7 @@ test("lost-response replay only for the same device, in-pipeline, recent", () =>
 
 test("verify-pin route wiring (source assertions): DB lockout, hop-aware IP, no PIN logging", () => {
   const src = readFileSync(new URL("../src/app/api/kiosk/verify-pin/route.ts", import.meta.url), "utf8");
-  assert.match(src, /deviceLockRemainingSec/);
+  assert.match(src, /reservationLockSec/); // device lock (deviceLockRemainingSec inside limiter.ts), slot reserved before lookup
   assert.match(src, /clientIpFromHeaders\(req\.headers\)/);
   assert.doesNotMatch(src, /x-forwarded-for/i, "no spoofable leftmost XFF parsing");
   assert.doesNotMatch(src, /console\.(log|info|warn|error)/, "route must not log");

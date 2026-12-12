@@ -7,7 +7,7 @@ import { presetRange } from "../ui";
 import { qs, useApi, useCan } from "@/lib/client";
 import { dateTime, inr, num, relTime } from "@/lib/format";
 import { AlertRow, JobBadge, KioskBadge, PaperGauge, PrinterBadge, type Row } from "../domain";
-import { classifyFreshness, countManualReview, LIVE_JOB_STATUSES, paperState, sumStatuses, toMs } from "../logic";
+import { classifyFreshness, resolveManualReview, LIVE_JOB_STATUSES, paperState, sumStatuses, toMs } from "../logic";
 import { Badge, Card, DataTable, EmptyState, ErrorState, Freshness, KindTag, Notice, PageHeader, Segmented, Skeleton, Stat, StaleBanner, UpdatedAt, useNow, type Col, type DataKind } from "../ui";
 
 const UNAVAILABLE = <span className="text-slate-400">Unavailable</span>;
@@ -26,7 +26,9 @@ export default function Overview() {
   const jobsLive = useApi<Row>(can("jobs.view") ? "/api/admin/jobs?size=1" : null, { interval: 30000 });
   const jobsRange = useApi<Row>(can("jobs.view") ? `/api/admin/jobs${qs({ from: range.from, to: range.to, size: 1 })}` : null, { interval: 30000 });
   const recentJobs = useApi<Row>(can("jobs.view") ? "/api/admin/jobs?size=8&sort=created&dir=desc" : null, { interval: 30000 });
-  const orders = useApi<Row>(can("jobs.view") ? "/api/admin/orders?limit=100" : null, { interval: 60000 });
+  // Only needed as a fallback when the overview does not return kpis.manualReviewCount.
+  const needOrdersFallback = !!ov.data && typeof ov.data.kpis?.manualReviewCount !== "number";
+  const orders = useApi<Row>(can("jobs.view") && needOrdersFallback ? "/api/admin/orders?limit=100" : null, { interval: 60000 });
   const audit = useApi<Row>(can("audit.view") ? "/api/admin/audit?size=8" : null, { interval: 60000 });
 
   if (ov.error && !ov.data) return <ErrorState error={ov.error} retry={ov.reload} />;
@@ -41,7 +43,9 @@ export default function Overview() {
   const sc = jobsLive.data?.statusCounts as Record<string, number> | undefined;
   const activeJobs = sc ? sumStatuses(sc, LIVE_JOB_STATUSES) : null;
   const ordersList: Row[] = orders.data?.orders ?? [];
-  const manualReview = orders.data ? countManualReview(ordersList as { status: string }[]) : null;
+  // Exact server count when the overview returns kpis.manualReviewCount; otherwise the old latest-100-orders count.
+  const mr = resolveManualReview(k, orders.data ? (ordersList as { status: string }[]) : null);
+  const manualReview = mr.count;
   const refreshing = ov.refreshing || jobsLive.refreshing;
   const reloadAll = () => { ov.reload(); jobsLive.reload(); jobsRange.reload(); recentJobs.reload(); orders.reload(); audit.reload(); };
   const failedNow = sc ? sumStatuses(sc, ["failed", "partially_completed"]) : null;
@@ -87,7 +91,7 @@ export default function Overview() {
               <Stat label="Active jobs" kind={<KindTag kind="current" />} value={activeJobs === null ? (jobsLive.error ? "Unavailable" : "…") : num(activeJobs)} note="Created through printing, not yet finished" href={can("jobs.view") ? "/admin/jobs" : undefined} />
               <Stat label="Completed" kind={<KindTag kind={rangeKind} text={rangeText} />} value={num(k.completed)} note="Jobs created in the period that completed" href={can("jobs.view") ? "/admin/jobs?status=completed" : undefined} />
               <Stat label="Failed" kind={<KindTag kind={rangeKind} text={rangeText} />} value={num(k.failed)} tone={k.failed > 0 ? "bad" : "neutral"} note={failedNow === null ? "Includes partial and refund states" : `${num(failedNow)} failed or partial right now`} href={can("jobs.view") ? "/admin/jobs?status=failed" : undefined} />
-              <Stat label="Manual review" kind={<KindTag kind="partial" text="latest 100 orders" title="The jobs table does not carry this state; counted from the 100 most recent orders" />} value={manualReview === null ? (orders.error ? "Unavailable" : can("jobs.view") ? "…" : "No access") : num(manualReview)} tone={(manualReview ?? 0) > 0 ? "warn" : "neutral"} note="Orders awaiting a human decision" href={can("jobs.view") ? "/admin/jobs?tab=manual" : undefined} />
+              <Stat label="Manual review" kind={mr.exact ? <KindTag kind="current" /> : <KindTag kind="partial" text="latest 100 orders" title="The server did not return an exact count; counted from the 100 most recent orders" />} value={manualReview === null ? (orders.error ? "Unavailable" : can("jobs.view") ? "…" : "No access") : num(manualReview)} tone={(manualReview ?? 0) > 0 ? "warn" : "neutral"} note="Orders awaiting a human decision" href={can("jobs.view") ? "/admin/jobs?tab=manual" : undefined} />
             </>
           )}
         </div>

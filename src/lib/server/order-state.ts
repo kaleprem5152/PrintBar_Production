@@ -94,9 +94,12 @@ export const ALLOWED_TRANSITIONS: Record<OrderStatus, readonly OrderStatus[]> = 
 export const SELF_TRANSITION_STATUSES: readonly OrderStatus[] = ["processing", "printing", "fallback_printing"];
 
 /**
- * Statuses that hold the order's PIN. MUST mirror the partial unique index
- * orders_active_pin_uidx (drizzle/manual/payments-001-active-pin-unique.sql).
- * Leaving this set releases the PIN (pin/pin_hash -> NULL) in the same UPDATE.
+ * Statuses that hold the order's PIN. ONE semantic: `failed` does NOT hold a PIN (a failed print is dead, the sweeper
+ * releases the PIN of every terminal/parked status, see PIN_RELEASE_STATUSES). Entering any status outside this set
+ * NULLs pin/pin_hash in the same UPDATE.
+ * The partial unique index orders_active_pin_uidx (drizzle/manual/payments-001-active-pin-unique.sql and drizzle/0003)
+ * lists a status predicate; it may be a SUPERSET of this set (extra statuses only make it stricter, and failed rows
+ * carry no PIN anyway) but must never miss one of these. Dropping 'failed' from the predicate is optional.
  */
 export const ACTIVE_PIN_STATUSES: readonly OrderStatus[] = [
   "paid",
@@ -107,7 +110,6 @@ export const ACTIVE_PIN_STATUSES: readonly OrderStatus[] = [
   "printing",
   "fallback_pending",
   "fallback_printing",
-  "failed",
 ];
 
 /** Statuses in which a print may still be started or in flight on a device (order is "live"). */
@@ -239,6 +241,23 @@ export function attemptProvablyUnstarted(a: AttemptEvidence): boolean {
   return ["queued", "failed", "superseded"].includes(a.status);
 }
 
+/**
+ * Server-side guard for the device `fail` action (R12). The agent's `manualReview` flag is only a hint: when ANY
+ * attempt of the order has a bound CUPS job or confirmed pages (or the agent itself reports printed pages) paper may
+ * have come out, so the failure must go to a human (requires_manual_review), never to `failed` + automatic refund.
+ * Open attempts (queued/printing) are judged as they would be closed by this failure; completed/partial attempts are
+ * verified output handled by the partial-refund path and are ignored here.
+ */
+export function failNeedsManualReview(attempts: AttemptEvidence[], reportedPages: number): boolean {
+  if (reportedPages > 0) return true;
+  return attempts.some(
+    (a) =>
+      a.status !== "completed" &&
+      a.status !== "partial" &&
+      !attemptProvablyUnstarted({ ...a, status: a.status === "queued" || a.status === "printing" ? "failed" : a.status }),
+  );
+}
+
 /** Canon fallback is only safe when the Canon can actually take the job right now. */
 export function canonFallbackBlocker(
   device: { isActive?: boolean | null; canonReady?: boolean | null; canonPaper?: number | null; maintenanceMode?: boolean | null; revokedAt?: Date | null } | null,
@@ -286,7 +305,7 @@ export interface TransitionStore<O extends OrderSnapshot = OrderSnapshot> {
   /** SELECT ... FOR UPDATE by public order id. */
   lock(orderId: string): Promise<O | null>;
   /** UPDATE ... SET patch WHERE order_id = ? AND status IN (fromStatuses) RETURNING *  (null = lost the race). */
-  cas(orderId: string, fromStatuses: readonly string[], patch: Record<string, unknown>): Promise<O | null>;
+  cas(orderId: string, fromStatuses: readonly string[], patch: Record<string, unknown>, guard?: { updatedAt: Date | null }): Promise<O | null>;
   audit(event: TransitionAudit): Promise<void>;
 }
 
@@ -303,11 +322,34 @@ export type TransitionRequest = {
   keepPin?: boolean;
   details?: Record<string, unknown>;
   now?: Date;
+  /**
+   * Optimistic guard: only apply while updated_at still equals this value (the caller decided from that snapshot of
+   * the row). Mismatch -> `stale`. Omit to guard on status only.
+   */
+  expectUpdatedAt?: Date | null;
 };
 
 export type TransitionResult<O extends OrderSnapshot = OrderSnapshot> =
   | { ok: true; order: O; from: string; noop: boolean }
   | { ok: false; code: "not_found" | "invalid_transition" | "stale"; current?: string; message: string };
+
+/**
+ * Audit payload for the atomic settlement (payable -> paid + PIN issued). settleOnce keeps its single guarded
+ * UPDATE (it cannot go through runTransition without changing the PIN-issuing CAS), so it writes THIS row in the
+ * same transaction, once per actual transition and never on the no-op path. Same `kind: "order_transition"`
+ * shape as TransitionAudit so the admin timeline treats both alike. The PIN itself is never logged.
+ */
+export function settlementAudit(p: { orderId: string; from: string; source: string; paymentId?: string | null }): TransitionAudit {
+  return {
+    orderId: p.orderId,
+    actor: "system:payment",
+    from: p.from,
+    to: "paid",
+    reason: "payment_settled",
+    noop: false,
+    details: { source: p.source, pinIssued: true, ...(p.paymentId ? { paymentId: p.paymentId } : {}) },
+  };
+}
 
 export async function runTransition<O extends OrderSnapshot>(
   store: TransitionStore<O>,
@@ -338,7 +380,11 @@ export async function runTransition<O extends OrderSnapshot>(
     patch.pin = null;
     patch.pinHash = null;
   }
-  const updated = await store.cas(req.orderId, [from], patch);
+  const guard = req.expectUpdatedAt !== undefined ? { updatedAt: req.expectUpdatedAt } : undefined;
+  if (guard && (cur.updatedAt ? new Date(cur.updatedAt).getTime() : null) !== (guard.updatedAt ? new Date(guard.updatedAt).getTime() : null)) {
+    return { ok: false, code: "stale", current: from, message: `Order ${req.orderId} was updated after the caller's snapshot` };
+  }
+  const updated = await store.cas(req.orderId, [from], patch, guard);
   if (!updated) {
     return { ok: false, code: "stale", current: from, message: `Order ${req.orderId} changed concurrently (was '${from}')` };
   }
@@ -360,8 +406,12 @@ export type SweepPolicy = {
    * `requires_manual_review`. `refund_pending` only when the operator opts in AND a refund worker handles it.
    */
   uncollectedTo: "requires_manual_review" | "refund_pending";
-  /** Safety valve for a single sweep run. */
+  /** Page size of one candidate query. Total work per run is bounded by maxPerRun * maxPages. */
   maxPerRun: number;
+  /** Max candidate pages per run (safety valve; the next run continues where this one stopped). */
+  maxPages: number;
+  /** How long one sweep run owns the cross-process sweep lease (it is released when the run ends). */
+  leaseMs: number;
 };
 
 export const DEFAULT_SWEEP_POLICY: SweepPolicy = {
@@ -370,6 +420,8 @@ export const DEFAULT_SWEEP_POLICY: SweepPolicy = {
   printingLeaseMs: 30 * 60_000,
   uncollectedTo: "requires_manual_review",
   maxPerRun: 100,
+  maxPages: 10,
+  leaseMs: 5 * 60_000,
 };
 
 export type SweepCandidate = OrderSnapshot & {
@@ -385,7 +437,8 @@ export type SweepDecision =
   | { action: "release_pin"; reason: string }
   | { action: "transition"; to: "requires_manual_review" | "refund_pending"; reason: string; flagAttempts: boolean };
 
-const PIN_RELEASE_STATUSES = ["completed", "refunded", "cancelled", "refund_pending", "requires_manual_review", "failed"];
+/** Settled / parked statuses that must never hold a PIN (the sweeper releases a PIN found on any of them). */
+export const PIN_RELEASE_STATUSES: readonly string[] = ["completed", "refunded", "cancelled", "refund_pending", "requires_manual_review", "failed"];
 
 /**
  * Pure policy: what should happen to this order right now. NEVER returns a reprint and NEVER returns `completed`:
@@ -436,12 +489,25 @@ export function decideSweep(o: SweepCandidate, now: Date, policy: SweepPolicy = 
 }
 
 export interface SweepStore<O extends SweepCandidate = SweepCandidate> extends TransitionStore<O> {
-  /** Orders that may need action (active statuses past a minimal age, or terminal rows still holding a PIN). */
-  listCandidates(now: Date, limit: number): Promise<O[]>;
+  /**
+   * Orders that are DUE for an action under `policy` (the lease / expiry predicates are evaluated by the store, in SQL),
+   * most urgent first (stuck in-flight, then unstarted, then terminal rows holding a PIN, then expired uncollected),
+   * skipping `excludeIds` (already examined in this run). A page is at most `limit` rows. This is only a SNAPSHOT:
+   * runSweep re-decides on the locked row before acting.
+   */
+  listCandidates(now: Date, policy: SweepPolicy, limit: number, excludeIds: readonly string[]): Promise<O[]>;
   /** Mark open (queued/printing) device attempts of the order as manual_review so late events are rejected. */
   flagOpenAttempts(orderId: string, reason: string, now: Date): Promise<number>;
   /** NULL the PIN of an order that is already terminal. Returns true if a PIN was released. */
   releasePin(orderId: string, now: Date): Promise<boolean>;
+  /**
+   * Run `fn` in ONE database transaction; every store call made on the `tx` argument (lock, flag, cas, audit, releasePin)
+   * commits or rolls back together. Throwing from `fn` rolls everything back.
+   */
+  transaction<R>(fn: (tx: SweepStore<O>) => Promise<R>): Promise<R>;
+  /** Optional cross-process single-flight. Returns false when another sweep currently owns the lease. */
+  tryAcquireLease?(now: Date, leaseMs: number): Promise<boolean>;
+  releaseLease?(): Promise<void>;
 }
 
 export type SweepSummary = {
@@ -449,7 +515,16 @@ export type SweepSummary = {
   transitioned: { orderId: string; from: string; to: string; reason: string }[];
   pinsReleased: string[];
   skipped: { orderId: string; why: string }[];
+  /** True when another sweep owned the lease and this run did nothing. */
+  leaseHeld?: boolean;
 };
+
+class SweepAbort extends Error {}
+
+type SweepOneResult =
+  | { kind: "none" }
+  | { kind: "pin_released" }
+  | { kind: "transitioned"; from: string; to: string; reason: string };
 
 export async function runSweep<O extends SweepCandidate>(
   store: SweepStore<O>,
@@ -457,32 +532,73 @@ export async function runSweep<O extends SweepCandidate>(
 ): Promise<SweepSummary> {
   const now = opts.now ?? new Date();
   const policy: SweepPolicy = { ...DEFAULT_SWEEP_POLICY, ...(opts.policy ?? {}) };
-  const candidates = await store.listCandidates(now, policy.maxPerRun);
-  const out: SweepSummary = { examined: candidates.length, transitioned: [], pinsReleased: [], skipped: [] };
-  for (const c of candidates) {
-    const d = decideSweep(c, now, policy);
-    if (d.action === "none") continue;
-    try {
-      if (d.action === "release_pin") {
-        if (await store.releasePin(c.orderId, now)) out.pinsReleased.push(c.orderId);
-        continue;
+  const out: SweepSummary = { examined: 0, transitioned: [], pinsReleased: [], skipped: [] };
+
+  if (store.tryAcquireLease && !(await store.tryAcquireLease(now, policy.leaseMs))) {
+    out.leaseHeld = true;
+    return out;
+  }
+  try {
+    const seen = new Set<string>();
+    for (let page = 0; page < policy.maxPages; page++) {
+      const candidates = await store.listCandidates(now, policy, policy.maxPerRun, [...seen]);
+      if (candidates.length === 0) break;
+      out.examined += candidates.length;
+      for (const c of candidates) {
+        seen.add(c.orderId);
+        try {
+          const r = await sweepOne(store, c.orderId, now, policy);
+          if (r.kind === "transitioned") out.transitioned.push({ orderId: c.orderId, from: r.from, to: r.to, reason: r.reason });
+          else if (r.kind === "pin_released") out.pinsReleased.push(c.orderId);
+          else out.skipped.push({ orderId: c.orderId, why: "no_longer_due: re-decided on the locked row" });
+        } catch (e) {
+          out.skipped.push({ orderId: c.orderId, why: e instanceof SweepAbort ? e.message : `error: ${(e as Error).message}` });
+        }
       }
-      const set: Record<string, unknown> = { failureReason: d.reason.slice(0, 500) };
-      if (d.to === "requires_manual_review") {
-        if (!c.refundStatus || c.refundStatus === "NOT_REQUIRED") set.refundStatus = "REFUND_REQUIRES_REVIEW";
-      } else {
-        set.refundStatus = "REFUND_REQUESTED";
-      }
-      // Flag attempts BEFORE the order moves so a late agent event cannot slip through between the two writes.
-      if (d.flagAttempts) await store.flagOpenAttempts(c.orderId, d.reason, now);
-      const r = await runTransition(store, { orderId: c.orderId, to: d.to, actor: "system:sweeper", reason: d.reason, set, now });
-      if (r.ok && !r.noop) out.transitioned.push({ orderId: c.orderId, from: r.from, to: d.to, reason: d.reason });
-      else if (!r.ok) out.skipped.push({ orderId: c.orderId, why: `${r.code}: ${r.message}` });
-    } catch (e) {
-      out.skipped.push({ orderId: c.orderId, why: `error: ${(e as Error).message}` });
+      if (candidates.length < policy.maxPerRun) break; // exhausted
     }
+  } finally {
+    if (store.releaseLease) await store.releaseLease().catch(() => undefined);
   }
   return out;
+}
+
+/**
+ * ONE order, ONE transaction. The candidate list is only a hint: lock the row, re-decide on the LOCKED fresh row
+ * (status, updated_at, cups job, pages), and only then flag attempts + compare-and-set + audit. A job that was claimed
+ * or reported progress between the snapshot and the lock is left alone. Any failure rolls the whole unit back, so the
+ * status change, the attempt flags and the audit row are atomic.
+ */
+async function sweepOne<O extends SweepCandidate>(store: SweepStore<O>, orderId: string, now: Date, policy: SweepPolicy): Promise<SweepOneResult> {
+  return store.transaction(async (tx): Promise<SweepOneResult> => {
+    const cur = await tx.lock(orderId);
+    if (!cur) throw new SweepAbort("not_found: order vanished");
+    const d = decideSweep(cur, now, policy);
+    if (d.action === "none") return { kind: "none" };
+    if (d.action === "release_pin") {
+      return (await tx.releasePin(orderId, now)) ? { kind: "pin_released" } : { kind: "none" };
+    }
+    const set: Record<string, unknown> = { failureReason: d.reason.slice(0, 500) };
+    if (d.to === "requires_manual_review") {
+      if (!cur.refundStatus || cur.refundStatus === "NOT_REQUIRED") set.refundStatus = "REFUND_REQUIRES_REVIEW";
+    } else {
+      set.refundStatus = "REFUND_REQUESTED";
+    }
+    // Flag attempts BEFORE the order moves (same transaction: a failed CAS below rolls the flags back too).
+    if (d.flagAttempts) await tx.flagOpenAttempts(orderId, d.reason, now);
+    const r = await runTransition(tx, {
+      orderId,
+      to: d.to,
+      actor: "system:sweeper",
+      reason: d.reason,
+      set,
+      now,
+      expectUpdatedAt: cur.updatedAt ?? null,
+    });
+    if (!r.ok) throw new SweepAbort(`${r.code}: ${r.message}`);
+    if (r.noop) return { kind: "none" };
+    return { kind: "transitioned", from: r.from, to: d.to, reason: d.reason };
+  });
 }
 
 /* ───────────────────────── device input validation ───────────────────────── */

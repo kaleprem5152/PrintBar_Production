@@ -27,6 +27,7 @@ import { db } from "@/db";
 import { orders, refundTransactions, refunds } from "@/db/schema";
 import { audit } from "@/lib/api";
 import { applyRefundStatus } from "@/lib/refunds";
+import { applyRefundCompletionToOrder } from "@/lib/server/refunds";
 import { canMarkPaid } from "@/lib/server/security";
 import { getCashfreeConfig } from "@/lib/server/cashfree";
 import {
@@ -34,7 +35,7 @@ import {
   normaliseRefundStatus,
   planRefundTransition,
   processCashfreeWebhook,
-  sumCompletedRefunds,
+  resolveWebhookSecret,
   toPaise,
   webhookToleranceFromEnv,
   type WebhookDeps,
@@ -45,7 +46,8 @@ export async function handleCashfreeWebhook(req: Request): Promise<Response> {
   const rawBody = await req.text(); // raw bytes as text, before any parsing
 
   const deps: WebhookDeps = {
-    secret: getCashfreeConfig().webhookSecret,
+    // Missing / unreadable config -> "" -> processCashfreeWebhook answers the documented 503 (never a bare 500).
+    secret: resolveWebhookSecret(() => getCashfreeConfig().webhookSecret),
     now: () => Date.now(),
     toleranceSeconds: webhookToleranceFromEnv(),
     isPayable: canMarkPaid,
@@ -110,23 +112,17 @@ export async function handleCashfreeWebhook(req: Request): Promise<Response> {
         if (plan === "apply_success") {
           const rfAmount = Number(refund.refund_amount);
           const completed = Number.isFinite(rfAmount) && rfAmount > 0 ? Math.min(rfAmount, row.requestedAmount) : row.requestedAmount;
-          await db.transaction(async (tx) => {
+          await db.transaction(async (t) => {
+            const tx = t as unknown as Parameters<typeof applyRefundCompletionToOrder>[0];
             const [done] = await tx
               .update(refundTransactions)
               .set({ status: "REFUNDED", completedAmount: completed, completedAt: now, updatedAt: now })
               .where(and(eq(refundTransactions.id, row.id), inArray(refundTransactions.status, ["REFUND_REQUESTED", "REFUND_PROCESSING", "REFUND_FAILED", "PENDING"])))
               .returning();
             if (!done) return; // a duplicate/concurrent delivery already applied it
-            const all = await tx.select().from(refundTransactions).where(eq(refundTransactions.orderId, orderId));
-            const total = sumCompletedRefunds(all);
-            const [ord] = await tx.select().from(orders).where(eq(orders.orderId, orderId));
-            const full = !!ord && total >= ord.amount;
-            // Summed (never overwritten); "refunded" only once the whole amount is back.
-            await tx
-              .update(orders)
-              .set({ refundStatus: full ? "REFUNDED" : "PARTIALLY_REFUNDED", refundedAmount: total, updatedAt: now })
-              .where(eq(orders.orderId, orderId));
-            if (full) await tx.update(orders).set({ status: "refunded" }).where(and(eq(orders.orderId, orderId), eq(orders.status, "refund_pending")));
+            // Summed across both ledgers (never overwritten); the status move (refund_pending -> refunded once the
+            // whole refundable amount is back) is a compare-and-set through the central transitionOrder.
+            await applyRefundCompletionToOrder(tx, { orderId, now, actor: "system:refund-webhook", reason: `refund ${row.cashfreeRefundId} success` });
           });
           await logAuditEvent({ eventType: "refund_completed", orderId, details: { cfRefundId: row.cashfreeRefundId, amount: completed, source: "webhook", eventType } });
         } else if (plan === "apply_failed") {

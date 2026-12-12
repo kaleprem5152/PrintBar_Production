@@ -70,3 +70,33 @@ Only when `NODE_ENV != production` AND `ALLOW_PAYMENT_SIMULATION=true` (`isSimul
 
 Order Pay QR/intent response shapes; webhook retry timestamps; modal checkout in a browser; real refund statuses;
 the hosted `checkoutUrlFor` fallback URL (unchecked against current docs).
+
+## Payable window and gateway expiry (lane G1)
+
+Unpaid documents are deleted within 30 minutes, so an order must not stay payable longer. `create-order` sets
+`order_expiry_time = min(now + 20 min, orders.created_at + 30 min)` (`gatewayExpiryFor`). With under 2 minutes of window left
+(PrintBar policy, not a Cashfree rule) no gateway order is created (`410 expired`). An existing gateway order that is still ACTIVE
+after created_at + 30 min is answered `410` and closed with Terminate Order (`PATCH /orders/{id}` `{"order_status":"TERMINATED"}`,
+best effort, audited as `payable_window_elapsed`). Docs: Create Order (`order_expiry_time`: "Customers will not be able to make the
+payment beyond the time specified here"; no min/max stated) and https://www.cashfree.com/docs/api-reference/payments/latest/orders/terminate
+(asynchronous: TERMINATION_REQUESTED -> TERMINATED; an order with a payment that already succeeded "might not get terminated").
+Not verified: that API version 2023-08-01 serves the same PATCH; any Cashfree-side minimum expiry (sandbox). Cashfree documents no call
+to change the expiry of an existing order, so an order whose session was opened with a later expiry (pre-hotfix) is terminated, not shortened.
+
+## Refund ledgers (lane G1)
+
+Status vocabulary: `REFUND_REQUESTED | REFUND_PROCESSING | REFUNDED | REFUND_FAILED | REFUND_REQUIRES_REVIEW` (rows) and
+`NOT_REQUIRED | ... | PARTIALLY_REFUNDED` (`orders.refund_status`). ACTIVE = REQUESTED, PROCESSING, REQUIRES_REVIEW, which equals the
+partial unique index `rt_one_active_per_order_uidx` (asserted by tests/payment_hotfix_g1.test.js). Legacy `PENDING`/`SUCCESS` rows are
+still read but the index does not cover them. One active refund per order across BOTH ledgers: `initiateRefund` (admin) blocks on a
+live `refund_transactions` row; `executeOrderRefund` blocks on an in-flight admin refund or a live row of another amount.
+`mapRefundStatus` (admin) uses `normaliseRefundStatus` (REJECTED/CANCELLED = failed; ONHOLD/PENDING_APPROVAL = processing).
+`orders.refunded_amount` sums completed refunds of both ledgers. Order status moves (refund_pending / refunded / failed on a partial
+completion / requires_manual_review) go through `transitionOrder`. Refund money is prorated from the paid paise, never from
+`orders.rate_applied` (integer rupees); the refundable rupee figure is floored and capped at floor(paid paise / 100).
+
+## Kiosk PIN, status token (lane G1)
+
+`verify-pin` reserves its attempt slot (advisory-locked, per device) before the lookup, fails closed (503), never locks an order, and
+answers every miss with the same 404. `GET /api/payments/status` takes the order token as `Authorization: Bearer` (the query `?k=`
+form works for one release) and sends `Referrer-Policy: no-referrer`.

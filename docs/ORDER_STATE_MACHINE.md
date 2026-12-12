@@ -66,6 +66,54 @@ claimed idle > 15 min, processing idle > 30 min, printing / fallback_* idle > 30
 PIN -> PIN released. `uncollectedTo: 'refund_pending'` is opt-in and only for provably unstarted orders. Never reprints,
 never completes. Idempotent.
 
+Mechanics (hotfix R1/R2/R3):
+- `listCandidates` evaluates the policy predicates in SQL (paid only when `expires_at < now`; pin_accepted/queued/claimed
+  idle > unstartedLease; processing idle > processingLease; printing/fallback_* idle > printingLease; settled/parked
+  rows still holding a PIN), most urgent first (stuck in-flight, stuck unstarted, PIN holders, expired uncollected),
+  `maxPerRun` rows per page, up to `maxPages` pages, rows already examined in the run excluded. Waiting paid orders can
+  no longer fill the page.
+- The list is only a snapshot. Per order, ONE transaction: `SELECT ... FOR UPDATE`, `decideSweep` again on the locked
+  row (status, updated_at, CUPS job, pages), then flag open attempts, compare-and-set (status AND `updated_at` equal to
+  the locked value) and write the audit row. A job that progressed between snapshot and lock is left alone; any failure
+  rolls the status change, attempt flags and audit back together. Mirrors are refreshed after COMMIT.
+- Single-flight: the sweep takes a lease on the settings row `orders.sweep` (atomic INSERT .. ON CONFLICT .. WHERE
+  updated_at < now() - lease), so the cron path and the in-process scheduler cannot overlap; a crashed holder's lease
+  expires after `leaseMs` (5 min). A run that finds the lease held returns `leaseHeld: true` and does nothing.
+
+## PIN semantics
+
+`ACTIVE_PIN_STATUSES` = paid, pin_accepted, queued, claimed, processing, printing, fallback_pending, fallback_printing.
+`failed` does NOT hold a PIN: entering it releases the PIN and the sweeper releases any PIN found on a failed row.
+`orders_active_pin_uidx` (drizzle/manual/payments-001 and drizzle/0003) currently still lists `failed` in its predicate.
+That is a deliberately kept, harmless superset (failed rows carry no PIN by transition; extra statuses only make the index
+stricter). NOT changed: narrowing the predicate needs DROP + CREATE of a live unique index (a window with no PIN
+uniqueness) and would edit the already-applied 0003 migration, for no behavioural gain. If ever wanted, ship it as a new
+guarded manual step (create the narrower index under a new name CONCURRENTLY, then drop the old one); rollback = re-create
+the superset predicate.
+
+## Writers that stay outside `transitionOrder` (and why)
+`settleOnce` / `markOrderPaid` (payable -> paid + PIN issue) keep their single guarded UPDATE (`status IN PAYABLE`) so the
+PIN-issuing CAS and the active-PIN unique-index retry are unchanged. They write the audit row
+(`kind = order_transition`, `reason = payment_settled`, `details.pinIssued`) via `settlementAudit` in the SAME transaction,
+only when the UPDATE actually transitioned (never on the no-op path; rolled back with the PIN on a collision).
+`markPaymentFailed` and cleanup `expireUnpaid` go through `transitionOrder` with from-guards.
+
+## PIN lockout accounting
+`countRecentPinFailures` counts `failed_not_found` plus `attempt_reserved` rows older than 2 minutes (a request that
+crashed after reserving its slot and never finalised). Fresh reservations are in flight and not counted. The per-device
+reservation bound in verify-pin remains the primary limiter.
+
+## Device `fail` guard
+
+`fail` with `manualReview=false` is an automatic failure (+ refund) only when the order is provably unprinted. The server
+forces `requires_manual_review` (no automatic refund, attempts flagged `manual_review`) when any non-verified attempt has
+a bound CUPS job or confirmed pages, or the agent reports `pagesPrinted > 0` (`failNeedsManualReview`).
+
+## Refund lock order (`src/lib/refunds.ts`)
+
+Every transaction there locks `print_jobs` -> `payments` -> `orders` -> `refunds` (in `applyRefundStatus` the refund row
+is read unlocked first only to learn its job/payment ids, then locked last and re-read).
+
 ## Manual review resolution
 
 `POST /api/admin/jobs/[id]` `{ action: 'resolve_review', resolution: 'printed' | 'not_printed', note }`

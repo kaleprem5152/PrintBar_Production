@@ -26,7 +26,7 @@ export const POST = route("pricing.manage", async ({ user, ip, body }) => {
   const pps = (Array.isArray(cfg.pagesPerSheet) ? cfg.pagesPerSheet : []).map(Number).filter((n: number) => [1, 2, 4, 6].includes(n));
   if (!pps.length) throw new ApiError(400, "Enable at least one pages-per-sheet option");
   if (!cfg.singleSided && !cfg.doubleSided) throw new ApiError(400, "Enable at least one sided option");
-  if (bw < 1 || color < 1) throw new ApiError(400, "Prices must be at least ₹0.01 per page");
+  if (bw < 1 || color < 1) throw new ApiError(400, "Prices must be at least ₹0.01 per sheet");
   const next = {
     bwPaise: bw, colorPaise: color, duplexDiscountPct: duplex, minTxnPaise: min,
     config: {
@@ -48,6 +48,6 @@ export const POST = route("pricing.manage", async ({ user, ip, body }) => {
     to: { bw: inr(bw), color: inr(color), duplexDiscountPct: duplex, min: inr(min) },
     note: next.note,
   });
-  await notify({ type: "refund_update", severity: "info", title: `Pricing published by ${user.name}`, body: `B&W ${inr(bw)} · Colour ${inr(color)} per page`, link: "/admin/pricing" });
+  await notify({ type: "refund_update", severity: "info", title: `Pricing published by ${user.name}`, body: `B&W ${inr(bw)} · Colour ${inr(color)} per sheet`, link: "/admin/pricing" });
   return { ok: true, version: created, message: "Pricing published. The customer app reads it from /api/public/pricing and new jobs are quoted with it immediately." };
 });

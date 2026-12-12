@@ -93,7 +93,8 @@ export const FAILED_JOB_STATUSES = ["failed", "partially_completed", "refund_pen
 
 /** Status filter chips derived from the keys the API actually returned, so unknown statuses are never silently hidden. */
 export function deriveStatusChips(statusCounts: Record<string, number> | null | undefined): { value: string; label: string; count: number }[] {
-  const entries = Object.entries(statusCounts ?? {});
+  // `manual_review` is an additive overlapping count (also inside `failed`): not a real status value, so no chip and not in the total.
+  const entries = Object.entries(statusCounts ?? {}).filter(([k]) => k !== "manual_review");
   const total = entries.reduce((a, [, n]) => a + n, 0);
   const order = ["failed", "partially_completed", "refund_pending", "created", "queued", "claimed", "printing", "completed"];
   const rank = (k: string) => (order.indexOf(k) === -1 ? 99 : order.indexOf(k));
@@ -114,7 +115,8 @@ export type ThermalView = {
   controlMode: string | null;
   lastTransitionAt: string | null;
   lastTransitionReason: string | null;
-  activeJob: string | null;
+  /** The agent reports a boolean (is a print job active); tolerate a legacy job-id string. */
+  activeJob: boolean | string | null;
   fault: string | null;
   telemetryAt: string | null;
 };
@@ -123,8 +125,9 @@ const str = (v: unknown): string | null => (typeof v === "string" && v.trim() ? 
 const numOrNull = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
 
 /**
- * Read the heartbeat `thermal` object if (and only if) the API exposes it on the kiosk record. Today the backend does not
- * persist or return it, so this yields null and the UI shows "Unavailable". Never fabricates values.
+ * Read the heartbeat `thermal` object (devices.thermal) if (and only if) the API returns it on the kiosk record
+ * (GET /api/admin/kiosks does; null before the first valid report, which yields null here and the UI shows "Unavailable").
+ * Never fabricates values.
  */
 export function extractThermal(kiosk: unknown): ThermalView | null {
   if (!kiosk || typeof kiosk !== "object") return null;
@@ -138,7 +141,7 @@ export function extractThermal(kiosk: unknown): ThermalView | null {
     controlMode: str(t.controlMode),
     lastTransitionAt: str(t.lastTransitionAt),
     lastTransitionReason: str(t.lastTransitionReason),
-    activeJob: str(t.activeJob),
+    activeJob: typeof t.activeJob === "boolean" ? t.activeJob : str(t.activeJob),
     fault: str(t.fault),
     telemetryAt: str(t.telemetryAt),
   };
@@ -146,9 +149,43 @@ export function extractThermal(kiosk: unknown): ThermalView | null {
   return any ? view : null;
 }
 
+/**
+ * The print_jobs mirror projects requires_manual_review as status "failed" + errorCode "manual_review"
+ * (order-state mirrorJobStatus / orders.ts). A resolved order's errorCode becomes its failure reason, so this is only true while open.
+ */
+export function isManualReviewJob(job: { status?: string | null; errorCode?: string | null } | null | undefined): boolean {
+  if (!job) return false;
+  return job.status === "requires_manual_review" || job.status === "manual_review" || (job.status === "failed" && job.errorCode === "manual_review");
+}
+
 /** Orders whose status needs a human decision (from /api/admin/orders; the print_jobs mirror does not carry this state). */
 export function countManualReview(orders: { status: string }[] | null | undefined): number {
   return (orders ?? []).filter((o) => o.status === "requires_manual_review").length;
+}
+
+/** Whole-minute fan override durations offered in the UI (server accepts 60..1800 whole seconds). */
+export const FAN_OVERRIDE_MINUTES = [1, 2, 5, 10, 15, 30] as const;
+
+/** Body for POST /api/admin/kiosks/[id] fan_override. Returns null for an invalid duration; `off` always carries confirm:true. */
+export function buildFanOverrideBody(state: string, minutes: number): { command: "fan_override"; state: "on" | "off"; seconds: number; confirm?: true } | null {
+  if (state !== "on" && state !== "off") return null;
+  if (!Number.isInteger(minutes) || minutes < 1 || minutes > 30) return null;
+  const body: { command: "fan_override"; state: "on" | "off"; seconds: number; confirm?: true } = { command: "fan_override", state, seconds: minutes * 60 };
+  if (state === "off") body.confirm = true;
+  return body;
+}
+
+/** Prefer the server-side exact KPI (kpis.manualReviewCount); fall back to the latest-100-orders count only when the field is absent. */
+export function resolveManualReview(kpis: { manualReviewCount?: unknown } | null | undefined, orders: { status: string }[] | null | undefined): { count: number | null; exact: boolean } {
+  const n = kpis?.manualReviewCount;
+  if (typeof n === "number" && Number.isFinite(n) && n >= 0) return { count: n, exact: true };
+  return { count: orders ? countManualReview(orders) : null, exact: false };
+}
+
+/** Tab label for the Manual review tab; plain label when the count is not known. */
+export function manualReviewTabLabel(statusCounts: Record<string, number> | null | undefined): string {
+  const n = statusCounts?.manual_review;
+  return typeof n === "number" && Number.isFinite(n) ? `Manual review (${n})` : "Manual review";
 }
 
 /** Permission gate used for UI affordances only; the server enforces RBAC. */

@@ -1,5 +1,6 @@
 /**
- * GET /api/payments/status?orderId=PB-...&k=<order token>[&refresh=1]
+ * GET /api/payments/status?orderId=PB-...[&refresh=1]   with  Authorization: Bearer <order token>
+ * (legacy: ?k=<order token> is still accepted for one release; it leaks into logs / Referer)
  *
  * Feeds the payment sheet: the server-computed quote (pages, colour mode, amount) and the
  * live payment state. The client never computes a price.
@@ -16,7 +17,7 @@ import { findByOrderId, toPublic } from "@/lib/server/orders";
 import { findCashfreeOrder, isCashfreeConfigured, isUpiDirectEnabled } from "@/lib/server/cashfree";
 import { confirmAndSettleOrder } from "@/lib/server/reconciliation";
 import { isProduction, orderTokenMatches } from "@/lib/server/security";
-import { derivePaymentUiState, expectedPaise, type GatewayOrderSnapshot } from "@/lib/server/payments-core";
+import { derivePaymentUiState, expectedPaise, extractOrderToken, type GatewayOrderSnapshot } from "@/lib/server/payments-core";
 
 export const dynamic = "force-dynamic";
 
@@ -31,13 +32,15 @@ function pruneThrottle(now: number) {
 export async function GET(req: Request) {
   const url = new URL(req.url);
   const orderId = url.searchParams.get("orderId") ?? "";
-  const k = url.searchParams.get("k");
+  // Token: Authorization: Bearer / x-order-token header (preferred); ?k= still accepted for one release.
+  // The URL (query included) is never logged here, and every answer carries Referrer-Policy: no-referrer.
+  const k = extractOrderToken(req.headers, url.searchParams.get("k")).token;
   const refresh = url.searchParams.get("refresh") === "1";
 
   const o = orderId ? await findByOrderId(orderId) : null;
   const demoBypass = !!o?.isDemo && !isProduction();
   if (!o || (!demoBypass && !orderTokenMatches(k, o.token))) {
-    return Response.json({ error: "Order not found." }, { status: 404, headers: { "Cache-Control": "no-store" } });
+    return Response.json({ error: "Order not found." }, { status: 404, headers: { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } });
   }
 
   let order = o;
@@ -97,6 +100,6 @@ export async function GET(req: Request) {
       // Capability flag only (no secrets): lets the sheet offer UPI app / QR when Order Pay is enabled.
       upiDirect: isUpiDirectEnabled() && isCashfreeConfigured(),
     },
-    { headers: { "Cache-Control": "no-store" } },
+    { headers: { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } },
   );
 }

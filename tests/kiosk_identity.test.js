@@ -357,7 +357,7 @@ test("[source] cookie is HttpOnly, SameSite=Strict, Secure; verify-pin keeps glo
   const v = read("src/app/api/kiosk/verify-pin/route.ts");
   assert.match(v, /countRecentPinFailures\(GLOBAL_WINDOW_MS\)/);
   assert.match(v, /MAX_GLOBAL_FAILURES/);
-  assert.match(v, /recordWrongPinAtomic/);
+  assert.doesNotMatch(v, /recordWrongPinAtomic/, "wrong PINs must not lock an order (guessable order ids): per-device counting only");
   assert.match(v, /pinMatchesOrder/);
   assert.match(v, /deviceId,/);
   assert.match(v, /outcome: "failed_not_found"/);

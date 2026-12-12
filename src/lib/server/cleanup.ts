@@ -643,7 +643,7 @@ export function createSupabaseStorage(fetchImpl: typeof fetch = fetch): StorageC
 export async function createDefaultDeps(): Promise<CleanupDeps> {
   const { db } = await import("@/db");
   const { orders } = await import("@/db/schema");
-  const { and, eq, inArray, isNull, notInArray, sql, asc } = await import("drizzle-orm");
+  const { and, eq, notInArray, sql, asc } = await import("drizzle-orm");
 
   const heldStatuses = [...ACTIVE_STATUSES, ...REVIEW_STATUSES] as unknown as (typeof orders.$inferSelect.status)[];
   const unpaid = [...UNPAID_STATUSES] as unknown as (typeof orders.$inferSelect.status)[];
@@ -708,19 +708,33 @@ export async function createDefaultDeps(): Promise<CleanupDeps> {
     },
     async expireUnpaid(o, now) {
       const next = o.status === "payment_pending" ? "payment_failed" : "cancelled";
-      const rows = await db
-        .update(orders)
-        .set({ status: next, failureReason: "expired_unpaid", updatedAt: now })
-        .where(
-          and(
-            eq(orders.orderId, o.orderId),
-            eq(orders.status, o.status as typeof orders.$inferSelect.status),
-            inArray(orders.status, unpaid),
-            isNull(orders.paidAt)
-          )
-        )
-        .returning({ orderId: orders.orderId });
-      return rows.length === 1;
+      // Central writer (transition-table check + audit + status CAS). The paid_at guard is checked under the row lock
+      // in the same transaction, so a payment that lands concurrently can never be expired.
+      const { transitionOrder, syncOrderToPrintJob } = await import("@/lib/server/orders");
+      type Tx = Parameters<typeof transitionOrder>[1];
+      const res = await db.transaction(async (tx) => {
+        const [cur] = await tx
+          .select({ status: orders.status, paidAt: orders.paidAt })
+          .from(orders)
+          .where(eq(orders.orderId, o.orderId))
+          .for("update");
+        if (!cur || cur.paidAt || !(unpaid as readonly string[]).includes(cur.status)) return null;
+        return transitionOrder(
+          {
+            orderId: o.orderId,
+            to: next,
+            from: [o.status],
+            actor: "system:cleanup",
+            reason: "expired_unpaid",
+            set: { failureReason: "expired_unpaid" },
+            now,
+          },
+          tx as unknown as Tx,
+        );
+      });
+      if (!res || !res.ok || res.noop) return false;
+      await syncOrderToPrintJob(res.order);
+      return true;
     },
     async markCleaned(orderId, now) {
       await db.execute(sql`

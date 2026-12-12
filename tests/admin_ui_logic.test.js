@@ -3,8 +3,36 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   classifyFreshness, formatAge, paperConfidence, paperState, paperPercent, deriveStatusChips, jobStatusLabel,
-  extractThermal, countManualReview, canDo, nextSort, sumStatuses, LIVE_JOB_STATUSES,
+  extractThermal, countManualReview, isManualReviewJob, canDo, nextSort, sumStatuses, LIVE_JOB_STATUSES,
+  buildFanOverrideBody, resolveManualReview, manualReviewTabLabel, FAN_OVERRIDE_MINUTES,
 } from "../src/components/admin/logic.ts";
+
+test("fan override body: seconds from minutes, confirm only for off, invalid rejected", () => {
+  assert.deepEqual(buildFanOverrideBody("on", 5), { command: "fan_override", state: "on", seconds: 300 });
+  assert.deepEqual(buildFanOverrideBody("off", 30), { command: "fan_override", state: "off", seconds: 1800, confirm: true });
+  assert.equal(buildFanOverrideBody("on", 0), null);
+  assert.equal(buildFanOverrideBody("on", 31), null);
+  assert.equal(buildFanOverrideBody("on", 1.5), null);
+  assert.equal(buildFanOverrideBody("auto", 5), null);
+  for (const m of FAN_OVERRIDE_MINUTES) assert.ok(buildFanOverrideBody("on", m).seconds >= 60 && buildFanOverrideBody("on", m).seconds <= 1800);
+});
+
+test("manual review: server KPI preferred, fallback to latest-orders count only when absent", () => {
+  const orders = [{ status: "requires_manual_review" }, { status: "completed" }];
+  assert.deepEqual(resolveManualReview({ manualReviewCount: 7 }, orders), { count: 7, exact: true });
+  assert.deepEqual(resolveManualReview({ manualReviewCount: 0 }, orders), { count: 0, exact: true });
+  assert.deepEqual(resolveManualReview({}, orders), { count: 1, exact: false });
+  assert.deepEqual(resolveManualReview(undefined, null), { count: null, exact: false });
+  assert.equal(manualReviewTabLabel({ manual_review: 3 }), "Manual review (3)");
+  assert.equal(manualReviewTabLabel({}), "Manual review");
+  assert.equal(manualReviewTabLabel(null), "Manual review");
+});
+
+test("status chips ignore the overlapping manual_review count", () => {
+  const chips = deriveStatusChips({ failed: 4, completed: 6, manual_review: 2 });
+  assert.equal(chips[0].count, 10);
+  assert.ok(!chips.some((c) => c.value === "manual_review"));
+});
 
 const NOW = Date.parse("2026-12-11T10:00:00Z");
 
@@ -66,7 +94,9 @@ test("thermal telemetry is only shown when the API provides it", () => {
   assert.equal(extractThermal({ id: "K1", piTempC: 60 }), null);
   assert.equal(extractThermal(null), null);
   assert.equal(extractThermal({ thermal: {} }), null);
-  const t = extractThermal({ thermal: { cpuTempC: 61.5, fanState: "on", controlMode: "auto", lastTransitionAt: "2026-12-11T09:00:00Z", lastTransitionReason: "temp>=60", activeJob: "PB-1", fault: null, telemetryAt: "2026-12-11T09:59:00Z" } });
+  const t = extractThermal({ thermal: { cpuTempC: 61.5, fanState: "on", controlMode: "auto", lastTransitionAt: "2026-12-11T09:00:00Z", lastTransitionReason: "temp>=60", activeJob: true, fault: null, telemetryAt: "2026-12-11T09:59:00Z" } });
+  assert.equal(t.activeJob, true, "boolean activeJob from the agent contract is preserved");
+  assert.equal(extractThermal({ thermal: { activeJob: false, fanState: "off" } }).activeJob, false);
   assert.equal(t.fanState, "on");
   assert.equal(t.cpuTempC, 61.5);
   assert.equal(t.fault, null);
@@ -77,6 +107,13 @@ test("thermal telemetry is only shown when the API provides it", () => {
 test("manual review is counted only from requires_manual_review orders", () => {
   assert.equal(countManualReview([{ status: "completed" }, { status: "requires_manual_review" }, { status: "failed" }]), 1);
   assert.equal(countManualReview(null), 0);
+});
+
+test("manual-review jobs are recognised from the print_jobs mirror", () => {
+  assert.equal(isManualReviewJob({ status: "failed", errorCode: "manual_review" }), true);
+  assert.equal(isManualReviewJob({ status: "failed", errorCode: "print_error" }), false);
+  assert.equal(isManualReviewJob({ status: "completed", errorCode: "manual_review" }), false);
+  assert.equal(isManualReviewJob(null), false);
 });
 
 test("canDo and nextSort", () => {

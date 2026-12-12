@@ -37,7 +37,7 @@ import {
 import { evaluateReconcile } from "@/lib/server/print-reconcile";
 import { authenticateDevice } from "@/lib/server/device-auth";
 import { logAuditEvent, syncOrderToPrintJob, transitionOrder } from "@/lib/server/orders";
-import { attemptProvablyUnstarted, canonFallbackBlocker, isOrderStatus, sheetsForPages, type OrderStatus } from "@/lib/server/order-state";
+import { attemptProvablyUnstarted, canonFallbackBlocker, failNeedsManualReview, isOrderStatus, sheetsForPages, type OrderStatus } from "@/lib/server/order-state";
 import { deductPaperForAttempt } from "@/lib/server/paper-deduct";
 import { isCanonPrinter } from "@/lib/server/paper-sync";
 import { cleanupOrderFiles } from "@/lib/server/files";
@@ -1102,7 +1102,8 @@ export async function POST(req: Request, ctx: Params) {
 
     const attemptId = typeof body.attemptId === "string" && body.attemptId.trim() ? body.attemptId.trim() : null;
     const reason = String(body.reason || "hardware_failure").slice(0, 500);
-    const isManualReview = Boolean(body.manualReview) || reason.toLowerCase().includes("manual_review") || reason.toLowerCase().includes("uncertain");
+    // The agent's flag is only a HINT toward manual review. Server-side evidence (below) can force it, never relax it.
+    const agentRequestedManualReview = Boolean(body.manualReview) || reason.toLowerCase().includes("manual_review") || reason.toLowerCase().includes("uncertain");
     const pagesPerSheet = Math.max(1, order.pagesPerSheet || 1);
     const reportedPages = typeof body.pagesPrinted === "number" ? Math.max(0, body.pagesPrinted) : 0;
     const now = new Date();
@@ -1115,6 +1116,7 @@ export async function POST(req: Request, ctx: Params) {
           refundCalc: ReturnType<typeof calculateRefundAmount>;
           refundStatus: string;
           totalConfirmedPages: number;
+          manualReview: boolean;
         };
     let failOutcome: FailOutcome;
 
@@ -1137,6 +1139,8 @@ export async function POST(req: Request, ctx: Params) {
         }
 
         let attemptPrinter: "kyocera_pa3500x" | "canon_gx6170" | null = null;
+        let isManualReview = agentRequestedManualReview;
+        let attemptRow: typeof devicePrintJobs.$inferSelect | null = null;
         if (attemptId) {
           const [att] = await tx
             .select()
@@ -1147,8 +1151,19 @@ export async function POST(req: Request, ctx: Params) {
             throw new Error(`ATTEMPT_NOT_FOUND:${attemptId}`);
           }
           attemptPrinter = normalizePrinter(att.printerName);
+          attemptRow = att;
+        }
 
-          if (["queued", "printing"].includes(att.status)) {
+        // Server-side evidence (R12): a plain `fail` (manualReview=false) is only an automatic failure + refund when
+        // we can PROVE nothing was printed. A bound CUPS job, confirmed pages on any attempt, or pages reported by
+        // the agent mean paper may have come out: force a human review regardless of the agent flag.
+        if (!isManualReview) {
+          const priorAttempts = await tx.select().from(devicePrintJobs).where(eq(devicePrintJobs.orderId, orderId));
+          if (failNeedsManualReview(priorAttempts, reportedPages)) isManualReview = true;
+        }
+
+        if (attemptId && attemptRow) {
+          if (["queued", "printing"].includes(attemptRow.status)) {
             await tx
               .update(devicePrintJobs)
               .set({
@@ -1231,7 +1246,7 @@ export async function POST(req: Request, ctx: Params) {
           });
         }
 
-        return { kind: "applied", finalOrderStatus, refundCalc, refundStatus, totalConfirmedPages };
+        return { kind: "applied", finalOrderStatus, refundCalc, refundStatus, totalConfirmedPages, manualReview: isManualReview };
       });
     } catch (dbErr) {
       const conflict = conflictResponse(dbErr);
@@ -1257,7 +1272,7 @@ export async function POST(req: Request, ctx: Params) {
       });
     }
 
-    if (failOutcome.refundCalc.refundableAmount > 0 && !failOutcome.refundCalc.requiresReview && !isManualReview) {
+    if (failOutcome.refundCalc.refundableAmount > 0 && !failOutcome.refundCalc.requiresReview && !failOutcome.manualReview && failOutcome.finalOrderStatus !== "requires_manual_review") {
       try {
         await executeOrderRefund({
           orderId,

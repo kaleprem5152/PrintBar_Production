@@ -2,6 +2,7 @@ import { and, desc, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { jobLogs, orders, payments, printJobs, refundTransactions, refunds } from "@/db/schema";
 import { transitionOrder } from "./server/orders";
+import { refundedPaiseAcrossLedgers } from "./server/refunds";
 import { ApiError } from "./api";
 import { notify } from "./alerts";
 import { PENDING_JOB_STATUSES } from "./constants";
@@ -45,6 +46,7 @@ const CUSTOMER_STATUS = {
   failed: "Refund failed – support reviewing",
 } as const;
 
+// LOCK ORDER for every transaction in this module (initiateRefund, applyRefundStatus): print_jobs -> payments -> orders -> refunds.
 export async function initiateRefund(
   user: { name: string },
   p: { jobId: string; amountPaise?: number; reason: string },
@@ -131,11 +133,17 @@ export async function applyRefundStatus(
   info: { gatewayRefundId?: string; gatewayStatus?: string; message?: string },
 ) {
   const out = await db.transaction(async (tx) => {
+    // LOCK ORDER (same as initiateRefund): print_jobs -> payments -> orders -> refunds.
+    // The refund row is read WITHOUT a lock first only to learn its (immutable) job/payment ids, then locked LAST and
+    // re-read, so a concurrent initiateRefund (which locks job, payment, order first) can never deadlock with us.
+    const [pre] = await tx.select({ jobId: refunds.jobId, paymentId: refunds.paymentId }).from(refunds).where(eq(refunds.id, refundId));
+    if (!pre) return null;
+    const [job] = await tx.select().from(printJobs).where(eq(printJobs.id, pre.jobId)).for("update");
+    const [pay] = await tx.select().from(payments).where(eq(payments.id, pre.paymentId)).for("update");
+    const [ord] = await tx.select({ status: orders.status }).from(orders).where(eq(orders.orderId, pre.jobId)).for("update");
     const [r] = await tx.select().from(refunds).where(eq(refunds.id, refundId)).for("update");
     if (!r || r.status === "success") return null; // terminal
     if (r.status === "failed" && status !== "success") return null;
-    const [pay] = await tx.select().from(payments).where(eq(payments.id, r.paymentId)).for("update");
-    const [job] = await tx.select().from(printJobs).where(eq(printJobs.id, r.jobId)).for("update");
     const now = new Date();
     await tx
       .update(refunds)
@@ -149,10 +157,13 @@ export async function applyRefundStatus(
       })
       .where(eq(refunds.id, r.id));
     const orderTx = tx as unknown as Parameters<typeof transitionOrder>[1];
-    const [ord] = await tx.select({ status: orders.status }).from(orders).where(eq(orders.orderId, job.id)).for("update");
     if (status === "success") {
       const refunded = pay.refundedPaise + r.amountPaise;
-      const full = refunded >= pay.amountPaise;
+      // Both ledgers count: refunds completed through refund_transactions (payments / device flow) are part of the
+      // total too, otherwise this order could be refunded twice and orders.refunded_amount would be overwritten.
+      // (The refunds row above is already 'success' inside this transaction, so it is included in the sum.)
+      const crossPaise = await refundedPaiseAcrossLedgers(tx as unknown as Parameters<typeof refundedPaiseAcrossLedgers>[0], job.id);
+      const full = Math.max(refunded, crossPaise) >= pay.amountPaise;
       if (ord && ord.status === "refund_pending") {
         await transitionOrder(
           {
@@ -161,7 +172,7 @@ export async function applyRefundStatus(
             from: ["refund_pending"],
             actor: "system:refund-gateway",
             reason: `refund ${r.refundRef} success`,
-            set: { refundedAmount: Math.round(refunded / 100), refundStatus: full ? "REFUNDED" : "PARTIALLY_REFUNDED", refundableAmount: 0 },
+            set: { refundedAmount: Math.round(Math.max(refunded, crossPaise) / 100), refundStatus: full ? "REFUNDED" : "PARTIALLY_REFUNDED", refundableAmount: 0 },
           },
           orderTx,
         );

@@ -1,6 +1,6 @@
 import "server-only";
 import { createHash, createHmac, randomBytes } from "crypto";
-import { and, desc, eq, gt, inArray, lt, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, lt, notInArray, or, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { auditEvents, devicePrintJobs, devices, orders, payments, paymentTransactions, printJobs, type OrderDoc } from "@/db/schema";
 import { PIN_TTL_HOURS } from "@/lib/config";
@@ -14,8 +14,10 @@ import {
   isValidTransition,
   mirrorJobStatus,
   mirrorPaymentStatus,
+  PIN_RELEASE_STATUSES,
   runSweep,
   runTransition,
+  settlementAudit,
   type OrderSnapshot,
   type SweepPolicy,
   type SweepStore,
@@ -418,24 +420,75 @@ export async function generatePin(exclude?: Iterable<string>): Promise<string> {
 // The transition table lives in order-state.ts (pure, tested) and is ENFORCED by transitionOrder().
 // Every writer of `orders.status` must go through transitionOrder(); see docs/ORDER_STATE_MACHINE.md.
 
-type OrdersTx = Pick<typeof db, "select" | "update" | "insert">;
+type OrdersTx = Pick<typeof db, "select" | "update" | "insert" | "execute">;
 export type OrderTransitionRequest = TransitionRequest;
 export type OrderTransitionResult = TransitionResult<OrderRow>;
 
-/** Drizzle implementation of the transition port. `exec` is `db` or an open transaction. */
-function drizzleTransitionStore(exec: OrdersTx): SweepStore<OrderRow> {
-  return {
+const SWEEP_LEASE_KEY = "orders.sweep";
+
+/**
+ * Drizzle implementation of the transition port. `exec` is `db` (root) or an open transaction.
+ * On the root store `transaction()` opens a real transaction and hands the callback a store bound to it;
+ * on a transaction-bound store it just runs the callback (already inside the transaction).
+ */
+function drizzleTransitionStore(exec: OrdersTx, root = false): SweepStore<OrderRow> {
+  let leaseToken: string | null = null;
+  const store: SweepStore<OrderRow> = {
+    async transaction(fn) {
+      if (!root) return fn(store);
+      return (db as unknown as { transaction: <R>(f: (t: OrdersTx) => Promise<R>) => Promise<R> }).transaction((t) =>
+        fn(drizzleTransitionStore(t as unknown as OrdersTx, false)),
+      );
+    },
+    /**
+     * Single-flight for the sweep across the cron path and the in-process scheduler (and replicas): one atomic
+     * INSERT/UPDATE on a settings row guarded by its updated_at (same technique as cleanup-scheduler; no session
+     * advisory locks, they break behind the transaction pooler). A crashed holder's lease simply expires.
+     */
+    async tryAcquireLease(_now, leaseMs) {
+      const token = randomBytes(8).toString("hex");
+      const r = await exec.execute(sql`
+        INSERT INTO settings (key, value, updated_at, updated_by_name)
+        VALUES (${SWEEP_LEASE_KEY}, ${JSON.stringify({ token })}::jsonb, now(), 'order-sweep')
+        ON CONFLICT (key) DO UPDATE
+          SET value = EXCLUDED.value, updated_at = now(), updated_by_name = 'order-sweep'
+          WHERE settings.updated_at < now() - (${Math.max(1, Math.floor(leaseMs / 1000))}::int * interval '1 second')
+        RETURNING key`);
+      const got = ((r as unknown as { rows?: unknown[] }).rows?.length ?? 0) === 1;
+      if (got) leaseToken = token;
+      return got;
+    },
+    async releaseLease() {
+      if (!leaseToken) return;
+      const token = leaseToken;
+      leaseToken = null;
+      // Expire it immediately (only if still ours) so the next run need not wait for the lease to age out.
+      await exec.execute(sql`
+        UPDATE settings SET updated_at = now() - interval '1 day'
+        WHERE key = ${SWEEP_LEASE_KEY} AND value->>'token' = ${token}`);
+    },
     async lock(orderId) {
       const q = exec.select().from(orders).where(eq(orders.orderId, orderId));
       // `.for("update")` exists on selects bound to a transaction; harmless (row lock) on a single statement.
       const [row] = await (q as unknown as { for: (m: string) => Promise<OrderRow[]> }).for("update");
       return row ?? null;
     },
-    async cas(orderId, fromStatuses, patch) {
+    async cas(orderId, fromStatuses, patch, guard) {
       const [row] = await exec
         .update(orders)
         .set(patch as Partial<typeof orders.$inferInsert>)
-        .where(and(eq(orders.orderId, orderId), inArray(orders.status, [...fromStatuses] as OrderRow["status"][])))
+        .where(
+          and(
+            eq(orders.orderId, orderId),
+            inArray(orders.status, [...fromStatuses] as OrderRow["status"][]),
+            // Postgres keeps microseconds, JS Dates milliseconds: compare at millisecond precision.
+            guard
+              ? guard.updatedAt
+                ? sql`date_trunc('milliseconds', ${orders.updatedAt}) = ${guard.updatedAt.toISOString()}::timestamptz`
+                : sql`${orders.updatedAt} is null`
+              : undefined,
+          ),
+        )
         .returning();
       return row ?? null;
     },
@@ -447,24 +500,28 @@ function drizzleTransitionStore(exec: OrdersTx): SweepStore<OrderRow> {
         details: { kind: "order_transition", from: e.from, to: e.to, reason: e.reason, noop: e.noop, ...(e.details ?? {}) },
       });
     },
-    async listCandidates(now, limit) {
-      const activeMinAge = new Date(now.getTime() - 60_000);
+    async listCandidates(now, policy, limit, excludeIds) {
+      // The lease / expiry predicates of decideSweep are evaluated HERE, in SQL, so rows that are merely waiting
+      // (e.g. paid and not yet expired) can never fill the page and starve the rows that need action.
+      const ago = (ms: number) => new Date(now.getTime() - ms);
+      const due = or(
+        and(eq(orders.status, "paid"), lt(orders.expiresAt, now)),
+        and(inArray(orders.status, ["pin_accepted", "queued", "claimed"]), lt(orders.updatedAt, ago(policy.unstartedLeaseMs))),
+        and(eq(orders.status, "processing"), lt(orders.updatedAt, ago(policy.processingLeaseMs))),
+        and(inArray(orders.status, ["printing", "fallback_printing", "fallback_pending"]), lt(orders.updatedAt, ago(policy.printingLeaseMs))),
+        and(inArray(orders.status, [...PIN_RELEASE_STATUSES] as OrderRow["status"][]), sql`${orders.pin} is not null`),
+      );
+      // Priority: stuck in-flight, stuck unstarted, terminal rows holding a PIN, expired uncollected; oldest first.
+      const priority = sql`case
+        when ${orders.status} in ('processing','printing','fallback_printing','fallback_pending') then 0
+        when ${orders.status} in ('pin_accepted','queued','claimed') then 1
+        when ${orders.status} = 'paid' then 3
+        else 2 end`;
       return exec
         .select()
         .from(orders)
-        .where(
-          or(
-            and(
-              inArray(orders.status, ["paid", "pin_accepted", "queued", "claimed", "processing", "printing", "fallback_pending", "fallback_printing"]),
-              or(lt(orders.updatedAt, activeMinAge), lt(orders.expiresAt, now)),
-            ),
-            and(
-              inArray(orders.status, ["completed", "refunded", "cancelled", "refund_pending", "requires_manual_review", "failed"]),
-              sql`${orders.pin} is not null`,
-            ),
-          ),
-        )
-        .orderBy(orders.updatedAt)
+        .where(and(due, excludeIds.length > 0 ? notInArray(orders.orderId, [...excludeIds]) : undefined))
+        .orderBy(priority, orders.updatedAt)
         .limit(limit);
     },
     async flagOpenAttempts(orderId, reason, now) {
@@ -483,13 +540,14 @@ function drizzleTransitionStore(exec: OrdersTx): SweepStore<OrderRow> {
           and(
             eq(orders.orderId, orderId),
             sql`${orders.pin} is not null`,
-            inArray(orders.status, ["completed", "refunded", "cancelled", "refund_pending", "requires_manual_review", "failed"]),
+            inArray(orders.status, [...PIN_RELEASE_STATUSES] as OrderRow["status"][]),
           ),
         )
         .returning({ id: orders.id });
       return rows.length > 0;
     },
   };
+  return store;
 }
 
 /**
@@ -519,9 +577,9 @@ export async function transitionOrder(req: TransitionRequest, tx?: OrdersTx): Pr
  * NEVER reprints and NEVER marks anything completed. Safe to run concurrently / repeatedly (CAS + idempotent).
  */
 export async function sweepStuckOrders(opts: { now?: Date; policy?: Partial<SweepPolicy> } = {}) {
-  const store = drizzleTransitionStore(db);
+  const store = drizzleTransitionStore(db as unknown as OrdersTx, true);
   const base = await runSweep(store, { now: opts.now, policy: { ...DEFAULT_SWEEP_POLICY, ...(opts.policy ?? {}) } });
-  // Each transition ran on its own statement (CAS) so mirrors can be refreshed afterwards.
+  // Each order was swept in its own committed transaction (lock, re-decide, flag, CAS, audit); mirrors refresh after COMMIT.
   for (const t of base.transitioned) await syncOrderToPrintJob(t.orderId);
   return base;
 }
@@ -963,26 +1021,35 @@ export async function markOrderPaid(params: {
   const pinHash = hashPin(params.pin);
 
   try {
-    const [u] = await db
-      .update(orders)
-      .set({
-        status: "paid",
-        pin: params.pin,
-        pinHash,
-        pinAttempts: 0,
-        pinLockedUntil: null,
-        cashfreePaymentId: params.paymentId,
-        paymentMethod: params.paymentMethod ?? "upi",
-        paidAt: now,
-        expiresAt,
-        updatedAt: now,
-      })
-      // Atomic guard: only an unpaid order can become paid. Webhook, verify,
-      // order polling and reconciliation all call this concurrently; without the
-      // guard each call issued a new PIN, and finished/refunded orders were reset
-      // to `paid` (reprint after refund).
-      .where(and(eq(orders.orderId, params.orderId), inArray(orders.status, [...PAYABLE_STATUSES])))
-      .returning();
+    const u = await db.transaction(async (tx) => {
+      const [prior] = await tx.select({ status: orders.status }).from(orders).where(eq(orders.orderId, params.orderId)).for("update");
+      const [row] = await tx
+        .update(orders)
+        .set({
+          status: "paid",
+          pin: params.pin,
+          pinHash,
+          pinAttempts: 0,
+          pinLockedUntil: null,
+          cashfreePaymentId: params.paymentId,
+          paymentMethod: params.paymentMethod ?? "upi",
+          paidAt: now,
+          expiresAt,
+          updatedAt: now,
+        })
+        // Atomic guard: only an unpaid order can become paid. Webhook, verify,
+        // order polling and reconciliation all call this concurrently; without the
+        // guard each call issued a new PIN, and finished/refunded orders were reset
+        // to `paid` (reprint after refund).
+        .where(and(eq(orders.orderId, params.orderId), inArray(orders.status, [...PAYABLE_STATUSES])))
+        .returning();
+      if (row) {
+        await drizzleTransitionStore(tx as unknown as OrdersTx).audit(
+          settlementAudit({ orderId: row.orderId, from: prior?.status ?? "unknown", source: "mark_order_paid", paymentId: params.paymentId }),
+        );
+      }
+      return row;
+    });
     if (u) {
       await syncOrderToPrintJob(u);
       return u;
@@ -1066,6 +1133,13 @@ async function settleOnce(
 
   try {
     const out = await db.transaction(async (tx) => {
+      // Row lock only to read the pre-transition status for the audit row; the guarded UPDATE below stays the
+      // single atomic CAS (status IN PAYABLE) and the only thing that issues the PIN.
+      const [prior] = await tx
+        .select({ status: orders.status })
+        .from(orders)
+        .where(eq(orders.orderId, params.orderId))
+        .for("update");
       const [u] = await tx
         .update(orders)
         .set({
@@ -1087,6 +1161,10 @@ async function settleOnce(
         const [current] = await tx.select().from(orders).where(eq(orders.orderId, params.orderId));
         return { order: current ?? null, transitioned: false };
       }
+      // Same transaction as the UPDATE: audited iff the transition really happened (rolled back with it on a PIN collision).
+      await drizzleTransitionStore(tx as unknown as OrdersTx).audit(
+        settlementAudit({ orderId: u.orderId, from: prior?.status ?? "unknown", source: params.source, paymentId: params.paymentId }),
+      );
       await tx
         .insert(paymentTransactions)
         .values({
@@ -1139,11 +1217,20 @@ export async function markPaymentFailed(params: {
 }): Promise<boolean> {
   const now = new Date();
   const row = await db.transaction(async (tx) => {
-    const [u] = await tx
-      .update(orders)
-      .set({ status: "payment_failed", updatedAt: now })
-      .where(and(eq(orders.orderId, params.orderId), inArray(orders.status, ["pending_payment", "payment_pending"])))
-      .returning();
+    // Central writer: transition-table check + audit row + status CAS, inside this transaction.
+    const res = await transitionOrder(
+      {
+        orderId: params.orderId,
+        to: "payment_failed",
+        from: ["pending_payment", "payment_pending"],
+        actor: "system:payment",
+        reason: "payment_failed",
+        details: { paymentStatus: params.paymentStatus, ...(params.cfPaymentId ? { paymentId: params.cfPaymentId } : {}) },
+        now,
+      },
+      tx as unknown as OrdersTx,
+    );
+    const u = res.ok && !res.noop ? res.order : undefined;
     if (u && params.cfPaymentId) {
       await tx
         .insert(paymentTransactions)
@@ -1415,6 +1502,8 @@ export async function logAuditEvent(params: {
 }
 
 
+const RESERVATION_STALE_MS = 2 * 60_000;
+
 /**
  * Failed PIN lookups across ALL clients in the last `windowMs`.
  * Stored in audit_events, so it survives restarts and cannot be dodged by
@@ -1422,6 +1511,9 @@ export async function logAuditEvent(params: {
  */
 export async function countRecentPinFailures(windowMs: number): Promise<number> {
   const since = new Date(Date.now() - windowMs);
+  // A reservation row that is still `attempt_reserved` after RESERVATION_STALE_MS was never finalised (the request
+  // crashed between reserve and outcome), so it counts as a failure. Fresh ones are in-flight and not counted yet.
+  const staleBefore = new Date(Date.now() - RESERVATION_STALE_MS);
   const [row] = await db
     .select({ n: sql<number>`count(*)::int` })
     .from(auditEvents)
@@ -1429,7 +1521,10 @@ export async function countRecentPinFailures(windowMs: number): Promise<number> 
       and(
         eq(auditEvents.eventType, "pin_verified"),
         gt(auditEvents.createdAt, since),
-        sql`${auditEvents.details}->>'outcome' = 'failed_not_found'`,
+        or(
+          sql`${auditEvents.details}->>'outcome' = 'failed_not_found'`,
+          and(sql`${auditEvents.details}->>'outcome' = 'attempt_reserved'`, lt(auditEvents.createdAt, staleBefore)),
+        ),
       ),
     );
   return row?.n ?? 0;
