@@ -301,6 +301,11 @@ class CupsManager:
 
         Keys:
           state                  pending|held|processing|stopped|canceled|aborted|completed|unknown
+                                 plus completed_with_errors|terminal_unknown (finished without
+                                 job-completed-successfully). ONLY "completed" is a successful print;
+                                 "unknown" = CUPS has no readable record (never read as processing)
+          reason                 job-state-reasons / lpstat Alerts, comma separated
+          raw                    lpstat block text (evidence), lpstat source only
           impressions_completed  int, or None when CUPS/the printer does not report it (NEVER 0 by default)
           sheets_completed       int, or None when not reported
           progress_available     True only if impressions_completed is a measured value
@@ -314,83 +319,176 @@ class CupsManager:
             "impressions_completed": None,
             "sheets_completed": None,
             "progress_available": False,
-            "is_active": True,
+            "is_active": False,
             "verified": False,
             "source": "none",
+            "reason": "",
+            "raw": "",
         }
 
         if not cups_job_id or cups_job_id in ("unknown_job_id", "UNKNOWN/RECONCILIATION_REQUIRED"):
             return result
 
-        # 1 + 2: structured IPP attributes (pycups first, then ipptool)
+        # 1 + 2: structured IPP attributes (pycups first, then ipptool). CUPS keeps finished jobs in
+        # its history, so a job that completed between polls is still answered here.
         for fetch in (ipp_query.job_attributes_pycups, ipp_query.job_attributes_ipptool):
             attrs = fetch(cups_job_id)
             if attrs:
-                result["state"] = attrs["state"]
+                reasons = [r.strip().lower() for r in str(attrs.get("reasons") or "").split(",") if r.strip()]
+                state = attrs["state"]
+                if attrs.get("state_code") == 9:
+                    # Finished: only job-completed-successfully counts as printed.
+                    state = completed_state_from_reasons(reasons)
+                result["state"] = state
+                result["reason"] = ",".join(reasons)
                 result["impressions_completed"] = attrs["impressions_completed"]
                 result["sheets_completed"] = attrs["sheets_completed"]
                 result["progress_available"] = attrs["impressions_completed"] is not None
-                result["is_active"] = attrs["state_code"] in (3, 4, 5)
-                result["verified"] = True
+                result["is_active"] = attrs["state_code"] in (3, 4, 5, 6)
+                result["verified"] = state != "terminal_unknown"
                 result["source"] = attrs["method"]
                 return result
 
-        # 3: lpstat text (never reports impressions on stock CUPS; parsed if a build does)
+        # 3: lpstat text, scoped to the job's queue: the active list first, then completed history,
+        # matching the EXACT job id. `lpstat -l <job>` lists unfinished jobs only and answers a
+        # finished job with empty output and exit 0, so an empty reply is never read as "processing".
+        queue = cups_job_id.rsplit("-", 1)[0] if "-" in cups_job_id else ""
         try:
-            res = subprocess.run(
-                ["lpstat", "-l", cups_job_id], capture_output=True, text=True, timeout=5
-            )
-            if res.returncode == 0 and (res.stdout or "").strip():
-                output = res.stdout.lower()
-                impr_match = re.search(r"job-impressions-completed[:=]\s*(\d+)", output)
-                if impr_match:
-                    result["impressions_completed"] = int(impr_match.group(1))
-                    result["progress_available"] = True
+            active_args = ["lpstat", "-W", "not-completed", "-l", "-o"] + ([queue] if queue else [])
+            active = self._run_lpstat(active_args)
+            if active is not None and active.returncode == 0:
+                block = find_lpstat_job_block(active.stdout, cups_job_id)
+                if block is not None:
+                    return classify_active_block(block, result)
 
-                sheets_match = re.search(r"job-media-sheets-completed[:=]\s*(\d+)", output)
-                if sheets_match:
-                    result["sheets_completed"] = int(sheets_match.group(1))
-
-                status_text = re.sub(r"job-[a-z0-9\-]+-completed", "", output)
-                if re.search(r"\b(completed|finished)\b", status_text):
-                    result["state"] = "completed"
-                    result["is_active"] = False
-                elif re.search(r"\b(stopped|failed)\b", status_text):
-                    result["state"] = "stopped"
-                    result["is_active"] = False
-                elif re.search(r"\b(canceled|cancelled|aborted)\b", status_text):
-                    result["state"] = "canceled"
-                    result["is_active"] = False
-                elif re.search(r"\b(pending|held)\b", status_text):
-                    result["state"] = "pending"
-                    result["is_active"] = True
-                else:
-                    result["state"] = "processing"
-                    result["is_active"] = True
-
-                result["verified"] = True
-                result["source"] = "lpstat"
-                return result
-
-            # Not in the active list: look in the completed history.
-            comp_res = subprocess.run(
-                ["lpstat", "-W", "completed", "-l", cups_job_id],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            if comp_res.returncode == 0 and (comp_res.stdout or "").strip():
-                result["state"] = "completed"
-                result["is_active"] = False
-                result["verified"] = True
-                result["source"] = "lpstat"
-                return result
+            done_args = ["lpstat", "-W", "completed", "-l", "-o"] + ([queue] if queue else [])
+            done = self._run_lpstat(done_args)
+            if done is not None and done.returncode == 0:
+                block = find_lpstat_job_block(done.stdout, cups_job_id)
+                if block is not None:
+                    return classify_completed_block(block, result)
         except FileNotFoundError:
-            result["state"] = "unknown"
             result["is_active"] = False
-            result["verified"] = False
             return result
         except Exception as e:
-            logger.debug(f"Could not read lpstat progress for {cups_job_id}: {e}")
+            logger.debug("Could not read lpstat progress for %s: %s", cups_job_id, e)
 
+        # Found nowhere: unknown (never "processing"). Callers treat unknown as unconfirmed.
+        result["is_active"] = False
         return result
+
+    @staticmethod
+    def _run_lpstat(args: List[str]):
+        env = dict(os.environ)
+        env["LC_ALL"] = "C"
+        env["LANG"] = "C"
+        return subprocess.run(args, capture_output=True, text=True, timeout=10, env=env)
+
+
+# ---------------------------------------------------------------------------
+# lpstat parsing helpers (pure; unit-tested with captured lpstat output)
+# ---------------------------------------------------------------------------
+
+_SUCCESS_REASON = "job-completed-successfully"
+
+
+def find_lpstat_job_block(output: str, cups_job_id: str) -> Optional[List[str]]:
+    """
+    Return the lines of the `lpstat -l` block for exactly `cups_job_id`, or None.
+
+    A block starts with an unindented header line whose first field is the job id
+    (e.g. "PRINTBAR_KYOCERA-38  printbar  1024  Mon Dec  1 14:08:12 2026") and
+    continues over the indented lines below it. Matching the whole first field means
+    "PRINTBAR_KYOCERA-3" never matches "PRINTBAR_KYOCERA-38".
+    """
+    if not output or not cups_job_id:
+        return None
+    lines = output.splitlines()
+    for i, line in enumerate(lines):
+        if not line or line[0].isspace():
+            continue
+        fields = line.split()
+        if not fields or fields[0] != cups_job_id:
+            continue
+        block = [line]
+        for nxt in lines[i + 1:]:
+            if nxt and not nxt[0].isspace():
+                break
+            block.append(nxt)
+        return block
+    return None
+
+
+def _block_alerts(block: List[str]) -> List[str]:
+    reasons: List[str] = []
+    for line in block[1:]:
+        stripped = line.strip()
+        if stripped.lower().startswith("alerts:"):
+            reasons.extend(r.strip().lower() for r in stripped.split(":", 1)[1].replace(",", " ").split() if r.strip())
+    return reasons
+
+
+def _block_counters(block: List[str], result: Dict[str, Any]) -> None:
+    text = "\n".join(block).lower()
+    impr = re.search(r"job-impressions-completed[:=]\s*(\d+)", text)
+    if impr:
+        result["impressions_completed"] = int(impr.group(1))
+        result["progress_available"] = True
+    sheets = re.search(r"job-media-sheets-completed[:=]\s*(\d+)", text)
+    if sheets:
+        result["sheets_completed"] = int(sheets.group(1))
+
+
+def completed_state_from_reasons(reasons: List[str]) -> str:
+    """Map the job-state-reasons of a finished job to an agent state."""
+    rs = [r.lower() for r in reasons]
+    if any("canceled" in r or "cancelled" in r for r in rs):
+        return "canceled"
+    if any("aborted" in r for r in rs):
+        return "aborted"
+    if any("with-errors" in r or "with-warnings" in r for r in rs):
+        return "completed_with_errors"
+    if _SUCCESS_REASON in rs:
+        return "completed"
+    return "terminal_unknown"
+
+
+def classify_active_block(block: List[str], base: Dict[str, Any]) -> Dict[str, Any]:
+    """Classify a job found in `lpstat -W not-completed -l` output."""
+    result = dict(base)
+    reasons = _block_alerts(block)
+    _block_counters(block, result)
+    if any(r in ("job-stopped", "printer-stopped") for r in reasons):
+        state = "stopped"
+    elif any(r.startswith("job-hold") or r == "job-held" for r in reasons):
+        state = "held"
+    elif reasons == ["none"] or "job-incoming" in reasons or "job-queued" in reasons:
+        state = "pending"
+    else:
+        state = "processing"
+    result.update({
+        "state": state,
+        "reason": ",".join(reasons),
+        "is_active": True,
+        "verified": True,
+        "source": "lpstat",
+        "raw": "\n".join(block)[:500],
+    })
+    return result
+
+
+def classify_completed_block(block: List[str], base: Dict[str, Any]) -> Dict[str, Any]:
+    """Classify a job found in `lpstat -W completed -l` (which also lists canceled/aborted jobs)."""
+    result = dict(base)
+    reasons = _block_alerts(block)
+    _block_counters(block, result)
+    state = completed_state_from_reasons(reasons)
+    result.update({
+        "state": state,
+        "reason": ",".join(reasons),
+        "is_active": False,
+        "verified": state != "terminal_unknown",
+        "source": "lpstat",
+        "raw": "\n".join(block)[:500],
+    })
+    return result

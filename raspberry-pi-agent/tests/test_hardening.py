@@ -226,13 +226,15 @@ class PipelineBehaviourTests(AgentTestCase):
 
     def test_complete_requires_cups_completed_state(self):
         a = self.make_agent()
-        # job never reaches 'completed' within the timeout -> must NOT report completion
+        # job never reaches 'completed' within the monitor window -> must NOT report completion, and
+        # (incident PB-2026-00045) must NOT report failure either: it is handed to the reconciler, which
+        # flags manual review + cancels only after DEFERRED_MONITOR_DEADLINE_SECONDS.
         with patch.object(agent_mod.time, "time", side_effect=[0, 0, 1, 2, 5000, 5000, 5000, 5000, 5000, 5000, 5000, 5000]):
             rec = self.run_pipeline(a, order="ORD-STUCK", progress=[{"state": "processing", "impressions_completed": None}])
         self.assertEqual(rec["complete"], [])
-        self.assertEqual(self.job_status("ORD-STUCK"), "manual_review")
-        self.assertEqual(rec["calls"][0], "flag")
-        rec["cancel_job"].assert_called_once_with("PRINTBAR_KYOCERA-1")  # cannot print later after refund
+        self.assertEqual(rec["fail"], [])
+        self.assertEqual(self.job_status("ORD-STUCK"), "awaiting_cups")
+        rec["cancel_job"].assert_not_called()
 
     def test_measured_progress_converts_impressions_to_logical_pages(self):
         a = self.make_agent()

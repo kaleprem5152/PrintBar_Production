@@ -50,6 +50,10 @@ from config import (
     AGENT_STATE_FILE,
     DRAIN_FLAG_FILE,
     OUTBOX_PARK_AFTER,
+    DEFERRED_MONITOR_DEADLINE_SECONDS,
+    RECONCILE_INTERVAL_SECONDS,
+    MANUAL_REVIEW_RECHECK_INTERVAL_SECONDS,
+    MANUAL_REVIEW_RECHECK_WINDOW_HOURS,
     HISTORY_RETENTION_DAYS,
     SHUTDOWN_JOB_WAIT_SECONDS,
     LOG_LEVEL,
@@ -81,6 +85,13 @@ from db import (
     cleanup_old_nonces,
     prune_history,
     record_printer_state,
+    set_job_status,
+    get_job,
+    get_outbox_event,
+    has_unsynced_outbox,
+    get_deferred_attempts,
+    get_manual_review_recheck_candidates,
+    set_attempt_reconcile_state,
 )
 from cups_manager import CupsManager
 from fan_config import load_fan_config
@@ -106,6 +117,11 @@ logging.basicConfig(
 logger = logging.getLogger("printbar.agent")
 
 UNCERTAIN_JOB_ID = "UNKNOWN/RECONCILIATION_REQUIRED"
+
+# CUPS states (see CupsManager.get_job_progress). Only "completed" is a successful print.
+CUPS_ACTIVE_STATES = ("pending", "held", "processing")
+# A job that ended, or stopped, without a clean "job-completed-successfully".
+CUPS_FAULT_STATES = ("stopped", "canceled", "aborted", "completed_with_errors", "terminal_unknown")
 
 # Backend 'fail' handler flags manual review if the reason contains either of these words,
 # which would defeat the automatic refund. Pre-print reasons must never contain them.
@@ -163,6 +179,8 @@ class PrintBarAgent:
         self.last_outbox_flush_time = 0.0
         self.last_nonce_cleanup_time = 0.0
         self.last_prune_time = 0.0
+        self.last_reconcile_time = 0.0
+        self.last_manual_recheck_time = 0.0
         self.last_sweep_time = time.time()
         self.last_state_write = 0.0
         self.last_watchdog_time = 0.0
@@ -314,6 +332,12 @@ class PrintBarAgent:
         for job in jobs:
             order_id = job["order_id"]
             pages_to_print = job.get("pages_to_print", 0) or 0
+
+            if job.get("status") == "awaiting_cups":
+                # Owned by reconcile_deferred_attempts(), which re-checks CUPS on every pass.
+                logger.info("Job %s is awaiting CUPS confirmation; leaving it to the reconciler.", order_id)
+                continue
+
             attempts = get_attempts_for_order(order_id)
             open_submitted = [a for a in attempts if a.get("cups_job_id") and not a.get("result")]
 
@@ -326,7 +350,8 @@ class PrintBarAgent:
             )
 
             if open_submitted:
-                all_acked = True
+                flagged = False
+                deferred = False
                 for att in open_submitted:
                     att_pk = att["id"]
                     att_uid = att.get("attempt_id")
@@ -346,7 +371,12 @@ class PrintBarAgent:
                     sheets = prog.get("sheets_completed") or 0
 
                     if cups_state == "completed" and prog.get("verified"):
-                        att_pages = max(att.get("pages_printed") or 0, sheets) if sheets > 0 else (att.get("pages_printed") or pages_to_print)
+                        if att.get("pages_expected"):
+                            att_pages = int(att["pages_expected"])
+                        elif sheets > 0:
+                            att_pages = max(att.get("pages_printed") or 0, sheets)
+                        else:
+                            att_pages = att.get("pages_printed") or pages_to_print
                         logger.info(
                             "Attempt %s (CUPS %s) confirmed completed by CUPS (%d sheets).",
                             att_uid,
@@ -361,16 +391,29 @@ class PrintBarAgent:
                             sheets_printed=sheets,
                             ended=True,
                         )
-                        ack = self._report_complete(
+                        # Deterministic eventId + durable outbox: an unacknowledged completion is retried,
+                        # it never turns into a failure.
+                        self._report_complete(
                             order_id,
                             att_pages,
                             cups_id,
                             attempt_id=att_uid,
                             printer=printer_q,
                         )
-                        if not ack:
-                            all_acked = False
-                    elif cups_state in ("stopped", "canceled", "aborted"):
+                    elif cups_state in CUPS_ACTIVE_STATES and prog.get("verified"):
+                        # CUPS still has the job (queued/printing). It is neither failed nor completed:
+                        # the background reconciler keeps checking the exact job id.
+                        logger.warning(
+                            "Attempt %s (CUPS %s) is still %s in CUPS after restart; deferring to reconciler.",
+                            att_uid, cups_id, cups_state,
+                        )
+                        update_print_attempt(
+                            att_pk,
+                            cups_state=cups_state,
+                            error_msg="MONITOR_TIMEOUT: agent restarted while the job was still in CUPS; deferred to reconciler",
+                        )
+                        deferred = True
+                    elif cups_state in CUPS_FAULT_STATES:
                         logger.warning("Attempt %s (CUPS %s) was %s at impression %d.", att_uid, cups_id, cups_state, impr)
                         update_print_attempt(
                             att_pk,
@@ -389,10 +432,11 @@ class PrintBarAgent:
                             pages_printed=impr,
                             reason=f"CUPS stopped before agent restart ({cups_state}). Requires manual review.",
                             attempt_id=att_uid,
+                            manual_review=True,
                         )
                         if cups_state == "stopped":
                             self._cancel_leftover_cups_job(cups_id, "stopped job found at startup, flagged")
-                        all_acked = False
+                        flagged = True
                         break
                     else:
                         logger.warning("Attempt %s (CUPS %s) output uncertain after restart. Flagging MANUAL_REVIEW.", att_uid, cups_id)
@@ -412,29 +456,49 @@ class PrintBarAgent:
                             pages_printed=job.get("pages_printed", 0),
                             reason="Agent restarted during execution. Physical delivery uncertain. Flagged for manual review.",
                             attempt_id=att_uid,
+                            manual_review=True,
                         )
                         if cups_state in ("pending", "held"):
                             # Not started yet: it would print later, after an operator has refunded.
                             self._cancel_leftover_cups_job(cups_id, "pending job found at startup, flagged")
-                        all_acked = False
+                        flagged = True
                         break
 
-                if all_acked and not any(a.get("result") in ("failed", "manual_review") for a in attempts):
+                if flagged:
+                    continue
+                if deferred:
+                    set_job_status(order_id, "awaiting_cups", "Agent restarted while CUPS job(s) were still active")
+                    continue
+                if self._job_fully_printed(order_id, pages_to_print):
                     mark_job_completed(order_id)
+                else:
+                    logger.warning("Job %s: attempts confirmed but pages do not cover the order; flagging for MANUAL_REVIEW.", order_id)
+                    mark_job_manual_review(order_id, "Recovered attempts do not cover every page of the order. Physical delivery unverified.")
+                    self._report_failure(
+                        order_id,
+                        pages_printed=job.get("pages_printed", 0),
+                        reason="Agent restarted during execution. Physical delivery uncertain. Flagged for manual review.",
+                        manual_review=True,
+                    )
                 continue
 
             # No open CUPS submission. If every attempt already finished 'completed' and the printed
             # total covers the order, only the cloud acknowledgement is outstanding: the completion
             # events are in the durable outbox and will be delivered. Do NOT flag manual review.
             completed = [a for a in attempts if a.get("result") == "completed"]
-            done_pages = sum((a.get("pages_printed") or 0) for a in completed)
-            if (
-                completed
-                and len(completed) == len(attempts)
-                and done_pages >= pages_to_print
-            ):
+            if completed and self._job_fully_printed(order_id, pages_to_print):
+                # The completion may never have reached the outbox (crash between the local result and
+                # the report). Re-send each one: the deterministic eventId makes it idempotent.
+                for att in completed:
+                    self._report_complete(
+                        order_id,
+                        int(att.get("pages_expected") or att.get("pages_printed") or pages_to_print or 1),
+                        att.get("cups_job_id"),
+                        attempt_id=att.get("attempt_id"),
+                        printer=att.get("printer_queue") or job.get("printer_name"),
+                    )
                 logger.info(
-                    "Job %s: all %d attempt(s) completed before the restart; outbox will deliver the completion events.",
+                    "Job %s: all %d attempt(s) completed before the restart; completion re-sent, not failed.",
                     order_id, len(completed),
                 )
                 mark_job_completed(order_id)
@@ -449,7 +513,246 @@ class PrintBarAgent:
                 order_id,
                 pages_printed=job.get("pages_printed", 0),
                 reason="Agent restarted during execution. Physical delivery uncertain. Flagged for manual review.",
+                manual_review=True,
             )
+
+    @staticmethod
+    def _job_fully_printed(order_id: str, pages_to_print: int) -> bool:
+        """Every non-superseded attempt completed AND together they cover every page of the order."""
+        attempts = [a for a in get_attempts_for_order(order_id) if a.get("result") != "superseded"]
+        if not attempts or not all(a.get("result") == "completed" for a in attempts):
+            return False
+        done = sum(int(a.get("pages_expected") or a.get("pages_printed") or 0) for a in attempts)
+        return done >= int(pages_to_print or 0)
+
+    @staticmethod
+    def _all_attempts_completed(order_id: str) -> bool:
+        attempts = [a for a in get_attempts_for_order(order_id) if a.get("result") != "superseded"]
+        return bool(attempts) and all(a.get("result") == "completed" for a in attempts)
+
+    # ------------------------------------------------------------------
+    # Background completion reconciler (incident PB-2026-00045)
+    # ------------------------------------------------------------------
+
+    def reconcile_deferred_attempts(self, force: bool = False) -> None:
+        """
+        Finish attempts whose completion the in-line monitor could not confirm.
+
+        Runs every RECONCILE_INTERVAL_SECONDS from the main loop. For each attempt it asks
+        CUPS (active list and completed history) about the exact bound job id:
+          completed            -> report completion
+          fault state          -> MANUAL_REVIEW (never resubmitted)
+          still active/unknown -> keep waiting until DEFERRED_MONITOR_DEADLINE_SECONDS,
+                                  then MANUAL_REVIEW ("completion unverified")
+        """
+        now = time.time()
+        if not force and now - self.last_reconcile_time < RECONCILE_INTERVAL_SECONDS:
+            return
+        self.last_reconcile_time = now
+
+        attempts = get_deferred_attempts()
+        if not attempts:
+            return
+
+        completed_orders = set()
+        for att in attempts:
+            self._pet_watchdog()
+            order_id = att["order_id"]
+            att_pk = att["id"]
+            att_uid = att.get("attempt_id")
+            cups_id = att["cups_job_id"]
+            printer_q = att.get("printer_queue") or KYOCERA_QUEUE
+            pages = int(att.get("pages_expected") or att.get("job_pages_to_print") or 1)
+
+            prog = self.cups.get_job_progress(cups_id)
+            state = prog.get("state")
+
+            if state == "completed" and prog.get("verified"):
+                logger.info("Deferred attempt %s (CUPS %s) confirmed completed by CUPS.", att_uid, cups_id)
+                update_print_attempt(
+                    att_pk,
+                    cups_state="completed",
+                    result="completed",
+                    pages_printed=pages,
+                    sheets_printed=prog.get("sheets_completed") or 0,
+                    ended=True,
+                )
+                self._report_complete(order_id, pages, cups_id, attempt_id=att_uid, printer=printer_q)
+                completed_orders.add(order_id)
+                continue
+
+            age = int(att.get("age_seconds") or 0)
+            if state in CUPS_FAULT_STATES or age >= DEFERRED_MONITOR_DEADLINE_SECONDS:
+                if state in CUPS_FAULT_STATES:
+                    why = f"CUPS job {cups_id} ended '{state}' ({prog.get('reason') or 'no reason'}) after the monitor timed out"
+                else:
+                    why = (
+                        f"MONITOR_TIMEOUT: completion unverified after {age}s "
+                        f"(last CUPS state '{state}') for CUPS job {cups_id}"
+                    )
+                logger.warning("Deferred attempt %s: %s. Flagging MANUAL_REVIEW.", att_uid, why)
+                update_print_attempt(att_pk, cups_state=str(state or "unknown"), result="manual_review", error_msg=why, ended=True)
+                mark_job_manual_review(order_id, why)
+                self._report_failure(
+                    order_id,
+                    0,
+                    f"MANUAL_REVIEW: {why}. Output uncertain; not reprinted.",
+                    attempt_id=att_uid,
+                    manual_review=True,
+                )
+                # Flag is persisted (SQLite + outbox): only now remove a job that could still print later.
+                if state in CUPS_ACTIVE_STATES or state == "stopped":
+                    self._cancel_if_still_queued(cups_id)
+                continue
+            # Still printing or not visible yet: check again next pass.
+
+        for order_id in completed_orders:
+            job = get_job(order_id) or {}
+            if job.get("status") == "awaiting_cups" and self._job_fully_printed(order_id, job.get("pages_to_print") or 0):
+                mark_job_completed(order_id)
+                logger.info("Job %s completed after deferred CUPS confirmation.", order_id)
+
+    def recheck_manual_review_attempts(self, force: bool = False) -> None:
+        """
+        Upgrade attempts that were flagged only because completion could not be confirmed,
+        once CUPS job history proves the exact bound job completed successfully.
+        """
+        now = time.time()
+        if not force and now - self.last_manual_recheck_time < MANUAL_REVIEW_RECHECK_INTERVAL_SECONDS:
+            return
+        self.last_manual_recheck_time = now
+
+        for att in get_manual_review_recheck_candidates(MANUAL_REVIEW_RECHECK_WINDOW_HOURS):
+            self._pet_watchdog()
+            try:
+                if has_unsynced_outbox(att["order_id"]):
+                    # A queued event of this order (e.g. the `fail` flag) could land AFTER the reconcile
+                    # and re-flag the order; wait until the outbox for it is drained or parked.
+                    continue
+                outcome = self.reconcile_attempt_from_history(att, dry_run=False)
+                logger.info("Manual-review re-check for %s / %s: %s", att.get("order_id"), att.get("attempt_id"), outcome.get("action"))
+            except Exception as exc:
+                logger.warning("Manual-review re-check failed for %s: %s", att.get("attempt_id"), exc)
+
+    def reconcile_attempt_from_history(self, att: Dict[str, Any], dry_run: bool = True) -> Dict[str, Any]:
+        """
+        Reconcile ONE locally flagged attempt against CUPS history and, if CUPS proves a
+        clean completion, ask the cloud to move it manual_review -> completed.
+
+        Never submits a print job. With dry_run=True nothing is sent or written.
+        Must work on an agent built without __init__ (see reconcile_order.py).
+        """
+        order_id = att["order_id"]
+        att_pk = att["id"]
+        att_uid = att.get("attempt_id") or ""
+        cups_id = att.get("cups_job_id") or ""
+        printer_q = att.get("printer_queue") or KYOCERA_QUEUE
+        out: Dict[str, Any] = {"orderId": order_id, "attemptId": att_uid, "cupsJobId": cups_id, "printer": self._canonical_printer(printer_q)}
+
+        if not att_uid or att_uid.startswith("ATT-LOC-") or not cups_id:
+            out.update(action="refused", reason="attempt has no backend attempt id or no bound CUPS job id")
+            return out
+
+        prog = self.cups.get_job_progress(cups_id)
+        state = prog.get("state")
+        out.update(cupsState=state, cupsReason=prog.get("reason"), cupsSource=prog.get("source"), cupsRaw=prog.get("raw"))
+
+        if not (state == "completed" and prog.get("verified")):
+            if state in CUPS_FAULT_STATES and not dry_run:
+                set_attempt_reconcile_state(att_pk, f"not_completed:{state}")
+            out.update(action="not_completed")
+            return out
+
+        pages = att.get("pages_expected")
+        if not pages:
+            siblings = [a for a in get_attempts_for_order(order_id) if a.get("result") != "superseded"]
+            if len(siblings) == 1:
+                pages = att.get("job_pages_to_print") or (get_job(order_id) or {}).get("pages_to_print")
+        if not pages or int(pages) <= 0:
+            if not dry_run:
+                set_attempt_reconcile_state(att_pk, "needs_staff:pages_unknown")
+            out.update(action="refused", reason="expected page count for this attempt is unknown")
+            return out
+        pages = int(pages)
+        out["pagesPrinted"] = pages
+
+        evidence = {
+            "source": prog.get("source") or "lpstat",
+            "state": "completed",
+            "reason": prog.get("reason") or "",
+            "raw": (prog.get("raw") or "")[:500],
+        }
+        out["evidence"] = evidence
+
+        if dry_run:
+            out.update(action="would_reconcile", eventId=f"rec_{att_uid}")
+            return out
+
+        status, data, text = self._report_reconcile(order_id, att_uid, cups_id, printer_q, pages, evidence)
+        out.update(httpStatus=status, cloud=data)
+
+        if status is not None and 200 <= status < 300 and data.get("acknowledged") is True and data.get("eventId") == f"rec_{att_uid}":
+            original = (att.get("error_msg") or "")[:250]
+            update_print_attempt(
+                att_pk,
+                cups_state="completed",
+                result="completed",
+                pages_printed=pages,
+                error_msg=f"RECONCILED from CUPS history ({evidence['reason']}). Original flag: {original}",
+            )
+            set_attempt_reconcile_state(att_pk, "reconciled")
+            if data.get("status") == "completed" and self._all_attempts_completed(order_id):
+                mark_job_completed(order_id)
+            out["action"] = "reconciled"
+            return out
+
+        if status in (400, 404, 409, 422):
+            set_attempt_reconcile_state(att_pk, f"rejected:{status}")
+            logger.warning("Cloud refused reconcile of %s (HTTP %s): %s", att_uid, status, (text or "")[:300])
+            out.update(action="rejected", error=(data.get("error") if isinstance(data, dict) else None) or (text or "")[:300])
+            return out
+
+        out["action"] = "retry_later"
+        return out
+
+    def _report_reconcile(
+        self,
+        order_id: str,
+        attempt_id: str,
+        cups_job_id: str,
+        printer: str,
+        pages_printed: int,
+        evidence: Dict[str, Any],
+    ) -> Tuple[Optional[int], Dict[str, Any], str]:
+        """
+        Ask the cloud to move a manual_review attempt to completed on CUPS evidence.
+        Sent directly (not via the outbox): the periodic re-check is the retry mechanism,
+        and a refusal must stop, not loop. eventId is deterministic per attempt.
+        """
+        path = f"/api/device/jobs/{order_id}?action=reconcile"
+        url = f"{CLOUD_API_URL}{path}"
+        payload = {
+            "eventId": f"rec_{attempt_id}",
+            "orderId": order_id,
+            "kioskId": DEVICE_ID,
+            "attemptId": attempt_id,
+            "cupsJobId": cups_job_id,
+            "printer": self._canonical_printer(printer),
+            "pagesPrinted": pages_printed,
+            "evidence": evidence,
+        }
+        body = json.dumps(payload).encode("utf-8")
+        headers = get_auth_headers(body, method="POST", path=normalize_canonical_path(url))
+        try:
+            res = requests.post(url, data=body, headers=headers, timeout=10)
+        except Exception as exc:
+            logger.warning("Reconcile request for %s failed: %s", attempt_id, exc)
+            return None, {}, str(exc)
+        try:
+            data = res.json() if res.content else {}
+        except Exception:
+            data = {}
+        return res.status_code, data if isinstance(data, dict) else {}, res.text[:500]
 
     # ------------------------------------------------------------------
     # Privacy: leftover job folders
@@ -747,9 +1050,9 @@ class PrintBarAgent:
                 if status == "parked" and event_id not in self._parked_alerted:
                     self._parked_alerted.add(event_id)
                     logger.critical(
-                        "ALERT: outbox event %s (%s) PARKED after %d rejections (%s). It is kept in SQLite; "
-                        "inspect with `printbar status` / requeue with `printbar repair --requeue-parked`.",
-                        event_id, norm_path, OUTBOX_PARK_AFTER, err,
+                        "ALERT: outbox event %s (%s) PARKED (HTTP %s; 400/409 park at once, others after %d tries): %s. "
+                        "It is kept in SQLite; inspect with `printbar status` / requeue with `printbar repair --requeue-parked`.",
+                        event_id, norm_path, r.status_code, OUTBOX_PARK_AFTER, err,
                     )
                 return False
             finally:
@@ -1046,7 +1349,7 @@ class PrintBarAgent:
                 len(claim_attempts),
             )
 
-            record_job_claimed(
+            may_print = record_job_claimed(
                 order_id,
                 job_ref,
                 primary_queue,
@@ -1058,6 +1361,23 @@ class PrintBarAgent:
                 sided=sides,
                 pages_per_sheet=pages_per_sheet,
             )
+
+            if may_print is False:
+                # This kiosk already printed, is printing, or flagged this order. Printing it again
+                # could duplicate physical output, so hand it to a person instead.
+                local = get_job(order_id) or {}
+                logger.critical(
+                    "Cloud offered order %s again but local status is '%s'. NOT printing; flagging for manual review.",
+                    order_id,
+                    local.get("status"),
+                )
+                self._report_failure(
+                    order_id,
+                    0,
+                    f"MANUAL_REVIEW: duplicate claim refused; kiosk already has local status '{local.get('status')}' for this order. Not reprinted.",
+                    manual_review=True,
+                )
+                return
 
             self._start_job_thread(order_id, job_ref, primary_queue, docs, settings, pages_to_print, claim_attempts)
             if wait and self._job_thread is not None:
@@ -1161,6 +1481,7 @@ class PrintBarAgent:
         preflight_rerouted = False
         print_started = False
         leftover_cups_job: Optional[str] = None
+        deferred_attempt_pks: List[int] = []
 
         color_mode = settings.get("colorMode", "bw")
         copies = int(settings.get("copies", 1))
@@ -1275,6 +1596,7 @@ class PrintBarAgent:
                     primary_queue,
                     attempt_id=attempt_uid,
                     doc_id=doc_id,
+                    pages_expected=expected_doc_pages,
                 )
 
                 success, cups_job_id, err = self.cups.print_file(
@@ -1335,7 +1657,11 @@ class PrintBarAgent:
                 poll_start = time.time()
                 timeout_secs = max(120, expected_doc_pages * 25)
                 terminal_completed = False
+                state = "unknown"
+                phys = None
 
+                # CUPS history is consulted on every poll (see CupsManager.get_job_progress), so a job
+                # that finishes between polls is still seen as completed.
                 while time.time() - poll_start < timeout_secs:
                     self._pet_watchdog()
                     prog = self.cups.get_job_progress(cups_job_id)
@@ -1375,43 +1701,21 @@ class PrintBarAgent:
 
                     if state == "completed":
                         terminal_completed = True
-                        logger.info("CUPS job %s confirmed completed (attempt %s).", cups_job_id, attempt_uid)
                         if isinstance(impr, int) and impr < expected_impressions:
                             logger.warning(
                                 "CUPS job %s completed but reported %d/%d impressions. The CUPS impression counter "
-                                "counts pages sent to the printer; completion is accepted on job-state=completed.",
+                                "counts pages sent to the printer; completion is accepted on job-completed-successfully.",
                                 cups_job_id, impr, expected_impressions,
                             )
-                        total_pages_printed = min(pages_to_print, total_pages_printed + (expected_doc_pages - min(expected_doc_pages, doc_impr_completed * number_up)))
-                        if attempt_id:
-                            update_print_attempt(
-                                attempt_id,
-                                cups_state="completed",
-                                result="completed",
-                                pages_printed=expected_doc_pages,
-                                sheets_printed=phys,
-                                ended=True,
-                            )
-                        ack = self._report_complete(
-                            order_id,
-                            expected_doc_pages,
-                            cups_job_id,
-                            attempt_id=attempt_uid,
-                            printer=canonical_printer,
-                        )
-                        if not ack:
-                            all_acked = False
-                        leftover_cups_job = None
-                        self._active_cups_job = None
                         break
 
-                    elif state in ("stopped", "canceled", "aborted"):
+                    if state in CUPS_FAULT_STATES:
                         if attempt_id:
                             update_print_attempt(
                                 attempt_id,
                                 cups_state=state,
                                 result="failed",
-                                error_msg=f"CUPS state: {state}",
+                                error_msg=f"CUPS state: {state} ({prog.get('reason') or 'no reason'})",
                                 pages_printed=min(expected_doc_pages, doc_impr_completed * number_up),
                                 ended=True,
                             )
@@ -1423,22 +1727,94 @@ class PrintBarAgent:
                     self._sleep(1.5)
 
                 if not terminal_completed:
-                    raise RuntimeError(
-                        f"Print monitoring timed out after {timeout_secs}s for CUPS job {cups_job_id}. "
-                        f"Terminal completion was not verified by hardware. Flagging for manual review."
-                    )
+                    # Window over. One last look (active list + completed history) before deciding.
+                    final = self.cups.get_job_progress(cups_job_id)
+                    state = final.get("state", "unknown")
+                    if final.get("sheets_completed") is not None:
+                        phys = final.get("sheets_completed")
+                    if state == "completed":
+                        terminal_completed = True
+                    elif state in CUPS_FAULT_STATES:
+                        if attempt_id:
+                            update_print_attempt(
+                                attempt_id,
+                                cups_state=state,
+                                result="failed",
+                                error_msg=f"CUPS state: {state} ({final.get('reason') or 'no reason'})",
+                                pages_printed=min(expected_doc_pages, doc_impr_completed * number_up),
+                                ended=True,
+                            )
+                        raise RuntimeError(
+                            f"Printer hardware fault: CUPS job {cups_job_id} ended in state '{state}' "
+                            f"at impression {doc_impr_completed}/{expected_impressions}. Output unclear — requires manual review."
+                        )
+                    else:
+                        # Completion not confirmed yet. This is NOT a failure: the job may still be printing
+                        # or may have finished without us seeing it. The background reconciler keeps
+                        # checking CUPS and reports the real outcome (or flags manual review after
+                        # DEFERRED_MONITOR_DEADLINE_SECONDS). The CUPS job is left alone.
+                        logger.warning(
+                            "CUPS job %s not confirmed within %ds (state '%s'). Deferring to reconciler; not reporting failure.",
+                            cups_job_id, timeout_secs, state,
+                        )
+                        if attempt_id:
+                            update_print_attempt(
+                                attempt_id,
+                                cups_state=str(state or "unknown"),
+                                error_msg=f"MONITOR_TIMEOUT: completion not confirmed within {timeout_secs}s; deferred to reconciler",
+                            )
+                            deferred_attempt_pks.append(attempt_id)
+                        leftover_cups_job = None   # owned by the reconciler now
+                        self._active_cups_job = None
+                        continue
 
-            # 6. Mark order locally completed after all attempts finished
+                logger.info("CUPS job %s confirmed completed (attempt %s).", cups_job_id, attempt_uid)
+                total_pages_printed = min(pages_to_print, total_pages_printed + (expected_doc_pages - min(expected_doc_pages, doc_impr_completed * number_up)))
+                if attempt_id:
+                    update_print_attempt(
+                        attempt_id,
+                        cups_state="completed",
+                        result="completed",
+                        pages_printed=expected_doc_pages,
+                        sheets_printed=phys,
+                        ended=True,
+                    )
+                ack = self._report_complete(
+                    order_id,
+                    expected_doc_pages,
+                    cups_job_id,
+                    attempt_id=attempt_uid,
+                    printer=canonical_printer,
+                )
+                if not ack:
+                    all_acked = False
+                leftover_cups_job = None
+                self._active_cups_job = None
+
+            if deferred_attempt_pks:
+                update_job_progress(order_id, total_pages_printed, status="awaiting_cups")
+                logger.warning(
+                    "Job %s: %d attempt(s) awaiting CUPS confirmation; the reconciler will finish the order.",
+                    order_id, len(deferred_attempt_pks),
+                )
+                return
+
+            # 6. Every document printed and confirmed by CUPS. The completion events are durable in the
+            #    outbox (deterministic eventIds), so the job is complete locally even if the cloud has not
+            #    acknowledged yet; restart recovery re-sends instead of failing it.
+            mark_job_completed(order_id)
             if all_acked:
-                mark_job_completed(order_id)
                 logger.info("Job %s fully completed and acknowledged by cloud.", order_id)
             else:
                 logger.warning("Job %s finished printing but cloud acknowledgement pending. Outbox will retry.", order_id)
 
         except Exception as exc:
             logger.error("Job %s execution failed: %s", order_id, exc)
-            if attempt_id:
+            if attempt_id and attempt_id not in deferred_attempt_pks:
                 update_print_attempt(attempt_id, result="failed", error_msg=str(exc), ended=True)
+            for pk in deferred_attempt_pks:
+                # Their completion is still unknown; keep them eligible for a CUPS-history re-check.
+                update_print_attempt(pk, result="manual_review", ended=True)
 
             if isinstance(exc, PrePrintError) and not print_started:
                 # Nothing was submitted to CUPS: report as a refundable pre-print failure.
@@ -1508,7 +1884,14 @@ class PrintBarAgent:
         payload["_url"] = url
         payload["_method"] = method
 
+        # (a deterministic eventId re-uses its existing row)
         row_id = save_outbox_event("cloud_request", payload.get("orderId"), payload, DEVICE_ID, event_id=event_id)
+        existing = get_outbox_event(row_id) if row_id else None
+        if existing and existing.get("synced"):
+            return True
+        if existing and existing.get("backlog_status") == "parked":
+            logger.warning("Event %s is parked after cloud rejections (%s); not resending.", event_id, existing.get("last_error"))
+            return False
 
         req_payload = {k: v for k, v in payload.items() if not k.startswith("_")}
         return self._deliver(row_id, event_id, url, method, req_payload)
@@ -1610,6 +1993,9 @@ class PrintBarAgent:
         }
         if attempt_id:
             payload["attemptId"] = attempt_id
+            # One completion per attempt: a deterministic eventId lets the cloud deduplicate
+            # re-sends from the outbox, restart recovery and the reconciler.
+            payload["eventId"] = f"cmp_{attempt_id}"
         if printer:
             payload["printer"] = self._canonical_printer(printer)
         return self._cloud_request(f"/api/device/jobs/{order_id}?action=complete", payload)
@@ -1707,6 +2093,10 @@ class PrintBarAgent:
             self.flush_outbox()
             self._pet_watchdog()
             self.poll_and_execute_commands()
+            self._pet_watchdog()
+            self.reconcile_deferred_attempts()
+            self._pet_watchdog()
+            self.recheck_manual_review_attempts()
             self._pet_watchdog()
             self.poll_and_process_jobs()
 

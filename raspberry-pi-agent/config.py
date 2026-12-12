@@ -100,6 +100,18 @@ HISTORY_RETENTION_DAYS     = int(os.getenv("HISTORY_RETENTION_DAYS", "30"))
 # Graceful-stop budget for an active print job on SIGTERM (seconds).
 SHUTDOWN_JOB_WAIT_SECONDS  = int(os.getenv("SHUTDOWN_JOB_WAIT_SECONDS", "600"))
 
+# Print completion monitoring (incident PB-2026-00045).
+# After the in-line monitor window ends without a terminal CUPS state, the attempt is
+# handed to the background reconciler instead of being reported as failed. The
+# reconciler keeps checking CUPS until this deadline (measured from submission) and
+# only then flags the order for manual review.
+DEFERRED_MONITOR_DEADLINE_SECONDS = int(os.getenv("DEFERRED_MONITOR_DEADLINE_SECONDS", "1800"))
+RECONCILE_INTERVAL_SECONDS        = int(os.getenv("RECONCILE_INTERVAL_SECONDS", "15"))
+# Manual-review attempts flagged only because completion could not be confirmed are
+# re-checked against CUPS job history for this long, then left for staff.
+MANUAL_REVIEW_RECHECK_INTERVAL_SECONDS = int(os.getenv("MANUAL_REVIEW_RECHECK_INTERVAL_SECONDS", "300"))
+MANUAL_REVIEW_RECHECK_WINDOW_HOURS     = int(os.getenv("MANUAL_REVIEW_RECHECK_WINDOW_HOURS", "72"))
+
 # ---------------------------------------------------------------------------
 # Storage
 # ---------------------------------------------------------------------------

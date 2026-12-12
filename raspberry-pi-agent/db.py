@@ -25,12 +25,15 @@ from config import SQLITE_DB_PATH, DEVICE_ID
 
 logger = logging.getLogger("printbar.db")
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 # Outbox status that is never retried automatically and never pruned.
 PARKED = "parked"
 # HTTP statuses that mean "the backend will keep rejecting this event" (see schedule_outbox_retry).
 PARKABLE_STATUS_CODES = (400, 404, 409, 410, 422)
+# Of those, the ones parked on the first rejection (the request itself is refused; retrying cannot help).
+# 422 is deliberately NOT here: a completion/progress event can reach the cloud before its bind.
+IMMEDIATE_PARK_CODES = (400, 409)
 
 
 class _ClosingConnection(sqlite3.Connection):
@@ -229,6 +232,22 @@ def init_db() -> None:
                     pass
             _set_schema_version(conn, 7)
 
+        if current < 8:
+            logger.info("Applying schema migration v8: deferred completion, reconcile state, outbox status code")
+            # Idempotent and self-contained: each column is added only if missing, so a database that
+            # went through any earlier v7 variant ends up with the same shape.
+            for stmt in (
+                "ALTER TABLE print_attempts ADD COLUMN pages_expected INTEGER",
+                "ALTER TABLE print_attempts ADD COLUMN reconcile_state TEXT",
+                "ALTER TABLE outbox_events ADD COLUMN last_status INTEGER",
+                "ALTER TABLE outbox_events ADD COLUMN parked_at TIMESTAMP",
+            ):
+                try:
+                    conn.execute(stmt)
+                except Exception:
+                    pass
+            _set_schema_version(conn, 8)
+
         conn.commit()
     logger.info("Database initialized at schema version %d", SCHEMA_VERSION)
 
@@ -248,16 +267,36 @@ def record_job_claimed(
     idempotency_key: Optional[str] = None,
     sided: str = "single",
     pages_per_sheet: int = 1,
-) -> None:
+) -> bool:
+    """
+    Record a cloud claim locally. Returns True when the order may be printed, or False
+    when this kiosk already has local history for it beyond 'claimed' (it was printed,
+    is being printed, is waiting on CUPS, or was flagged). A False return must never
+    lead to another physical print.
+    """
     key = idempotency_key or order_id
     with get_connection() as conn:
         existing = conn.execute(
-            "SELECT order_id, status, pages_printed FROM local_jobs WHERE order_id = ?",
+            "SELECT order_id, status, pages_printed, recovery_state FROM local_jobs WHERE order_id = ?",
             (order_id,),
         ).fetchone()
 
         if existing:
-            if existing["status"] in ("processing", "printing", "completed", "failed", "manual_review"):
+            if existing["status"] == "failed" and str(existing["recovery_state"] or "").startswith("pre_print:"):
+                submitted = conn.execute(
+                    "SELECT 1 FROM print_attempts WHERE order_id = ? AND cups_job_id IS NOT NULL LIMIT 1",
+                    (order_id,),
+                ).fetchone()
+                if not submitted:
+                    # Failed before anything reached CUPS (refundable pre-print failure): nothing was
+                    # printed, so a fresh claim of the same order may be attempted.
+                    conn.execute(
+                        "UPDATE local_jobs SET status='claimed', recovery_state=NULL, updated_at=CURRENT_TIMESTAMP WHERE order_id = ?",
+                        (order_id,),
+                    )
+                    conn.commit()
+                    return True
+            if existing["status"] in ("processing", "printing", "awaiting_cups", "completed", "failed", "manual_review"):
                 logger.info(
                     "Job %s already exists in state '%s' with %d pages — preserving progress.",
                     order_id,
@@ -269,7 +308,7 @@ def record_job_claimed(
                     (order_id,),
                 )
                 conn.commit()
-                return
+                return False
 
         conn.execute("""
             INSERT INTO local_jobs (
@@ -279,12 +318,13 @@ def record_job_claimed(
             ) VALUES (?, ?, ?, ?, 'claimed', ?, 0, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
             ON CONFLICT(order_id) DO UPDATE SET
                 updated_at = CURRENT_TIMESTAMP
-                WHERE local_jobs.status NOT IN ('processing', 'printing', 'completed', 'manual_review')
+                WHERE local_jobs.status NOT IN ('processing', 'printing', 'awaiting_cups', 'completed', 'manual_review')
         """, (
             order_id, job_ref, key, printer_name, pages_to_print,
             color_mode, copies, pages_per_sheet, sided, json.dumps(settings),
         ))
         conn.commit()
+        return True
 
 
 def update_job_progress(
@@ -375,6 +415,7 @@ def record_print_attempt(
     cups_job_id: Optional[str] = None,
     attempt_id: Optional[str] = None,
     doc_id: Optional[str] = None,
+    pages_expected: Optional[int] = None,
 ) -> int:
     att_uid = attempt_id or f"ATT-LOC-{uuid.uuid4().hex[:12].upper()}"
     with get_connection() as conn:
@@ -385,9 +426,9 @@ def record_print_attempt(
         if existing:
             return int(existing["id"])
         cur = conn.execute("""
-            INSERT INTO print_attempts (attempt_id, order_id, attempt_no, doc_id, printer_queue, cups_job_id, cups_state)
-            VALUES (?, ?, ?, ?, ?, ?, 'pending')
-        """, (att_uid, order_id, attempt_no, doc_id, printer_queue, cups_job_id))
+            INSERT INTO print_attempts (attempt_id, order_id, attempt_no, doc_id, printer_queue, cups_job_id, cups_state, pages_expected)
+            VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
+        """, (att_uid, order_id, attempt_no, doc_id, printer_queue, cups_job_id, pages_expected))
         conn.commit()
         return cur.lastrowid or 0
 
@@ -399,6 +440,92 @@ def get_attempts_for_order(order_id: str) -> List[Dict[str, Any]]:
             (order_id,),
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+def set_job_status(order_id: str, status: str, reason: Optional[str] = None) -> None:
+    with get_connection() as conn:
+        if reason is None:
+            conn.execute(
+                "UPDATE local_jobs SET status=?, updated_at=CURRENT_TIMESTAMP WHERE order_id=?",
+                (status, order_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE local_jobs SET status=?, recovery_state=?, updated_at=CURRENT_TIMESTAMP WHERE order_id=?",
+                (status, reason, order_id),
+            )
+        conn.commit()
+
+
+def get_job(order_id: str) -> Optional[Dict[str, Any]]:
+    with get_connection() as conn:
+        row = conn.execute("SELECT * FROM local_jobs WHERE order_id = ?", (order_id,)).fetchone()
+        return dict(row) if row else None
+
+
+def get_deferred_attempts() -> List[Dict[str, Any]]:
+    """
+    Attempts submitted to CUPS whose completion the in-line monitor could not confirm.
+    They belong to jobs in 'awaiting_cups' and have no result yet. age_seconds is
+    measured from submission (print_attempts.started_at, UTC).
+    """
+    with get_connection() as conn:
+        rows = conn.execute("""
+            SELECT pa.*, lj.pages_to_print AS job_pages_to_print,
+                   CAST(strftime('%s','now') AS INTEGER) - CAST(strftime('%s', pa.started_at) AS INTEGER) AS age_seconds
+            FROM print_attempts pa
+            JOIN local_jobs lj ON lj.order_id = pa.order_id
+            WHERE lj.status = 'awaiting_cups'
+              AND pa.cups_job_id IS NOT NULL
+              AND pa.result IS NULL
+            ORDER BY pa.started_at ASC, pa.id ASC
+        """).fetchall()
+        return [dict(r) for r in rows]
+
+
+# Local error texts that mean "the agent could not confirm completion", as opposed to
+# "CUPS or the printer reported a fault". Only the former may be upgraded from CUPS history.
+UNCONFIRMED_COMPLETION_MARKERS = (
+    "monitor_timeout",
+    "monitoring timed out",
+    "completion unverified",
+    "delivery uncertain",
+    "physical delivery uncertain",
+)
+
+
+def get_manual_review_recheck_candidates(window_hours: int) -> List[Dict[str, Any]]:
+    """
+    Attempts flagged for manual review only because completion could not be confirmed,
+    with a bound backend attempt id and CUPS job id, not yet re-checked to a final answer.
+    """
+    with get_connection() as conn:
+        rows = conn.execute("""
+            SELECT pa.*, lj.pages_to_print AS job_pages_to_print, lj.recovery_state AS job_recovery_state
+            FROM print_attempts pa
+            JOIN local_jobs lj ON lj.order_id = pa.order_id
+            WHERE lj.status = 'manual_review'
+              AND pa.cups_job_id IS NOT NULL
+              AND pa.attempt_id IS NOT NULL
+              AND pa.attempt_id NOT LIKE 'ATT-LOC-%'
+              AND pa.result IN ('failed', 'manual_review')
+              AND pa.reconcile_state IS NULL
+              AND pa.started_at >= datetime('now', ?)
+            ORDER BY pa.started_at ASC, pa.id ASC
+        """, (f"-{int(window_hours)} hours",)).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        text = f"{d.get('error_msg') or ''} {d.get('job_recovery_state') or ''}".lower()
+        if any(m in text for m in UNCONFIRMED_COMPLETION_MARKERS):
+            out.append(d)
+    return out
+
+
+def set_attempt_reconcile_state(attempt_pk: int, state: str) -> None:
+    with get_connection() as conn:
+        conn.execute("UPDATE print_attempts SET reconcile_state = ? WHERE id = ?", (state[:200], attempt_pk))
+        conn.commit()
 
 
 def get_attempt_by_id(attempt_id: str) -> Optional[Dict[str, Any]]:
@@ -471,6 +598,11 @@ def save_outbox_event(
     payload["kioskId"] = kiosk_id or DEVICE_ID
 
     with get_connection() as conn:
+        # Deterministic event ids (e.g. cmp_<attemptId>) may be saved more than once;
+        # the first row wins so a retried event keeps one outbox entry and one eventId.
+        existing = conn.execute("SELECT id FROM outbox_events WHERE event_id = ?", (event_id,)).fetchone()
+        if existing:
+            return int(existing["id"])
         cur = conn.execute("""
             INSERT INTO outbox_events (
                 event_id, kiosk_id, event_type, job_id, payload_json,
@@ -501,10 +633,28 @@ def get_pending_outbox(limit: int = 10, due_only: bool = False) -> List[Dict[str
             rows = conn.execute("""
                 SELECT * FROM outbox_events
                 WHERE synced = 0
+                  AND coalesce(backlog_status, 'pending') != 'parked'
                 ORDER BY created_at ASC, id ASC
                 LIMIT ?
             """, (limit,)).fetchall()
         return [dict(r) for r in rows]
+
+
+def get_outbox_event(row_id: int) -> Optional[Dict[str, Any]]:
+    with get_connection() as conn:
+        row = conn.execute("SELECT * FROM outbox_events WHERE id = ?", (row_id,)).fetchone()
+        return dict(row) if row else None
+
+
+def has_unsynced_outbox(job_id: str) -> bool:
+    """True while an order still has outbox events that are neither acknowledged nor parked."""
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM outbox_events WHERE synced = 0 AND job_id = ? "
+            "AND coalesce(backlog_status, 'pending') != 'parked' LIMIT 1",
+            (job_id,),
+        ).fetchone()
+        return row is not None
 
 
 def has_older_blocking_outbox(job_id: Optional[str], row_id: int, give_up_after: int = 10) -> bool:
@@ -584,7 +734,16 @@ def schedule_outbox_retry(
         backoff_sec = base_backoff + random.randint(1, 5) + int(random.uniform(0, base_backoff * 0.25))
 
         status = "retrying" if count < 10 else "failed_needs_attention"
-        parked = bool(park_after and status_code in PARKABLE_STATUS_CODES and count >= park_after)
+        # 400/409: the cloud rejected the request itself (bad input, conflicting state); resending the
+        # identical request cannot succeed, so park on the FIRST rejection. 404/410/422 may resolve
+        # (a completion can reach the cloud before its bind) so they keep retrying until park_after.
+        parked = bool(
+            park_after
+            and (
+                status_code in IMMEDIATE_PARK_CODES
+                or (status_code in PARKABLE_STATUS_CODES and count >= park_after)
+            )
+        )
         if parked:
             status = PARKED
 
@@ -594,10 +753,11 @@ def schedule_outbox_retry(
                 last_error = ?,
                 error_category = ?,
                 backlog_status = ?,
+                last_status = ?,
                 parked_at = CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE parked_at END,
                 next_retry_at = datetime('now', ? || ' seconds')
             WHERE {field} = ? AND synced = 0
-        """, (count, error[:300], category, status, 1 if parked else 0, str(backoff_sec), event_id_or_row_id))
+        """, (count, error[:300], category, status, status_code, 1 if parked else 0, str(backoff_sec), event_id_or_row_id))
         conn.commit()
         return status
 
