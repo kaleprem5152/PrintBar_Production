@@ -779,7 +779,7 @@ class PrintBarAgent:
             "evidence": evidence,
         }
         body = json.dumps(payload).encode("utf-8")
-        headers = get_auth_headers(body, method="POST", path=normalize_canonical_path(url))
+        headers = get_auth_headers(body, method="POST", path=url)  # full URL: the query (?action=) is signed (v3)
         try:
             res = requests.post(url, data=body, headers=headers, timeout=10)
         except Exception as exc:
@@ -1079,7 +1079,7 @@ class PrintBarAgent:
             try:
                 norm_path = normalize_canonical_path(url)
                 body = json.dumps(req_payload).encode("utf-8")
-                headers = get_auth_headers(body, method=method, path=norm_path)
+                headers = get_auth_headers(body, method=method, path=url)  # full URL: the query is signed (v3)
                 try:
                     if method == "PATCH":
                         r = requests.patch(url, data=body, headers=headers, timeout=8)
@@ -1155,7 +1155,7 @@ class PrintBarAgent:
 
         try:
             path = "/api/agent/commands"
-            headers = get_auth_headers(b"", method="GET", path=path)
+            headers = get_auth_headers(b"", method="GET", path=f"{path}?kioskId={DEVICE_ID}")  # query is signed (v3)
             res = requests.get(
                 f"{CLOUD_API_URL}{path}?kioskId={DEVICE_ID}",
                 headers=headers,
@@ -1968,7 +1968,6 @@ class PrintBarAgent:
         """Create a new unique print attempt on the backend (for retries, fallbacks, or reroutes)."""
         path = f"/api/device/jobs/{order_id}?action=attempt"
         url = f"{CLOUD_API_URL}{path}"
-        norm_path = normalize_canonical_path(url)
         event_id = f"evt_{uuid.uuid4().hex}"
         payload: Dict[str, Any] = {
             "eventId": event_id,
@@ -1987,7 +1986,7 @@ class PrintBarAgent:
             payload["reason"] = reason
 
         body = json.dumps(payload).encode("utf-8")
-        headers = get_auth_headers(body, method="POST", path=norm_path)
+        headers = get_auth_headers(body, method="POST", path=url)  # full URL: the query (?action=) is signed (v3)
         try:
             res = requests.post(url, data=body, headers=headers, timeout=8)
             if 200 <= res.status_code < 300:

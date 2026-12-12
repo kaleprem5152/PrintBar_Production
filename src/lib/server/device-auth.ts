@@ -6,7 +6,7 @@ import {
   buildCanonicalMessage,
   normalizeCanonicalPath,
 } from "./kiosk-identity-core";
-import { deviceKeyMaster, identityStore, legacyGlobalSecretAllowed } from "./kiosk-identity";
+import { deviceKeyMaster, identityStore, legacyGlobalSecretAllowed, pathOnlyDeviceSignatureAllowed } from "./kiosk-identity";
 
 export { EMPTY_BODY_SHA256, buildCanonicalMessage, normalizeCanonicalPath };
 
@@ -19,14 +19,20 @@ export { EMPTY_BODY_SHA256, buildCanonicalMessage, normalizeCanonicalPath };
  * devices are rejected on every request (live DB lookup, no cache).
  * v1 (legacy global DEVICE_AUTH_SECRET) only when ALLOW_LEGACY_GLOBAL_DEVICE_SECRET=true and the
  * device has no per-device credential yet.
+ * v3 (per-device, header `X-Auth-Version: 3`): v2 plus the canonical query string, so ?action=... is signed.
+ * v2 is still accepted while ALLOW_PATH_ONLY_DEVICE_SIGNATURE is not "false"; when "false" it is refused
+ * (401, generic error) for requests that carry a query or whose route passes `queryDependent: true`.
  * Nonces are consumed in PostgreSQL only after the signature verifies; fail-closed on DB errors.
  */
-export async function authenticateDevice(req: Request): Promise<{
+export async function authenticateDevice(
+  req: Request,
+  opts: { queryDependent?: boolean } = {},
+): Promise<{
   ok: boolean;
   deviceId?: string;
   error?: string;
-  /** "v2" = per-device credential, "legacy" = shared secret (migration only). */
-  mode?: "v2" | "legacy";
+  /** "v3"/"v2" = per-device credential, "legacy" = shared secret (migration only). */
+  mode?: "v3" | "v2" | "legacy";
 }> {
   if (req.headers.has("x-agent-key")) {
     return { ok: false, error: "Legacy raw secret authentication (x-agent-key) is permanently discontinued." };
@@ -46,6 +52,8 @@ export async function authenticateDevice(req: Request): Promise<{
     {
       method: req.method,
       pathname: new URL(req.url).pathname,
+      search: new URL(req.url).search,
+      queryDependent: opts.queryDependent === true,
       deviceId: req.headers.get("x-device-id") ?? "",
       signature: req.headers.get("x-signature") ?? "",
       timestamp: req.headers.get("x-timestamp") ?? "",
@@ -58,6 +66,7 @@ export async function authenticateDevice(req: Request): Promise<{
       master: deviceKeyMaster(),
       legacySecret: process.env.DEVICE_AUTH_SECRET || process.env.PRINTBAR_DEVICE_SECRET || "",
       allowLegacy: legacyGlobalSecretAllowed(),
+      allowPathOnly: pathOnlyDeviceSignatureAllowed(),
       production: process.env.NODE_ENV === "production",
     },
   );

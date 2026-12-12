@@ -29,6 +29,15 @@ export function legacyGlobalSecretAllowed(): boolean {
   return process.env.NODE_ENV !== "production";
 }
 
+/**
+ * v2 (path-only) device signatures, which do not cover the query string, are accepted while
+ * ALLOW_PATH_ONLY_DEVICE_SIGNATURE is not exactly "false" (default true for the rollout release).
+ * When "false", v2 is refused for query-dependent requests; see docs/DEPLOYMENT_AND_ROLLBACK.md.
+ */
+export function pathOnlyDeviceSignatureAllowed(): boolean {
+  return (process.env.ALLOW_PATH_ONLY_DEVICE_SIGNATURE ?? "").trim().toLowerCase() !== "false";
+}
+
 export function clientIpOf(req: Request): string | null {
   // Trusted-proxy aware: the leftmost X-Forwarded-For entry is client-supplied and spoofable.
   return clientIpFromHeaders(req.headers);

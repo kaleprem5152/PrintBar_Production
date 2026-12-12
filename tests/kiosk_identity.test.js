@@ -14,6 +14,9 @@ import {
   authenticateDeviceCore,
   buildCanonicalMessage,
   buildCanonicalMessageV2,
+  buildCanonicalMessageV3,
+  canonicalQuery,
+  signRequestV3,
   createPairingCode,
   createSqlStore,
   deriveDeviceSecret,
@@ -95,6 +98,42 @@ test("fixed vectors from auth.py match the TypeScript signer (v2 with query, v2 
   assert.equal(signRequestV2(VEC.secret, VEC.v2Root[0], VEC.v2Root[1], VEC.ts, VEC.nonce, Buffer.alloc(0), VEC.deviceId), VEC.v2Root[2]);
   assert.equal(hmacHex(VEC.secret, buildCanonicalMessage(VEC.v1Slashes[0], VEC.v1Slashes[1], VEC.ts, VEC.nonce, sha)), VEC.v1Slashes[2]);
   assert.equal(buildCanonicalMessageV2("GET", "/", "1", "n", "AB", "D1"), "GET:/:1:n:ab:D1");
+});
+
+// v3 fixed vectors. Produced by raspberry-pi-agent/auth.py (build_canonical_message_v3 / sign_headers);
+// raspberry-pi-agent/tests/test_auth.py asserts the SAME table. [method, path-or-url, canonical query, HMAC signature]
+const SHA_A1 = "015abd7f5cc57a2dd94b7590f04ad8084273905ee33ec5cebeae62276a97f862"; // sha256('{"a":1}')
+const V3_VECTORS = [
+  ["POST", "/api/device/jobs/PB-2026-00042?action=complete", "action=complete", "b6f2046dbd3ca6f068d81b5257289a311eda1d413d5c3646e238421d8dfa9b38"],
+  ["POST", "/api/device/jobs/PB-2026-00042?action=fail", "action=fail", "c9d864c827db7021b2803bf2e31c24fc1a5ee9fab76dbf03c670ac1309464f59"],
+  ["POST", "/api/device/jobs/PB-2026-00042", "", "e467319c57591917e557c67e15af47b6c5b6f2c38a8d76bcd115bfc727005362"],
+  ["POST", "/api/device/jobs/PB-2026-00042?", "", "e467319c57591917e557c67e15af47b6c5b6f2c38a8d76bcd115bfc727005362"],
+  ["GET", "/api/agent/commands?kioskId=PB-K01&b=2&a=1", "a=1&b=2&kioskId=PB-K01", "b82a55abefebb2f6c2b912a8bb213291c3000ac32d67d5e290dd99796d997c2a"],
+  ["GET", "/api/agent/commands?a=1&kioskId=PB-K01&b=2", "a=1&b=2&kioskId=PB-K01", "b82a55abefebb2f6c2b912a8bb213291c3000ac32d67d5e290dd99796d997c2a"],
+  ["GET", "/api/agent/commands?q=a%20b+c%2Fd%7e%C3%A9&z&=x&&a=%zz&a=%41", "a=%25zz&a=A&q=a%20b%20c%2Fd~%C3%A9&z=", "0bec119bcde4518bc5d7320eda569940df63acf7d05f652da6956ba024d1e7d8"],
+  ["POST", "https://pb.example.com/api/device/jobs/X/?action=reconcile#frag", "action=reconcile", "bfa96aa28a1cd2312770b3a07e2a30db86bd9abaad5b83764759ff9657506483"],
+];
+
+test("v3 fixed vectors from auth.py: canonical query, message and signature equal byte for byte", () => {
+  for (const [m, p, cq, sig] of V3_VECTORS) {
+    const q = p.split("#")[0].includes("?") ? p.split("#")[0].slice(p.indexOf("?") + 1) : "";
+    assert.equal(canonicalQuery(q), cq, `query of ${p}`);
+    assert.equal(buildCanonicalMessageV3(m, p, VEC.ts, VEC.nonce, SHA_A1, VEC.deviceId).endsWith(`:${cq}`), true);
+    assert.equal(signRequestV3(VEC.secret, m, p, VEC.ts, VEC.nonce, Buffer.from(VEC.body), VEC.deviceId), sig, `${m} ${p}`);
+  }
+  assert.equal(
+    buildCanonicalMessageV3("post", "/a//b/?b=2&a=1", "1", "n", "AB", "D1"),
+    "v3:POST:/a/b:1:n:ab:D1:a=1&b=2",
+  );
+  assert.equal(canonicalQuery(""), "");
+  assert.equal(canonicalQuery("?&&=x&"), "");
+});
+
+test("v3: the signature for ?action=complete is different from ?action=fail and a v2 signature never equals a v3 one", () => {
+  const sigs = V3_VECTORS.slice(0, 3).map((v) => v[3]);
+  assert.equal(new Set(sigs).size, 3);
+  const v2 = signRequestV2(VEC.secret, "POST", "/api/device/jobs/PB-2026-00042?action=complete", VEC.ts, VEC.nonce, Buffer.from(VEC.body), VEC.deviceId);
+  assert.notEqual(v2, V3_VECTORS[0][3]);
 });
 
 test("live cross-language: Python auth.sign_headers == TypeScript for random inputs (skips if python missing)", (t) => {
@@ -199,6 +238,87 @@ test("auth v2: valid signature accepted; replay of the same nonce rejected", asy
   const replay = await authenticateDeviceCore(a, store, OPTS);
   assert.equal(replay.ok, false);
   assert.equal(replay.reason, "replay");
+});
+
+// v3 request as the server sees it: pathname and search are separate (new URL(req.url)); signed over path+query.
+function req3(secret, deviceId, { method = "POST", path = "/api/device/jobs/PB-1", signQuery = "?action=complete", sendQuery, body = "{}", nonce, version = "3" } = {}) {
+  const n = nonce ?? `n${Math.random().toString(36).slice(2)}${Date.now()}abcdefgh`;
+  const t = String(Math.floor(Date.now() / 1000));
+  const buf = Buffer.from(body);
+  const sig = version === "3"
+    ? signRequestV3(secret, method, path + signQuery, t, n, buf, deviceId)
+    : signRequestV2(secret, method, path, t, n, buf, deviceId);
+  return { method, pathname: path, search: sendQuery ?? signQuery, deviceId, signature: sig, timestamp: t, nonce: n, authVersion: version, bodySha256: buf.length ? await_sha(buf) : EMPTY_BODY_SHA256 };
+}
+
+test("auth v3: valid signature (query covered, param order irrelevant) accepted; replay of the nonce rejected", async () => {
+  const { store } = await freshDb();
+  const { secret } = await pairedDevice(store);
+  const a = req3(secret, "PB-K01", { signQuery: "?b=2&action=complete", sendQuery: "?action=complete&b=2" });
+  const ok = await authenticateDeviceCore(a, store, OPTS);
+  assert.equal(ok.ok, true);
+  assert.equal(ok.mode, "v3");
+  const replay = await authenticateDeviceCore(a, store, OPTS);
+  assert.equal(replay.ok, false);
+  assert.equal(replay.reason, "replay");
+  // no query at all, signed without query
+  assert.equal((await authenticateDeviceCore(req3(secret, "PB-K01", { signQuery: "" }), store, OPTS)).ok, true);
+});
+
+test("auth v3: a signature made for ?action=complete does not verify for ?action=fail (or a stripped/added query)", async () => {
+  const { store } = await freshDb();
+  const { secret } = await pairedDevice(store);
+  for (const sent of ["?action=fail", "", "?action=complete&x=1", "?action=Complete", "?action=complete&action=fail"]) {
+    const r = await authenticateDeviceCore(req3(secret, "PB-K01", { signQuery: "?action=complete", sendQuery: sent }), store, OPTS);
+    assert.equal(r.ok, false, `sent ${JSON.stringify(sent)}`);
+    assert.equal(r.reason, "bad_signature");
+  }
+  // control, and the failed attempts above did not burn the nonce of a good request
+  assert.equal((await authenticateDeviceCore(req3(secret, "PB-K01"), store, OPTS)).ok, true);
+});
+
+test("auth v2 vs flag: v2 accepted while allowPathOnly is true/default; with false it is refused 401-style for query-dependent requests only", async () => {
+  const { store } = await freshDb();
+  const { secret } = await pairedDevice(store);
+  const v2q = () => req3(secret, "PB-K01", { version: "2", signQuery: "?action=complete" });
+  // default (undefined) and explicit true: still accepted (rollout), mode v2
+  assert.equal((await authenticateDeviceCore(v2q(), store, OPTS)).mode, "v2");
+  assert.equal((await authenticateDeviceCore(v2q(), store, { ...OPTS, allowPathOnly: true })).ok, true);
+  const off = { ...OPTS, allowPathOnly: false };
+  // carries a query -> refused with the generic message
+  const r1 = await authenticateDeviceCore(v2q(), store, off);
+  assert.equal(r1.ok, false);
+  assert.equal(r1.reason, "path_only_disabled");
+  assert.equal(r1.error, "HMAC signature verification failed.");
+  // route declares itself query-dependent even if the query was stripped (attacker removes ?action=)
+  const stripped = req3(secret, "PB-K01", { version: "2", signQuery: "", sendQuery: "" });
+  assert.equal((await authenticateDeviceCore({ ...stripped, queryDependent: true }, store, off)).reason, "path_only_disabled");
+  // route without query dependence and without a query keeps working on v2 (heartbeat, session, ...)
+  assert.equal((await authenticateDeviceCore(req3(secret, "PB-K01", { version: "2", path: "/api/device/heartbeat", signQuery: "", sendQuery: "" }), store, off)).ok, true);
+  // v3 is unaffected by the flag
+  assert.equal((await authenticateDeviceCore({ ...req3(secret, "PB-K01"), queryDependent: true }, store, off)).mode, "v3");
+  // the refused v2 request did not consume its nonce (rejected before replay bookkeeping)
+  const again = v2q();
+  assert.equal((await authenticateDeviceCore(again, store, off)).ok, false);
+  assert.equal((await authenticateDeviceCore(again, store, OPTS)).ok, true);
+});
+
+test("auth v3: other device's key, tampered body hash and legacy-version fallthrough are rejected", async () => {
+  const { store } = await freshDb();
+  const k1 = await pairedDevice(store, "PB-K01");
+  const k2 = await pairedDevice(store, "PB-K02");
+  assert.equal((await authenticateDeviceCore(req3(k2.secret, "PB-K01"), store, OPTS)).reason, "bad_signature");
+  const tampered = { ...req3(k1.secret, "PB-K01"), bodySha256: await_sha(Buffer.from("other")) };
+  assert.equal((await authenticateDeviceCore(tampered, store, OPTS)).reason, "bad_signature");
+  assert.equal((await authenticateDeviceCore({ ...req3(k1.secret, "PB-K01"), authVersion: "4" }, store, OPTS)).reason, "legacy_disabled");
+});
+
+test("[source] query-dependent routes declare queryDependent; flag is wired from env, documented and default-on", () => {
+  assert.match(read("src/app/api/device/jobs/[orderId]/route.ts"), /export async function POST[\s\S]{0,200}authenticateDevice\(req, \{ queryDependent: true \}\)/);
+  assert.match(read("src/app/api/agent/commands/route.ts"), /authenticateAgent\(req, \{ queryDependent: true \}\)/);
+  assert.match(read("src/lib/server/kiosk-identity.ts"), /ALLOW_PATH_ONLY_DEVICE_SIGNATURE \?\? ""\)\.trim\(\)\.toLowerCase\(\) !== "false"/);
+  assert.match(read("src/lib/server/device-auth.ts"), /allowPathOnly: pathOnlyDeviceSignatureAllowed\(\)/);
+  assert.match(read(".env.example"), /^ALLOW_PATH_ONLY_DEVICE_SIGNATURE=true$/m);
 });
 
 test("auth v2: wrong secret, other device's secret, tampered deviceId and stale timestamp are rejected", async () => {

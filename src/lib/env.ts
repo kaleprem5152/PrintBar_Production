@@ -85,6 +85,7 @@ export const ENV_SPECS: readonly EnvSpec[] = [
   { name: "CASHFREE_ORDER_PAY_UPI", tier: "optional", secret: false, purpose: "true enables server-side UPI QR/intent via Order Pay (needs S2S enabled on the Cashfree account)", example: "false" },
   { name: "CSP_ENFORCE", tier: "optional", secret: false, purpose: "Build-time: 1 enforces the full Content-Security-Policy (default report-only)", example: "0" },
   { name: "ALLOW_LEGACY_GLOBAL_DEVICE_SECRET", tier: "optional", secret: false, purpose: "true re-enables the single shared device secret in production (default off in production)", example: "false" },
+  { name: "ALLOW_PATH_ONLY_DEVICE_SIGNATURE", tier: "optional", secret: false, purpose: "Default true: still accept v2 device signatures that do not cover the query string. Set false after every Pi signs v3", example: "true" },
   { name: "ADMIN_ALLOWED_ORIGINS", tier: "optional", secret: false, purpose: "Extra allowed origins for admin requests, comma separated", example: "https://admin.example.com" },
   { name: "TRUSTED_PROXY_HOPS", tier: "optional", secret: false, purpose: "Proxy hops to trust for client IP (1-5, default 1; Railway = 1)", example: "1" },
   // Push

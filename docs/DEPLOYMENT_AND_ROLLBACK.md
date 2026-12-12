@@ -138,3 +138,13 @@ Do not drop `cleanup_next_at` / `cleanup_claimed_until` (the cleanup worker need
 3. Env: do not delete `CRON_SECRET`/`DEVICE_KEY_MASTER` when rolling back; the previous version simply ignores a stricter env.
 4. If pricing looks wrong after release: the active price card is the `pricing_versions` row with `active = true`; publish a corrected card in the admin UI (audit-logged). The legacy `pricing_config` table is no longer read.
 5. If cleanup misbehaves: set `CLEANUP_SCHEDULER=off` (in-process sweep) and/or stop the cron; deletion by the single-order path after a print still runs. Never disable it for long: it is a privacy promise.
+
+## 8. Device signature v3 (query string signed) - staged rollout
+Device HMAC v1/v2 did not sign the query string; `?action=` on `POST /api/device/jobs/[orderId]` selects the operation. v3 (`X-Auth-Version: 3`) signs it. Spec: message = `v3:` + v2 message + `:` + canonical query (sort by key then value bytes, `+`/`%XX` decoded then re-encoded with uppercase `%XX`, empty keys/segments dropped, empty values kept). Shared vectors: `tests/kiosk_identity.test.js` and `raspberry-pi-agent/tests/test_auth.py`.
+
+Order matters (a v3 agent against an old server gets 401 on every request):
+1. **Deploy the server first** with `ALLOW_PATH_ONLY_DEVICE_SIGNATURE=true` (or unset; default is true). Existing Pis (v2) keep working; v3 is also accepted.
+2. **Upgrade every Pi agent** (`git pull`, restart `printbar-agent`). After restart `heartbeat`/job calls carry `X-Auth-Version: 3`. Check Railway logs: no `[device-auth] rejected: bad_signature` bursts from a kiosk after its upgrade. A Pi still on the legacy shared secret (never paired) cannot sign v3: pair it first (`raspberry-pi-agent/README.md`).
+3. **Only when all kiosks are on v3**, set `ALLOW_PATH_ONLY_DEVICE_SIGNATURE=false` in Railway and redeploy. v2 requests with a query, and v2 calls to `POST /api/device/jobs/[orderId]` / `GET /api/agent/commands`, then get 401 `HMAC signature verification failed.` (reason `path_only_disabled` in the server log only). Non-query routes (heartbeat, session, job list) still accept v2 (pair.py / kiosk_session.py use it).
+
+Rollback: set the flag back to `true` (instant, no redeploy of code needed beyond the env change). Rolling the server back below this release while Pis already sign v3 will 401 those Pis: roll the Pi agents back first (or keep the new server). Unverified: nothing here was run against a real Pi or Railway.

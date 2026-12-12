@@ -15,7 +15,7 @@ const LEASE_DURATION_MS = 60_000; // 60-second lease
  * Only the authenticated device's own commands are ever returned.
  */
 export async function GET(req: NextRequest) {
-  const a = await authenticateAgent(req);
+  const a = await authenticateAgent(req, { queryDependent: true }); // reads ?kioskId=
   if (!a.ok) return a.res;
 
   const kioskId = req.nextUrl.searchParams.get("kioskId");

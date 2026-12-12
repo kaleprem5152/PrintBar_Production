@@ -352,7 +352,7 @@ export async function PATCH(req: Request, ctx: Params) {
 // ─── POST: processing | attempt | bind | complete | fail | fallback ───────────
 
 export async function POST(req: Request, ctx: Params) {
-  const auth = await authenticateDevice(req);
+  const auth = await authenticateDevice(req, { queryDependent: true }); // ?action= selects the operation
   if (!auth.ok) return Response.json({ error: auth.error }, { status: 401 });
 
   const { orderId } = await ctx.params;

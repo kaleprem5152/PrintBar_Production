@@ -87,6 +87,78 @@ export function signRequestV2(secret: string, method: string, pathname: string, 
   return hmacHex(secret, buildCanonicalMessageV2(method, pathname, timestamp, nonce, bodySha, deviceId));
 }
 
+/* ── v3: v2 + the canonical query string (header `X-Auth-Version: 3`) ───────
+ * Why: POST /api/device/jobs/<id>?action=complete|fail|... selects the operation by the query, and
+ * v1/v2 never signed it. Spec (must match raspberry-pi-agent/auth.py byte for byte):
+ *   message = "v3:" + METHOD + ":" + PATH + ":" + TS + ":" + NONCE + ":" + BODY_SHA256 + ":" + DEVICE_ID + ":" + CANONICAL_QUERY
+ *   PATH, METHOD, BODY_SHA256 normalised exactly as in v1/v2.
+ *   CANONICAL_QUERY (byte level, no charset guessing):
+ *     1. raw query = text after the first "?" and before the first "#" (a full URL or a bare path+query both work)
+ *     2. split on "&"; skip empty segments; split each at the FIRST "=" (no "=" -> empty value)
+ *     3. "+" -> space, then %XX -> byte (invalid/short %-sequences stay literal); keys/values are byte strings
+ *     4. drop pairs whose KEY is empty (empty VALUES are kept: "a=" and "a" both become "a=")
+ *     5. sort by key bytes, then value bytes (unsigned bytewise); duplicates are kept
+ *     6. re-encode: A-Z a-z 0-9 - . _ ~ literal, every other byte %XX (uppercase hex); join "k=v" with "&"
+ *   The "v3:" prefix keeps a v3 message from ever equalling a v1/v2 message (those start with an upper-case method).
+ */
+const hexVal = (c: number): number => (c >= 48 && c <= 57 ? c - 48 : c >= 65 && c <= 70 ? c - 55 : c >= 97 && c <= 102 ? c - 87 : -1);
+
+function decodeQueryBytes(s: string): Buffer {
+  const src = Buffer.from(s, "utf8");
+  const out: number[] = [];
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
+    if (c === 0x2b) out.push(0x20);
+    else if (c === 0x25 && i + 2 < src.length && hexVal(src[i + 1]) >= 0 && hexVal(src[i + 2]) >= 0) {
+      out.push(hexVal(src[i + 1]) * 16 + hexVal(src[i + 2]));
+      i += 2;
+    } else out.push(c);
+  }
+  return Buffer.from(out);
+}
+
+function encodeQueryBytes(b: Buffer): string {
+  let s = "";
+  for (const c of b) {
+    const unreserved = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 0x2d || c === 0x2e || c === 0x5f || c === 0x7e;
+    s += unreserved ? String.fromCharCode(c) : "%" + c.toString(16).toUpperCase().padStart(2, "0");
+  }
+  return s;
+}
+
+/** Extracts the raw query (without "?" and fragment) from a URL or path-with-query; "" if none. */
+export function rawQueryOf(urlOrPath: string): string {
+  const noFragment = urlOrPath.split("#")[0];
+  const i = noFragment.indexOf("?");
+  return i < 0 ? "" : noFragment.slice(i + 1);
+}
+
+export function canonicalQuery(rawQuery: string): string {
+  const q = rawQuery.startsWith("?") ? rawQuery.slice(1) : rawQuery;
+  const pairs: Array<[Buffer, Buffer]> = [];
+  for (const seg of q.split("&")) {
+    if (!seg) continue;
+    const eq = seg.indexOf("=");
+    const k = decodeQueryBytes(eq < 0 ? seg : seg.slice(0, eq));
+    const v = decodeQueryBytes(eq < 0 ? "" : seg.slice(eq + 1));
+    if (k.length === 0) continue;
+    pairs.push([k, v]);
+  }
+  pairs.sort((a, b) => Buffer.compare(a[0], b[0]) || Buffer.compare(a[1], b[1]));
+  return pairs.map(([k, v]) => `${encodeQueryBytes(k)}=${encodeQueryBytes(v)}`).join("&");
+}
+
+/** pathWithQuery: "/api/x?action=complete" (or a full URL). The query is taken from it. */
+export function buildCanonicalMessageV3(method: string, pathWithQuery: string, timestamp: string, nonce: string, bodySha256: string, deviceId: string): string {
+  return `v3:${buildCanonicalMessageV2(method, pathWithQuery, timestamp, nonce, bodySha256, deviceId)}:${canonicalQuery(rawQueryOf(pathWithQuery))}`;
+}
+
+export function signRequestV3(secret: string, method: string, pathWithQuery: string, timestamp: string, nonce: string, bodyBytes: Buffer | string, deviceId: string): string {
+  const body = typeof bodyBytes === "string" ? Buffer.from(bodyBytes) : bodyBytes;
+  const bodySha = body.length ? sha256Hex(body) : EMPTY_BODY_SHA256;
+  return hmacHex(secret, buildCanonicalMessageV3(method, pathWithQuery, timestamp, nonce, bodySha, deviceId));
+}
+
 /* ── per-device derived secret ──────────────────────────────────────────── */
 
 export function newSalt(): string {
@@ -153,11 +225,17 @@ export type AuthOptions = {
   allowLegacy: boolean;
   production: boolean;
   nowSec?: number;
+  /** Accept v2 (path-only) signatures. Default true (rollout); false = v2 refused for query-dependent requests. */
+  allowPathOnly?: boolean;
 };
 
 export type AuthInput = {
   method: string;
   pathname: string;
+  /** Raw query string of the request URL (with or without "?"); signed by v3 only. */
+  search?: string;
+  /** The route's behaviour depends on the query string (it reads searchParams). */
+  queryDependent?: boolean;
   deviceId: string;
   signature: string;
   timestamp: string;
@@ -166,7 +244,7 @@ export type AuthInput = {
   bodySha256: string;
 };
 
-export type AuthResult = { ok: true; deviceId: string; mode: "v2" | "legacy" } | { ok: false; error: string; reason: string };
+export type AuthResult = { ok: true; deviceId: string; mode: "v3" | "v2" | "legacy" } | { ok: false; error: string; reason: string };
 
 function fail(reason: string, error: string): AuthResult {
   return { ok: false, reason, error };
@@ -204,11 +282,15 @@ export async function authenticateDeviceCore(input: AuthInput, store: IdentitySt
 
   const hasCredential = !!(device && device.secretSalt && device.secretHash);
   let key: string | null = null;
-  let mode: "v2" | "legacy";
+  let mode: "v3" | "v2" | "legacy";
   let message: string;
 
-  if (input.authVersion === "2") {
-    mode = "v2";
+  if (input.authVersion === "2" || input.authVersion === "3") {
+    mode = input.authVersion === "3" ? "v3" : "v2";
+    if (mode === "v2" && opts.allowPathOnly === false && (input.queryDependent || (input.search ?? "").replace(/^\?/, "") !== "")) {
+      // v2 does not sign the query string: for routes where the query selects behaviour that is not acceptable once rolled out.
+      return fail("path_only_disabled", "HMAC signature verification failed.");
+    }
     if (!device || !hasCredential) return fail("no_credential", "Device is not paired.");
     if (!opts.master) return fail("not_configured", "Server device authentication is not configured.");
     const derived = deriveDeviceSecret(opts.master, deviceId, device.secretSalt as string);
@@ -217,7 +299,13 @@ export async function authenticateDeviceCore(input: AuthInput, store: IdentitySt
       return fail("credential_mismatch", "Device credential is invalid; re-pair the device.");
     }
     key = derived;
-    message = buildCanonicalMessageV2(input.method, input.pathname, timestamp, nonce, input.bodySha256, deviceId);
+    if (mode === "v3") {
+      const s = input.search ?? "";
+      const withQuery = input.pathname + (s && !s.startsWith("?") ? "?" + s : s);
+      message = buildCanonicalMessageV3(input.method, withQuery, timestamp, nonce, input.bodySha256, deviceId);
+    } else {
+      message = buildCanonicalMessageV2(input.method, input.pathname, timestamp, nonce, input.bodySha256, deviceId);
+    }
   } else {
     mode = "legacy";
     if (!opts.allowLegacy) return fail("legacy_disabled", "Legacy shared-secret authentication is disabled; pair this device.");

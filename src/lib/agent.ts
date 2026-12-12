@@ -12,8 +12,9 @@ import { authenticateDevice } from "@/lib/server/device-auth";
  */
 export async function authenticateAgent(
   req: NextRequest,
+  opts: { queryDependent?: boolean } = {},
 ): Promise<{ ok: true; deviceId: string } | { ok: false; res: Response }> {
-  const result = await authenticateDevice(req);
+  const result = await authenticateDevice(req, opts);
   if (!result.ok || !result.deviceId) {
     return {
       ok: false,

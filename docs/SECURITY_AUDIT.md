@@ -18,6 +18,7 @@
 | P2-19 | `/api/admin/stats` loaded all orders | one grouped SQL query, same response shape | source test; SQL unverified on real Postgres |
 | P3-2 | `/demo` reachable in production | `notFound()` in production | source test |
 | P3-3 | CSP | left alone (report-only rollout via `CSP_ENFORCE`) | n/a |
+| DEV-1 | Device HMAC (v1/v2) signed only METHOD:path:ts:nonce:bodySha[:deviceId]; the query string was stripped, yet `POST /api/device/jobs/[orderId]?action=complete\|fail\|fallback\|reconcile\|...` (and `GET /api/agent/commands?kioskId=`) pick behaviour from it. A party able to modify a signed request in transit could swap `?action=` (low likelihood: TLS; real integrity gap) | **v3** canonical format (`X-Auth-Version: 3`) signs the canonical query: `v3:` + v2 message + `:` + canonical query (sorted, byte-level percent normalisation, empty keys dropped). Pi `auth.py` always signs v3 when paired. Server accepts v2 only while `ALLOW_PATH_ONLY_DEVICE_SIGNATURE` is not `false`; when `false`, v2 is refused (401, generic message, nonce not consumed) for any request that has a query and for routes that declare `queryDependent` (the two above). Staged rollout: DEPLOYMENT_AND_ROLLBACK.md section 8 | `tests/kiosk_identity.test.js` (8 shared vectors asserted byte for byte against `raspberry-pi-agent/tests/test_auth.py`; `?action=complete` signature fails for `?action=fail`; v2 refused with flag false; replay still rejected) |
 
 ## 2. Known residual risks (not fixed here)
 - Cashfree payment expiry is measured from payment initiation (lane B). See DEPLOYMENT_AND_ROLLBACK.md section 3.
@@ -26,6 +27,8 @@
 - `.doc` / some `.docx` page counts are estimates (flagged `estimated`, rounded up). UNMEASURED against real documents.
 - Legacy `src/db/apply-*.js` scripts use `rejectUnauthorized:false` and pre-date the migrations; they are historical and should not be run.
 - The per-client upload cap shares one counter for everyone behind a campus NAT (40 live documents): generous on purpose; tune `LIMITS.maxLiveDocsPerClient`.
+
+- DEV-1 is only fully closed once `ALLOW_PATH_ONLY_DEVICE_SIGNATURE=false` (default is `true` for one release so unpaired-upgrade Pis keep working). While the flag is `true` the original gap remains for any request a client signs as v2 (the signature does not cover `?action=`); an attacker cannot downgrade a v3-signed request to v2 without the device key, so the exposure is limited to v2-signing (not yet upgraded) agents. Unpaired Pis on the legacy shared secret (v1) never signed the query and still do not; they are disabled in production by `ALLOW_LEGACY_GLOBAL_DEVICE_SECRET=false`. `pair.py` and `kiosk_session.py` still sign v2 for `POST /api/device/session` (no query, unaffected by the flag). Not tested against a real Pi.
 
 ## 3. Dependency audit (`npm audit --omit=dev`, run 2026-12-12, read-only)
 
