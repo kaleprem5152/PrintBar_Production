@@ -12,6 +12,12 @@ import JSZip from "jszip";
 export const LIMITS = {
   maxBytes: 25 * 1024 * 1024,
   maxDocsPerDraft: 5,
+  /**
+   * Server-side cap on LIVE documents per client address (hashed), across draft tokens. The draft token is
+   * client-generated, so a fresh token alone must not reset the 5-document cap. Generous on purpose: campus users
+   * share a NAT address, so this is an abuse brake, not a per-person limit.
+   */
+  maxLiveDocsPerClient: 40,
   /** Our own deadline for finalize; Supabase's signed upload URL itself lives ~2h (fixed by Supabase). */
   uploadTtlMs: 15 * 60 * 1000,
   maxConcurrentFinalizes: 4,
@@ -55,6 +61,8 @@ export type UploadRow = {
   estimated: boolean | null;
   kind: string | null;
   orderId: string | null;
+  /** sha256 of the proxy-derived client address; null when the address is unknown (no per-client cap then). */
+  clientHash?: string | null;
   expiresAt: Date;
   finalizedAt: Date | null;
   createdAt: Date;
@@ -62,8 +70,11 @@ export type UploadRow = {
 
 export interface UploadStore {
   get(id: string): Promise<UploadRow | null>;
-  /** Atomically insert unless the draft already holds `max` live documents. Returns false when full. */
-  insertWithLimit(row: UploadRow, max: number, now: Date): Promise<boolean>;
+  /**
+   * Atomically insert unless the draft already holds `max` live documents (false) or, when `clientMax` is given,
+   * the client already holds `clientMax` live documents across all drafts ("client_full").
+   */
+  insertWithLimit(row: UploadRow, max: number, now: Date, clientMax?: number): Promise<boolean | "client_full">;
   update(id: string, patch: Partial<UploadRow>): Promise<void>;
   remove(id: string): Promise<void>;
 }
@@ -161,6 +172,17 @@ async function inspectDocx(buf: Buffer): Promise<{ ok: boolean; pages: number }>
 
 export type Verified = { pages: number; estimated: boolean };
 
+/**
+ * .doc (binary) and .docx without a usable <Pages> value have no reliable page count on the server.
+ * Decision: keep them printable but ALWAYS flag `estimated: true` and bill CONSERVATIVELY (round UP, never down,
+ * minimum 1 page) so an estimate cannot under-bill. The flag travels with the order doc and the order API response
+ * (`hasEstimatedPages`) so the UI can warn and an operator can review. Alternative (reject) was not chosen because
+ * it would make .doc unusable. Size/28000 is a rough heuristic and is UNMEASURED against real documents.
+ */
+export function estimatePages(bytes: number): number {
+  return Math.max(1, Math.ceil(bytes / 28000));
+}
+
 /** Throws UploadError for anything that does not match the declared extension. */
 export async function verifyAndCount(kind: Kind, buf: Buffer): Promise<Verified> {
   const sniff = sniffKind(buf);
@@ -190,11 +212,11 @@ export async function verifyAndCount(kind: Kind, buf: Buffer): Promise<Verified>
       if (sniff !== "zip") throw mismatch();
       const d = await inspectDocx(buf);
       if (!d.ok) throw mismatch();
-      return d.pages ? { pages: d.pages, estimated: false } : { pages: Math.max(1, Math.round(buf.length / 28000)), estimated: true };
+      return d.pages ? { pages: d.pages, estimated: false } : { pages: estimatePages(buf.length), estimated: true };
     }
     case "doc":
       if (sniff !== "ole") throw mismatch();
-      return { pages: Math.max(1, Math.round(buf.length / 28000)), estimated: true };
+      return { pages: estimatePages(buf.length), estimated: true };
   }
 }
 
@@ -326,11 +348,16 @@ export function createUploadService(deps: ServiceDeps) {
       estimated: null,
       kind,
       orderId: null,
+      clientHash: input.clientKey && input.clientKey !== "anon" ? hashToken(`client:${input.clientKey}`) : null,
       expiresAt: new Date(t.getTime() + LIMITS.uploadTtlMs),
       finalizedAt: null,
       createdAt: t,
     };
-    if (!(await deps.store.insertWithLimit(row, LIMITS.maxDocsPerDraft, t))) {
+    const inserted = await deps.store.insertWithLimit(row, LIMITS.maxDocsPerDraft, t, row.clientHash ? LIMITS.maxLiveDocsPerClient : undefined);
+    if (inserted === "client_full") {
+      throw new UploadError(429, "Too many documents are waiting from this connection. Please try again in a few minutes.", 300);
+    }
+    if (!inserted) {
       throw new UploadError(409, `You can add up to ${LIMITS.maxDocsPerDraft} files per order.`);
     }
     let signed: { url: string };

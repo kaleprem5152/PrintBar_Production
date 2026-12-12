@@ -6,9 +6,9 @@
  * Only permits downloading files for orders assigned to this device.
  */
 import "server-only";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray, isNull, or } from "drizzle-orm";
 import { db } from "@/db";
-import { orders } from "@/db/schema";
+import { devicePrintJobs, orders } from "@/db/schema";
 import { authenticateDevice } from "@/lib/server/device-auth";
 import { getStoredFile } from "@/lib/server/files";
 import { convertImageToPdf, imposeDocument } from "@/lib/server/imposition";
@@ -42,6 +42,28 @@ export async function GET(req: Request, ctx: Params) {
 
   if (!order) {
     return Response.json({ error: "Order not found or not assigned to this device." }, { status: 404 });
+  }
+
+  // Gate by CURRENT order status: documents are only served while the order is live on this device.
+  // A cancelled / refunded / completed / parked order (or one whose PIN was never accepted) gets nothing,
+  // even to its own device. Credentials are the signed request itself (HMAC + timestamp skew + one-time nonce).
+  if (!["queued", "claimed", "processing", "printing", "fallback_pending", "fallback_printing"].includes(order.status)) {
+    return Response.json({ error: "Order is not in a printable state." }, { status: 409 });
+  }
+  const [openAttempt] = await db
+    .select({ id: devicePrintJobs.id })
+    .from(devicePrintJobs)
+    .where(
+      and(
+        eq(devicePrintJobs.orderId, orderId),
+        eq(devicePrintJobs.deviceId, auth.deviceId!),
+        inArray(devicePrintJobs.status, ["queued", "printing"]),
+        or(isNull(devicePrintJobs.docId), eq(devicePrintJobs.docId, docId)),
+      ),
+    )
+    .limit(1);
+  if (!openAttempt) {
+    return Response.json({ error: "No active print attempt for this document." }, { status: 409 });
   }
 
   // Validate that docId belongs to this order

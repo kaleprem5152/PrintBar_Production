@@ -100,3 +100,30 @@ export async function pollJobRequest(orderId: string): Promise<JobPoll> {
     return { kind: "network" };
   }
 }
+
+/* ---------- public price card (admin-editable; never hard-coded in the UI) ---------- */
+
+export type PriceCard = { bwPaise: number; colorPaise: number };
+
+/** Validates GET /api/public/pricing. Anything unexpected -> null (the UI then shows no price). */
+export function mapPricingResponse(status: number, body: unknown): PriceCard | null {
+  if (status !== 200 || !body || typeof body !== "object") return null;
+  const { bwPaise, colorPaise } = body as { bwPaise?: unknown; colorPaise?: unknown };
+  const ok = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0 && v < 1_000_000;
+  return ok(bwPaise) && ok(colorPaise) ? { bwPaise, colorPaise } : null;
+}
+
+/** 200 -> "₹2", 250 -> "₹2.50". */
+export function formatPaise(paise: number): string {
+  const rupees = paise / 100;
+  return `₹${Number.isInteger(rupees) ? rupees : rupees.toFixed(2)}`;
+}
+
+export async function pricingRequest(): Promise<PriceCard | null> {
+  try {
+    const r = await fetch("/api/public/pricing", { cache: "no-store", signal: AbortSignal.timeout(5000) });
+    return mapPricingResponse(r.status, await json(r));
+  } catch {
+    return null;
+  }
+}

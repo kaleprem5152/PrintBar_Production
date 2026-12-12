@@ -55,6 +55,24 @@ Parts of the assignment, each with its first concrete step. Everything is NOT_ST
 | 11 | Deployment and rollback docs | `docs/ROLLBACK.md`, `RAILWAY_DEPLOY.md` exist; update | NOT_STARTED |
 | 12 | Required docs (9 files) | `PRODUCTION_READINESS.md`, `TEST_RESULTS.md`, `ROLLBACK.md` exist; the rest are missing | NOT_STARTED |
 
+## Progress log (2026-12-12)
+
+Checkpoint commits on `hotfix/security-critical` (local only, not pushed): e3a3fa0, 0528cad, 6df8c86, c1fabdd, f865c24.
+
+| Lane | Scope | Status |
+|---|---|---|
+| R1 | Backend/kiosk half of the print-completion reconcile fix ported (0528cad) | AUTOMATED_TESTED |
+| R1b | Pi-agent half of that fix (agent.py, cups_manager.py, db.py, config.py, install.sh, upgrade.sh, reconcile_order.py, pi_checks.sh, test_completion_reconcile.py) | IN_PROGRESS: lane stopped by a usage limit, nothing committed. Its tests are pytest-only and cannot run here. |
+| B | Payments: one shared webhook handler, session reuse, create-order guard, refund sums, new PaymentSheet | AUTOMATED_TESTED. Cashfree sandbox checks BLOCKED_EXTERNAL. |
+| D | Kiosk UI: state machine, PIN lockout per device/IP, keyboard input, terminal lock; welcome price from server (uncommitted) | AUTOMATED_TESTED. Real display BLOCKED_EXTERNAL. |
+| C | Admin: new design system, six pages rebuilt | AUTOMATED_TESTED. Not viewed in a browser. |
+| C2 | Admin: analytics, audit, customers, pricing, settings, login restyle | IN_PROGRESS: stopped mid-edit, uncommitted. |
+| A | Pi agent: fan controller, kiosk flags/policy, outbox ordering, recovery bind | AUTOMATED_TESTED (unittest only). Hardware BLOCKED_EXTERNAL. |
+| E1 | State machine, admin cancel/refund via orders ledger, fallback guard, device binding, atomic paper, thermal storage | IN_PROGRESS: stopped mid-edit. Uncommitted files: order-state.ts, paper-deduct.ts, device route. Type errors present. |
+| E2 | Pricing single source, migrations, cleanup, env, deployment docs, npm audit | IN_PROGRESS: stopped mid-edit. Uncommitted pricing and cleanup changes. Type errors present. |
+
+Known open defects from the audit (P0-1 pricing split, P0-3 admin cancel/refund, P0-5 fallback guard, P1-3 agent device binding, P1-4 stale status writes, P1-5 central transitions, P1-6 stuck-job sweep, P1-1 token in mirror, schema drift) are NOT yet fixed in committed code.
+
 ## Blockers needing the owner
 
 - Installing `pytest` (dev dependency, `raspberry-pi-agent/requirements-dev.txt`) to run the Pi agent tests.

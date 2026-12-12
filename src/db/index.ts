@@ -2,36 +2,15 @@ import "server-only";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { Pool } from "pg";
 import * as schema from "./schema";
+import { resolveDbConnection } from "./connection-config";
 
-function formatDatabaseUrl(raw?: string): string {
-  if (!raw) return "postgresql://postgres:postgres@localhost:5432/printbar";
-  try {
-    new URL(raw);
-    return raw;
-  } catch {
-    const match = raw.match(/^(postgres(?:ql)?:\/\/[^:]+:)(.*)(@[^@]+)$/);
-    if (match) {
-      const encodedPass = encodeURIComponent(decodeURIComponent(match[2]));
-      return `${match[1]}${encodedPass}${match[3]}`;
-    }
-    return raw;
-  }
-}
-
-const rawUrl = process.env.DATABASE_URL || "postgresql://postgres:postgres@localhost:5432/printbar";
-const databaseUrl = formatDatabaseUrl(rawUrl);
+// Connection + TLS policy lives in ./connection-config.ts (fail closed in production:
+// DATABASE_URL required, remote DB needs DATABASE_CA_CERT so rejectUnauthorized: true).
+const { url: databaseUrl, ssl } = resolveDbConnection();
 
 const globalForDb = globalThis as typeof globalThis & {
   __printbarPool?: Pool;
 };
-
-const isRemote = databaseUrl.includes("supabase.co") || databaseUrl.includes("aws-") || databaseUrl.includes("pooler");
-
-// Supabase signs its server certificates with its own CA, so verification needs that CA.
-// Set DATABASE_CA_CERT (PEM text, "\n" escapes allowed) to verify the server; without it
-// the connection is encrypted but the server identity is NOT checked.
-const caCert = process.env.DATABASE_CA_CERT?.replace(/\\n/g, "\n");
-const remoteSsl = caCert ? { ca: caCert, rejectUnauthorized: true } : { rejectUnauthorized: false };
 
 // Pool tuning (all optional; defaults equal the previous hard-coded values).
 // Total connections = DB_POOL_MAX x app instances; keep it under the database/pooler limit.
@@ -47,7 +26,7 @@ export const pool =
   globalForDb.__printbarPool ??
   new Pool({
     connectionString: databaseUrl,
-    ssl: isRemote ? remoteSsl : undefined,
+    ssl,
     max: envInt("DB_POOL_MAX", 10),
     idleTimeoutMillis: envInt("DB_IDLE_TIMEOUT_MS", 30_000),
     connectionTimeoutMillis: envInt("DB_CONNECTION_TIMEOUT_MS", 10_000),

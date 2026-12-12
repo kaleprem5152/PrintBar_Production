@@ -11,10 +11,24 @@ export const dbUploadStore: UploadStore = {
     return (r as UploadRow | undefined) ?? null;
   },
 
-  async insertWithLimit(row, max, now) {
+  async insertWithLimit(row, max, now, clientMax) {
     return db.transaction(async (tx) => {
       // Serialise concurrent authorizes for the same draft so the cap cannot be raced.
       await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${row.draftHash}))`);
+      // ...and for the same client, so a flood of fresh draft tokens cannot race past the per-client cap.
+      if (clientMax && row.clientHash) {
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${"client:" + row.clientHash}))`);
+        const [c] = await tx
+          .select({ n: sql<number>`count(*)::int` })
+          .from(uploads)
+          .where(
+            and(
+              eq(uploads.clientHash, row.clientHash),
+              or(eq(uploads.status, "ready"), and(eq(uploads.status, "uploading"), gt(uploads.expiresAt, now))),
+            ),
+          );
+        if ((c?.n ?? 0) >= clientMax) return "client_full" as const;
+      }
       const live = await tx
         .select({ id: uploads.id })
         .from(uploads)
@@ -26,7 +40,7 @@ export const dbUploadStore: UploadStore = {
         );
       if (live.length >= max) return false;
       await tx.insert(uploads).values(row);
-      return true;
+      return true as const;
     });
   },
 

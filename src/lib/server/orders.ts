@@ -1,11 +1,29 @@
 import "server-only";
-import { createHmac, randomBytes } from "crypto";
-import { and, desc, eq, gt, inArray, or, sql } from "drizzle-orm";
+import { createHash, createHmac, randomBytes } from "crypto";
+import { and, desc, eq, gt, inArray, lt, or, sql } from "drizzle-orm";
 import { db } from "@/db";
-import { auditEvents, devices, orders, payments, paymentTransactions, printJobs, type OrderDoc } from "@/db/schema";
+import { auditEvents, devicePrintJobs, devices, orders, payments, paymentTransactions, printJobs, type OrderDoc } from "@/db/schema";
 import { PIN_TTL_HOURS } from "@/lib/config";
 import { canMarkPaid, isProduction, PAYABLE_STATUSES } from "@/lib/server/security";
 import { isActivePinUniqueViolation } from "@/lib/server/payments-core";
+import {
+  ACTIVE_PIN_STATUSES,
+  ALLOWED_TRANSITIONS,
+  customerRefFor,
+  DEFAULT_SWEEP_POLICY,
+  isValidTransition,
+  mirrorJobStatus,
+  mirrorPaymentStatus,
+  runSweep,
+  runTransition,
+  type OrderSnapshot,
+  type SweepPolicy,
+  type SweepStore,
+  type TransitionRequest,
+  type TransitionResult,
+} from "@/lib/server/order-state";
+
+export { ALLOWED_TRANSITIONS, isValidTransition };
 
 export type OrderRow = typeof orders.$inferSelect;
 
@@ -52,31 +70,24 @@ export async function syncOrderToPrintJob(orderOrId: string | OrderRow): Promise
     const fileName = docs[0]?.name || "Document.pdf";
     const amountPaise = o.amountPaise ?? Math.round(o.amount * 100);
 
-    let pjStatus = "created";
-    if (o.status === "completed") pjStatus = "completed";
-    else if (o.status === "failed") pjStatus = "failed";
-    else if (o.status === "cancelled") pjStatus = "cancelled";
-    else if (o.status === "printing" || o.status === "fallback_printing") pjStatus = "printing";
-    else if (o.status === "claimed" || o.status === "processing") pjStatus = "claimed";
-    else if (["paid", "pin_accepted", "queued"].includes(o.status)) pjStatus = "queued";
-    else if (o.status === "payment_failed") pjStatus = "failed";
-
-    let payStatus = "pending";
-    if (["paid", "pin_accepted", "queued", "claimed", "processing", "printing", "completed"].includes(o.status)) {
-      payStatus = "success";
-    } else if (o.status === "payment_failed") {
-      payStatus = "failed";
-    } else if (o.status === "refunded") {
-      payStatus = "refunded";
-    }
+    // The mirror is a PROJECTION of the orders ledger (see order-state.ts): admin cancel/refund now
+    // write the ledger first, so the projection of a cancelled/refunded order is itself cancelled/refunded.
+    const pjStatus = mirrorJobStatus(o.status);
+    const payStatus = mirrorPaymentStatus(o);
+    const jobErrorCode = o.status === "cancelled" ? "cancelled" : o.status === "requires_manual_review" ? "manual_review" : o.failureReason || null;
 
     const printerId = o.printerUsed || (o.colorMode === "color" ? "canon_gx6170" : "kyocera_pa3500x");
+    // Never copy the order token (a bearer secret that reveals the PIN) into admin-visible tables.
+    const customerRef = customerRefFor(o.token, o.orderId, (v) => createHash("sha256").update(v).digest("hex"));
+    // Kiosk comes from the device that holds the order; unassigned orders have none yet (never a hard-coded kiosk).
+    const kioskId = o.deviceId ?? null;
 
+    const REFUND_FAMILY = sql`('cancelled','refund_pending','refunded')`;
     await db
       .insert(printJobs)
       .values({
         id: o.orderId,
-        customerRef: o.token || o.orderId,
+        customerRef,
         fileName,
         pages: o.pagesToPrint || 1,
         colorMode: o.colorMode || "bw",
@@ -86,10 +97,10 @@ export async function syncOrderToPrintJob(orderOrId: string | OrderRow): Promise
         amountPaise,
         paymentStatus: payStatus,
         status: pjStatus,
-        kioskId: "PB-K01",
+        kioskId,
         printerId,
         pagesPrinted: o.pagesPrinted || 0,
-        errorCode: o.failureReason || null,
+        errorCode: jobErrorCode,
         errorMessage: o.failureReason || null,
         retryCount: 0,
         documentDeletedAt: o.filesDeletedAt || null,
@@ -98,8 +109,11 @@ export async function syncOrderToPrintJob(orderOrId: string | OrderRow): Promise
       })
       .onConflictDoUpdate({
         target: printJobs.id,
+        // A stale sync must never walk an admin-set cancelled / refund_pending / refunded job back
+        // to a live status (the cancelled job would regain its queue slot).
+        setWhere: sql`not (${printJobs.status} in ${REFUND_FAMILY} and ${pjStatus} not in ${REFUND_FAMILY})`,
         set: {
-          customerRef: o.token || o.orderId,
+          customerRef,
           fileName,
           pages: o.pagesToPrint || 1,
           colorMode: o.colorMode || "bw",
@@ -107,12 +121,13 @@ export async function syncOrderToPrintJob(orderOrId: string | OrderRow): Promise
           pagesPerSheet: o.pagesPerSheet ?? 1,
           copies: o.copies ?? 1,
           amountPaise,
-          paymentStatus: payStatus,
+          // keep refund bookkeeping written by the admin refund helper
+          paymentStatus: sql`case when ${printJobs.paymentStatus} in ('refunded','partially_refunded') then ${printJobs.paymentStatus} else ${payStatus} end`,
           status: pjStatus,
-          kioskId: "PB-K01",
+          kioskId: kioskId ?? sql`${printJobs.kioskId}`,
           printerId,
           pagesPrinted: o.pagesPrinted || 0,
-          errorCode: o.failureReason || null,
+          errorCode: jobErrorCode,
           errorMessage: o.failureReason || null,
           documentDeletedAt: o.filesDeletedAt || null,
           updatedAt: o.updatedAt || new Date(),
@@ -120,7 +135,8 @@ export async function syncOrderToPrintJob(orderOrId: string | OrderRow): Promise
       });
 
     const cfOrderId = o.cashfreeOrderId || o.orderId;
-    if (payStatus === "success" || o.cashfreePaymentId) {
+    if (payStatus === "success" || payStatus === "refunded" || o.cashfreePaymentId) {
+      const refundedPaise = o.refundedAmount ? Math.round(o.refundedAmount * 100) : 0;
       await db
         .insert(payments)
         .values({
@@ -131,19 +147,20 @@ export async function syncOrderToPrintJob(orderOrId: string | OrderRow): Promise
           feePaise: 0,
           method: o.paymentMethod || "upi",
           status: payStatus,
-          refundedPaise: o.refundedAmount ? Math.round(o.refundedAmount * 100) : 0,
+          refundedPaise,
           failureReason: o.failureReason || null,
           createdAt: o.createdAt || new Date(),
-          paidAt: payStatus === "success" ? (o.paidAt || o.createdAt || new Date()) : null,
+          paidAt: payStatus === "success" || payStatus === "refunded" ? (o.paidAt || o.createdAt || new Date()) : null,
         })
         .onConflictDoUpdate({
           target: payments.orderId,
           set: {
             transactionId: o.cashfreePaymentId || null,
             amountPaise,
-            status: payStatus,
-            refundedPaise: o.refundedAmount ? Math.round(o.refundedAmount * 100) : 0,
-            paidAt: payStatus === "success" ? (o.paidAt || o.createdAt || new Date()) : null,
+            // a refund recorded by the admin helper (partial or full) is never rolled back by a sync
+            status: sql`case when ${payments.status} = 'refunded' then ${payments.status} else ${payStatus} end`,
+            refundedPaise: sql`greatest(${payments.refundedPaise}, ${refundedPaise})`,
+            paidAt: payStatus === "success" || payStatus === "refunded" ? (o.paidAt || o.createdAt || new Date()) : null,
           },
         });
     }
@@ -227,7 +244,7 @@ function initMemoryStore() {
     filesDeletedAt: null,
     cleanupStatus: "PENDING",
     cleanupAttempts: 0,
-    cleanupError: null,
+    cleanupError: null, cleanupNextAt: null, cleanupClaimedUntil: null, gatewayOrderId: null,
     lastReconciledAt: null,
     reconciliationNotes: null,
     deletedAt: null,
@@ -290,7 +307,7 @@ function initMemoryStore() {
     filesDeletedAt: new Date(),
     cleanupStatus: "CLEANED",
     cleanupAttempts: 1,
-    cleanupError: null,
+    cleanupError: null, cleanupNextAt: null, cleanupClaimedUntil: null, gatewayOrderId: null,
     lastReconciledAt: null,
     reconciliationNotes: null,
     deletedAt: null,
@@ -306,7 +323,7 @@ function initMemoryStore() {
     id: "PB-K01",
     name: "PrintBar Kiosk 01",
     location: "Central Library · Ground floor",
-    secretHash: "demo", secretSalt: null, pairedAt: null, revokedAt: null, // devices cols added by kiosk stream
+    secretHash: "demo", secretSalt: null, pairedAt: null, revokedAt: null, thermal: null, // devices cols added by kiosk stream
     isActive: true,
     lastHeartbeat: new Date(),
     kyoceraReady: true,
@@ -323,7 +340,7 @@ function initMemoryStore() {
     id: "PB-K02",
     name: "PrintBar Kiosk 02",
     location: "Engineering Block · Lobby",
-    secretHash: "demo", secretSalt: null, pairedAt: null, revokedAt: null, // devices cols added by kiosk stream
+    secretHash: "demo", secretSalt: null, pairedAt: null, revokedAt: null, thermal: null, // devices cols added by kiosk stream
     isActive: true,
     lastHeartbeat: new Date(),
     kyoceraReady: true,
@@ -340,7 +357,7 @@ function initMemoryStore() {
     id: "PB-K03",
     name: "PrintBar Kiosk 03",
     location: "Student Centre · Level 1",
-    secretHash: "demo", secretSalt: null, pairedAt: null, revokedAt: null, // devices cols added by kiosk stream
+    secretHash: "demo", secretSalt: null, pairedAt: null, revokedAt: null, thermal: null, // devices cols added by kiosk stream
     isActive: true,
     lastHeartbeat: new Date(),
     kyoceraReady: true,
@@ -371,7 +388,8 @@ export async function generatePin(exclude?: Iterable<string>): Promise<string> {
       .from(orders)
       .where(
         and(
-          inArray(orders.status, ["paid", "pin_accepted", "queued", "claimed", "processing", "printing", "fallback_pending", "fallback_printing", "failed"]),
+          inArray(orders.status, [...ACTIVE_PIN_STATUSES]),
+          // Expired-but-unswept orders still hold their PIN in orders_active_pin_uidx; sweepStuckOrders() releases them.
           gt(orders.expiresAt, new Date()),
         ),
       );
@@ -397,28 +415,115 @@ export async function generatePin(exclude?: Iterable<string>): Promise<string> {
 
 // ─── Order state machine ──────────────────────────────────────────────────────
 
-const ALLOWED_TRANSITIONS: Record<string, string[]> = {
-  created:           ["pending_payment", "cancelled"],
-  pending_payment:   ["payment_pending", "payment_failed", "paid", "cancelled"],
-  payment_pending:   ["paid", "payment_failed"],
-  payment_failed:    ["pending_payment"],
-  paid:              ["pin_accepted", "cancelled", "refund_pending"],
-  pin_accepted:      ["queued", "cancelled"],
-  queued:            ["claimed"],
-  claimed:           ["processing", "failed"],
-  processing:        ["printing", "failed"],
-  printing:          ["completed", "fallback_pending", "failed"],
-  fallback_pending:  ["fallback_printing", "failed"],
-  fallback_printing: ["completed", "failed"],
-  completed:         [],
-  failed:            ["refund_pending"],
-  cancelled:         ["refund_pending"],
-  refund_pending:    ["refunded"],
-  refunded:          [],
-};
+// The transition table lives in order-state.ts (pure, tested) and is ENFORCED by transitionOrder().
+// Every writer of `orders.status` must go through transitionOrder(); see docs/ORDER_STATE_MACHINE.md.
 
-export function isValidTransition(from: string, to: string): boolean {
-  return ALLOWED_TRANSITIONS[from]?.includes(to) ?? false;
+type OrdersTx = Pick<typeof db, "select" | "update" | "insert">;
+export type OrderTransitionRequest = TransitionRequest;
+export type OrderTransitionResult = TransitionResult<OrderRow>;
+
+/** Drizzle implementation of the transition port. `exec` is `db` or an open transaction. */
+function drizzleTransitionStore(exec: OrdersTx): SweepStore<OrderRow> {
+  return {
+    async lock(orderId) {
+      const q = exec.select().from(orders).where(eq(orders.orderId, orderId));
+      // `.for("update")` exists on selects bound to a transaction; harmless (row lock) on a single statement.
+      const [row] = await (q as unknown as { for: (m: string) => Promise<OrderRow[]> }).for("update");
+      return row ?? null;
+    },
+    async cas(orderId, fromStatuses, patch) {
+      const [row] = await exec
+        .update(orders)
+        .set(patch as Partial<typeof orders.$inferInsert>)
+        .where(and(eq(orders.orderId, orderId), inArray(orders.status, [...fromStatuses] as OrderRow["status"][])))
+        .returning();
+      return row ?? null;
+    },
+    async audit(e) {
+      await exec.insert(auditEvents).values({
+        eventType: "admin_action",
+        orderId: e.orderId,
+        actorId: e.actor,
+        details: { kind: "order_transition", from: e.from, to: e.to, reason: e.reason, noop: e.noop, ...(e.details ?? {}) },
+      });
+    },
+    async listCandidates(now, limit) {
+      const activeMinAge = new Date(now.getTime() - 60_000);
+      return exec
+        .select()
+        .from(orders)
+        .where(
+          or(
+            and(
+              inArray(orders.status, ["paid", "pin_accepted", "queued", "claimed", "processing", "printing", "fallback_pending", "fallback_printing"]),
+              or(lt(orders.updatedAt, activeMinAge), lt(orders.expiresAt, now)),
+            ),
+            and(
+              inArray(orders.status, ["completed", "refunded", "cancelled", "refund_pending", "requires_manual_review", "failed"]),
+              sql`${orders.pin} is not null`,
+            ),
+          ),
+        )
+        .orderBy(orders.updatedAt)
+        .limit(limit);
+    },
+    async flagOpenAttempts(orderId, reason, now) {
+      const rows = await exec
+        .update(devicePrintJobs)
+        .set({ status: "manual_review", failedAt: now, failureReason: reason.slice(0, 300), cupsStatus: "manual_review" })
+        .where(and(eq(devicePrintJobs.orderId, orderId), inArray(devicePrintJobs.status, ["queued", "printing"])))
+        .returning({ id: devicePrintJobs.id });
+      return rows.length;
+    },
+    async releasePin(orderId, now) {
+      const rows = await exec
+        .update(orders)
+        .set({ pin: null, pinHash: null, updatedAt: now })
+        .where(
+          and(
+            eq(orders.orderId, orderId),
+            sql`${orders.pin} is not null`,
+            inArray(orders.status, ["completed", "refunded", "cancelled", "refund_pending", "requires_manual_review", "failed"]),
+          ),
+        )
+        .returning({ id: orders.id });
+      return rows.length > 0;
+    },
+  };
+}
+
+/**
+ * THE central order status writer: compare-and-set on the current status, validated against
+ * ALLOWED_TRANSITIONS, idempotent (same target = no-op), audited (audit_events.admin_action
+ * kind=order_transition) and PIN-releasing (leaving a PIN-holding status NULLs pin and pin_hash
+ * in the same UPDATE).
+ *
+ * Pass `tx` to run inside the caller's transaction (the row is locked FOR UPDATE for its remainder);
+ * without `tx` it opens its own transaction. The admin mirror is re-synced only when no `tx` was given
+ * (callers that pass `tx` call syncOrderToPrintJob after COMMIT).
+ */
+export async function transitionOrder(req: TransitionRequest, tx?: OrdersTx): Promise<OrderTransitionResult> {
+  if (tx) return runTransition(drizzleTransitionStore(tx), req);
+  const res = await db.transaction((t) => runTransition(drizzleTransitionStore(t as unknown as OrdersTx), req));
+  if (res.ok && !res.noop) await syncOrderToPrintJob(res.order);
+  return res;
+}
+
+/**
+ * Stuck / expired order recovery, meant to run from the cleanup worker (wired by the cleanup lane).
+ * - paid (or pin_accepted/queued/claimed) past its PIN expiry / lease -> requires_manual_review (policy default;
+ *   `uncollectedTo: "refund_pending"` is opt-in), PIN released;
+ * - processing / printing / fallback_* with no progress -> requires_manual_review, open device attempts flagged
+ *   `manual_review` so late events are rejected (a later CUPS-history reconcile can still complete it);
+ * - terminal orders still holding a PIN -> PIN released.
+ * NEVER reprints and NEVER marks anything completed. Safe to run concurrently / repeatedly (CAS + idempotent).
+ */
+export async function sweepStuckOrders(opts: { now?: Date; policy?: Partial<SweepPolicy> } = {}) {
+  const store = drizzleTransitionStore(db);
+  const base = await runSweep(store, { now: opts.now, policy: { ...DEFAULT_SWEEP_POLICY, ...(opts.policy ?? {}) } });
+  // Each transition ran on its own statement (CAS) so mirrors can be refreshed afterwards.
+  for (const t of base.transitioned) await syncOrderToPrintJob(t.orderId);
+  return base;
 }
 
 // ─── Seed & Reset ─────────────────────────────────────────────────────────────
@@ -742,7 +847,7 @@ export async function createOrderRecord(data: {
       filesDeletedAt: null,
       cleanupStatus: "PENDING",
       cleanupAttempts: 0,
-      cleanupError: null,
+      cleanupError: null, cleanupNextAt: null, cleanupClaimedUntil: null, gatewayOrderId: null,
       lastReconciledAt: null,
       reconciliationNotes: null,
       deletedAt: null,
@@ -802,18 +907,33 @@ export async function updateOrderPaymentState(params: {
   const status = params.status ?? "pending_payment";
 
   try {
-    const [u] = await db
-      .update(orders)
-      .set({
-        cashfreeOrderId: params.cashfreeOrderId,
-        status,
-        updatedAt: new Date(),
-      })
-      .where(eq(orders.orderId, params.orderId))
-      .returning();
-    if (u) {
-      await syncOrderToPrintJob(u);
-      return u;
+    // Guarded: only an UNPAID order may enter the payment states. The old unconditional UPDATE could
+    // drag a paid / printing / refunded order back to pending_payment when create-order was replayed.
+    const res = await transitionOrder({
+      orderId: params.orderId,
+      to: status,
+      actor: "system:payment",
+      reason: "payment_state",
+      from: [...PAYABLE_STATUSES], // AND status IN (PAYABLE): never touch an order that is paid or later
+      set: { cashfreeOrderId: params.cashfreeOrderId },
+    });
+    if (res.ok && res.noop && ["created", "pending_payment", "payment_pending", "payment_failed"].includes(res.order.status)) {
+      // Same status: the idempotent no-op skips `set`, but a fresh gateway order id must still be stored.
+      const [u] = await db
+        .update(orders)
+        .set({ cashfreeOrderId: params.cashfreeOrderId, updatedAt: new Date() })
+        .where(and(eq(orders.orderId, params.orderId), eq(orders.status, res.order.status)))
+        .returning();
+      if (u) {
+        await syncOrderToPrintJob(u);
+        return u;
+      }
+    }
+    if (res.ok) return res.order;
+    if (res.code === "invalid_transition" || res.code === "stale") {
+      console.warn(`[orders] updateOrderPaymentState refused for ${params.orderId}: ${res.message}`);
+      const [cur] = await db.select().from(orders).where(eq(orders.orderId, params.orderId));
+      return cur ?? null;
     }
   } catch (err) {
     if (process.env.NODE_ENV === "production") {
@@ -1111,14 +1231,20 @@ export async function recordFailedPinAttempt(orderId: string): Promise<{ locked:
 
 export async function updateOrderStatus(orderId: string, status: typeof orders.$inferSelect["status"]): Promise<OrderRow | null> {
   try {
-    const [u] = await db
-      .update(orders)
-      .set({ status, updatedAt: new Date() })
-      .where(eq(orders.orderId, orderId))
-      .returning();
-    if (u) {
-      await syncOrderToPrintJob(u);
-      return u;
+    const res = await transitionOrder({ orderId, to: status, actor: "system:orders", reason: "updateOrderStatus" });
+    if (res.ok) return res.order;
+    if (res.code === "invalid_transition" || res.code === "stale") {
+      const [cur] = await db.select().from(orders).where(eq(orders.orderId, orderId));
+      // Local demo simulation only (paid -> printing without a device). Never in production, never a real order.
+      if (cur?.isDemo && !isProduction()) {
+        const [u] = await db.update(orders).set({ status, updatedAt: new Date() }).where(eq(orders.orderId, orderId)).returning();
+        if (u) {
+          await syncOrderToPrintJob(u);
+          return u;
+        }
+      }
+      console.warn(`[orders] updateOrderStatus refused for ${orderId}: ${res.message}`);
+      return cur ?? null;
     }
   } catch (err) {
     if (process.env.NODE_ENV === "production") {

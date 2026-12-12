@@ -8,7 +8,8 @@ import { randomBytes } from "crypto";
 import { db } from "@/db";
 import { orders, devicePrintJobs } from "@/db/schema";
 import { authenticateDevice } from "@/lib/server/device-auth";
-import { logAuditEvent, syncOrderToPrintJob } from "@/lib/server/orders";
+import { logAuditEvent, syncOrderToPrintJob, transitionOrder } from "@/lib/server/orders";
+import { sheetsForPages } from "@/lib/server/order-state";
 
 export const dynamic = "force-dynamic";
 
@@ -72,24 +73,18 @@ export async function POST(req: Request) {
   try {
     claimResult = await db.transaction(async (tx) => {
       // Atomically transition from 'pin_accepted' → 'queued'
-      const [claimed] = await tx
-        .update(orders)
-        .set({
-          status:         "queued",
-          deviceId,
-          printClaimedAt: now,
-          updatedAt:      now,
-        })
-        .where(
-          and(
-            eq(orders.orderId, orderId),
-            eq(orders.status, "pin_accepted"),
-            or(isNull(orders.deviceId), eq(orders.deviceId, deviceId)),
-          )
-        )
-        .returning();
-
-      if (!claimed) return null;
+      const [cur] = await tx
+        .select()
+        .from(orders)
+        .where(and(eq(orders.orderId, orderId), or(isNull(orders.deviceId), eq(orders.deviceId, deviceId))))
+        .for("update");
+      if (!cur || cur.status !== "pin_accepted") return null;
+      const tr = await transitionOrder(
+        { orderId, to: "queued", from: ["pin_accepted"], actor: `device:${deviceId}`, reason: "claimed", set: { deviceId, printClaimedAt: now }, now },
+        tx as unknown as Parameters<typeof transitionOrder>[1],
+      );
+      if (!tr.ok) return null;
+      const claimed = tr.order;
 
       const defaultPrinter = claimed.colorMode === "color" ? "canon_gx6170" : "kyocera_pa3500x";
       const docs = Array.isArray(claimed.docs) && claimed.docs.length > 0 ? claimed.docs : [];
@@ -112,7 +107,7 @@ export async function POST(req: Request) {
                 status:          "queued",
                 isFallback:      false,
                 pagesAttempted:  docPages,
-                sheetsAttempted: Math.max(1, Math.ceil(docPages / pagesPerSheet)),
+                sheetsAttempted: Math.max(1, sheetsForPages(docPages, pagesPerSheet, claimed.sides)),
               };
             })
           : [

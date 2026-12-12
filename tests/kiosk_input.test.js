@@ -7,7 +7,7 @@ import {
 } from "../src/components/kiosk/input.ts";
 import { COMPLETED_RETURN_S, IDLE_RESET_MS, IDLE_WARN_MS, idleDecision, secondsUntilReset } from "../src/components/kiosk/idle.ts";
 import { KH, KW, MIN_FONT_PX, computeFitScale, stageSize } from "../src/components/kiosk/viewport.ts";
-import { mapStartResponse, mapStatusResponse, mapVerifyResponse } from "../src/components/kiosk/api.ts";
+import { formatPaise, mapPricingResponse, mapStartResponse, mapStatusResponse, mapVerifyResponse } from "../src/components/kiosk/api.ts";
 import { DEVICE_FREE_FAILURES, createSlidingLimiter, deviceLockRemainingSec, isReplayOfAcceptedPin } from "../src/app/api/kiosk/verify-pin/limiter.ts";
 
 test("PIN buffer accepts only 4 digits", () => {
@@ -163,4 +163,18 @@ test("verify-pin route wiring (source assertions): DB lockout, hop-aware IP, no 
   assert.doesNotMatch(src, /details:\s*\{[^}]*pin\b[^}]*\}/, "PIN never goes into audit details");
   const enter = readFileSync(new URL("../src/app/kiosk/enter/route.ts", import.meta.url), "utf8");
   assert.match(enter, /clientIpFromHeaders/);
+});
+
+test("welcome prices come from /api/public/pricing; failures show no price; nothing hard-coded", () => {
+  assert.deepEqual(mapPricingResponse(200, { version: 3, currency: "INR", bwPaise: 250, colorPaise: 1000, extra: 1 }), { bwPaise: 250, colorPaise: 1000 });
+  assert.equal(mapPricingResponse(500, { bwPaise: 200, colorPaise: 800 }), null);
+  assert.equal(mapPricingResponse(200, null), null);
+  assert.equal(mapPricingResponse(200, { bwPaise: "200", colorPaise: 800 }), null);
+  assert.equal(mapPricingResponse(200, { bwPaise: -1, colorPaise: 800 }), null);
+  assert.equal(mapPricingResponse(200, { bwPaise: 1.5, colorPaise: 800 }), null);
+  assert.equal(formatPaise(200), "₹2");
+  assert.equal(formatPaise(250), "₹2.50");
+  const screens = readFileSync(new URL("../src/components/kiosk/screens.tsx", import.meta.url), "utf8");
+  assert.doesNotMatch(screens, /₹\s?\d|Rs\s?\d/, "no literal prices in kiosk screens");
+  assert.match(screens, /\{prices && \(/, "price line is rendered only when prices loaded");
 });

@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import QRCode from "qrcode";
 import { Icon, type IconName } from "@/components/ui/Icon";
 import { rupees } from "@/lib/config";
+import { formatPaise, type PriceCard } from "./api";
 import { MachineSVG } from "./Machine";
 import type { ActionSpec } from "./state";
 import type { ErrorKind, KOrder, PrinterState } from "./types";
@@ -122,7 +123,8 @@ export function ActionBar({ actions, onAction }: { actions: ActionSpec[]; onActi
 
 /* ---------- 01 Welcome ---------- */
 
-export function WelcomeScreen({ printer = "ready", online = true, url, bar }: { printer?: PrinterState; online?: boolean; url: string; bar?: React.ReactNode }) {
+/** `prices` comes from /api/public/pricing; null/undefined (not loaded or fetch failed) shows no price at all. */
+export function WelcomeScreen({ printer = "ready", online = true, url, prices, bar }: { printer?: PrinterState; online?: boolean; url: string; prices?: PriceCard | null; bar?: React.ReactNode }) {
   const svg = useQrSvg(url);
   return (
     <Shell printer={printer} online={online} bar={bar}>
@@ -133,10 +135,12 @@ export function WelcomeScreen({ printer = "ready", online = true, url, bar }: { 
           <p className="mt-6 max-w-[640px] text-[32px] leading-snug" style={{ color: MUTED }}>
             Already paid online? Press <Keycap>Enter</Keycap> and type your 4-digit collection PIN.
           </p>
-          <p className="mt-8 text-[26px]" style={{ color: MUTED }}>
-            <span className="font-semibold text-[#0f1217]">₹2</span> black &amp; white <span className="mx-2">|</span>
-            <span className="font-semibold text-[#0f1217]">₹8</span> colour <span>per page</span>
-          </p>
+          {prices && (
+            <p className="mt-8 text-[26px]" style={{ color: MUTED }}>
+              <span className="font-semibold text-[#0f1217]">{formatPaise(prices.bwPaise)}</span> black &amp; white <span className="mx-2">|</span>
+              <span className="font-semibold text-[#0f1217]">{formatPaise(prices.colorPaise)}</span> colour <span>per page</span>
+            </p>
+          )}
         </div>
         <div className="flex items-center justify-center">
           <div className="w-full rounded-[32px] border-2 border-[#d4d7dc] bg-[#f6f7f9] p-8 text-center">

@@ -49,7 +49,8 @@ export interface StorageClient {
   remove(names: string[]): Promise<void>;
 }
 
-export type PaymentCheck = "paid" | "unpaid_final" | "unknown";
+/** "active" = the gateway order exists and can still be paid (never deleted); "unknown" = could not tell. */
+export type PaymentCheck = "paid" | "unpaid_final" | "active" | "unknown";
 
 export interface CleanupRepo {
   /** Orders with files_deleted=false that are due (backoff/lease respected). */
@@ -68,7 +69,20 @@ export interface CleanupRepo {
   referencedDocIds(ids: string[]): Promise<Set<string>>;
   /** Pre-order uploads that must go: expired/rejected, or ready but never attached to an order. */
   listStaleUploads?(now: Date, unattachedOlderThan: Date, limit: number): Promise<string[]>;
+  /**
+   * Called after the objects of these uploads were deleted and verified gone. The real repo keeps a short-lived
+   * "tombstone" row for uploads that never finalised (Supabase signed upload URLs live ~2h, so a late PUT can
+   * re-create the object); the tombstone is swept again at the end of that window and only then dropped.
+   */
   deleteUploadRows?(ids: string[]): Promise<void>;
+  /**
+   * Subset of `ids` that another order (any order_id other than `orderId`, files not yet deleted) still lists in
+   * its docs. One upload can be attached to several orders (retry after a failed payment), so cleaning an
+   * abandoned order must never delete a file that a paid order still needs.
+   */
+  docIdsHeldByOtherOrders?(orderId: string, ids: string[]): Promise<Set<string>>;
+  /** Bounded delete of replay-protection nonces older than `olderThan`. Returns rows removed. */
+  purgeDeviceNonces?(olderThan: Date, limit: number): Promise<number>;
 }
 
 export type CleanupDeps = {
@@ -82,7 +96,14 @@ export type CleanupDeps = {
   checkPayment?: (order: CleanupOrder) => Promise<PaymentCheck>;
   /** Optional hook after an order's files are verified gone (e.g. resync print job). */
   afterCleaned?: (orderId: string) => Promise<void>;
+  /** Optional: stuck/expired order recovery (orders.ts sweepStuckOrders). Errors are logged, never fatal. */
+  sweepStuck?: () => Promise<unknown>;
 };
+
+/** Device request nonces only need to outlive the signed-timestamp window (120 s); keep them 30x longer. */
+export const NONCE_RETENTION_MS = 60 * 60_000;
+/** Max nonce rows deleted per run so a backlog never holds a long lock. */
+export const NONCE_PURGE_BATCH = 5000;
 
 export type CleanupConfig = {
   unpaidTtlMs: number;
@@ -115,6 +136,12 @@ export type CleanupMetrics = {
   skipped_young: number;
   skipped_claimed: number;
   held_uncertain_overdue: number;
+  /** Unpaid orders whose gateway order is still ACTIVE (payable) and so cannot be deleted yet. */
+  held_gateway_active: number;
+  /** Doc ids not deleted because another live order still references the same upload. */
+  shared_docs_kept: number;
+  nonces_purged: number;
+  sweep_stuck: { ran: boolean; error?: string };
   uploads: { stale_found: number; deleted: number; failed: number; error?: string };
   orphans: {
     scanned: boolean;
@@ -130,6 +157,8 @@ export type CleanupMetrics = {
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
+/** Supabase signed upload URLs live ~2h (fixed by Supabase); tombstone upload rows for that long plus margin. */
+export const SIGNED_URL_WINDOW_MS = 130 * MIN;
 
 /** Statuses where the order may still print or is mid-print: files are NEVER deleted. */
 export const ACTIVE_STATUSES = [
@@ -178,6 +207,35 @@ export type Decision =
 
 function hasRealPaymentSession(o: CleanupOrder): boolean {
   return !!o.cashfreeOrderId && !o.cashfreeOrderId.startsWith("sim_");
+}
+
+/**
+ * Cashfree keys orders by OUR merchant order id (orders.orderId, "PB-YYYY-NNNNN"), the same value sent as
+ * order_id at creation. orders.cashfreeOrderId is Cashfree's numeric cf_order_id and is NOT accepted by
+ * GET /orders/{order_id}; it only tells us that a gateway session exists.
+ */
+export function gatewayLookupId(o: Pick<CleanupOrder, "orderId">): string {
+  return o.orderId;
+}
+
+/**
+ * Maps Cashfree's order_status to a deletion verdict. Only a gateway order that can no longer be paid counts as
+ * "unpaid_final"; PAID is kept; ACTIVE (still payable) and anything unrecognised are held.
+ * UNCHECKED against Cashfree's current status list: EXPIRED was already used by this worker, TERMINATED is
+ * assumed from the Cashfree order lifecycle - verify in staging before relying on it.
+ */
+export function verdictFromGatewayStatus(status: string | null | undefined): PaymentCheck {
+  switch ((status ?? "").toUpperCase()) {
+    case "PAID":
+      return "paid";
+    case "EXPIRED":
+    case "TERMINATED":
+      return "unpaid_final";
+    case "ACTIVE":
+      return "active";
+    default:
+      return "unknown";
+  }
 }
 
 /** Pure policy function. Everything about "may we delete this order's files" is here. */
@@ -253,6 +311,10 @@ function emptyMetrics(start: Date): CleanupMetrics {
     skipped_young: 0,
     skipped_claimed: 0,
     held_uncertain_overdue: 0,
+    held_gateway_active: 0,
+    shared_docs_kept: 0,
+    nonces_purged: 0,
+    sweep_stuck: { ran: false },
     uploads: { stale_found: 0, deleted: 0, failed: 0 },
     orphans: {
       scanned: false,
@@ -287,6 +349,7 @@ async function processOrder(
     }
     if (verdict !== "unpaid_final") {
       m.skipped_uncertain++;
+      if (verdict === "active") m.held_gateway_active++;
       const overdue = now.getTime() - o.createdAt.getTime() > 24 * HOUR;
       if (overdue) m.held_uncertain_overdue++;
       deps.log({ evt: "cleanup.hold", orderId: o.orderId, reason: `payment_${verdict}`, overdue });
@@ -315,7 +378,17 @@ async function processOrder(
       m.expired_unpaid++;
     }
 
-    const ids = (o.docs ?? []).map((x) => x.id).filter(Boolean);
+    let ids = (o.docs ?? []).map((x) => x.id).filter(Boolean);
+    // Reference counting: never delete an object another live order still lists (same upload reused).
+    if (deps.repo.docIdsHeldByOtherOrders && ids.length) {
+      const heldByOthers = await deps.repo.docIdsHeldByOtherOrders(o.orderId, ids);
+      if (heldByOthers.size) {
+        const keep = new Set([...heldByOthers].map((x) => x.toLowerCase()));
+        m.shared_docs_kept += ids.filter((x) => keep.has(x.toLowerCase())).length;
+        deps.log({ evt: "cleanup.shared_docs_kept", orderId: o.orderId, count: heldByOthers.size });
+        ids = ids.filter((x) => !keep.has(x.toLowerCase()));
+      }
+    }
     const res = await deleteAndVerify(deps.storage, ids);
     if (!res.ok) throw new Error(`verification failed, objects remain: ${res.remaining.slice(0, 5).join(",")}`);
 
@@ -446,6 +519,17 @@ export async function runCleanup(deps: CleanupDeps, opts: CleanupOptions = {}): 
     }
   }
 
+  // 1b. Stuck / expired order recovery (never reprints, never completes anything). Errors are not fatal.
+  if (deps.sweepStuck) {
+    m.sweep_stuck.ran = true;
+    try {
+      await deps.sweepStuck();
+    } catch (err) {
+      m.sweep_stuck.error = (err as Error).message.slice(0, 200);
+      deps.log({ evt: "cleanup.sweep_stuck_error", error: m.sweep_stuck.error });
+    }
+  }
+
   // 2. Orders.
   const held = await deps.repo.countHeld();
   m.skipped_active += held.active;
@@ -467,6 +551,15 @@ export async function runCleanup(deps: CleanupDeps, opts: CleanupOptions = {}): 
 
   // 2b. Uploads that never became an order (30-minute rule applies to them too).
   await cleanupStaleUploads(deps, cfg, m);
+
+  // 2c. Replay-protection nonces are only useful inside the signature window; purge old ones (bounded).
+  if (deps.repo.purgeDeviceNonces) {
+    try {
+      m.nonces_purged = await deps.repo.purgeDeviceNonces(new Date(deps.now().getTime() - NONCE_RETENTION_MS), NONCE_PURGE_BATCH);
+    } catch (err) {
+      deps.log({ evt: "cleanup.nonce_purge_error", error: (err as Error).message.slice(0, 200) });
+    }
+  }
 
   // 3. Orphans (report-only unless explicitly enabled).
   if (!opts.skipOrphans) {
@@ -658,18 +751,46 @@ export async function createDefaultDeps(): Promise<CleanupDeps> {
       return new Set([...(a.rows as { id: string }[]), ...(b.rows as { id: string }[])].map((x) => x.id.toLowerCase()));
     },
     async listStaleUploads(now, unattachedOlderThan, limit) {
+      // Tombstones (reject_reason = 'tombstone') are listed again only once the signed-URL window has passed.
       const r = await db.execute(sql`
         SELECT id FROM uploads
         WHERE (status = 'uploading' AND expires_at < ${iso(now)}::timestamptz)
-           OR status = 'rejected'
+           OR (status = 'rejected' AND reject_reason IS DISTINCT FROM 'tombstone')
+           OR (status = 'rejected' AND reject_reason = 'tombstone' AND created_at < ${iso(new Date(now.getTime() - SIGNED_URL_WINDOW_MS))}::timestamptz)
            OR (status = 'ready' AND order_id IS NULL AND created_at < ${iso(unattachedOlderThan)}::timestamptz)
+        ORDER BY created_at
         LIMIT ${limit}`);
       return (r.rows as { id: string }[]).map((x) => x.id);
     },
     async deleteUploadRows(ids) {
-      await db.execute(sql`DELETE FROM uploads WHERE id = ANY(${ids})`);
+      // Objects are already verified gone. A Supabase signed upload URL stays valid ~2h, so a browser could still PUT
+      // the object again after our 15-minute row expired: inside that window keep a name-less tombstone row (it is
+      // swept again by listStaleUploads at the end of the window); after it, drop the row for good.
+      const cutoff = iso(new Date(deps_now().getTime() - SIGNED_URL_WINDOW_MS));
+      await db.execute(sql`
+        UPDATE uploads SET status = 'rejected', reject_reason = 'tombstone', name = 'deleted'
+        WHERE id = ANY(${ids}) AND created_at >= ${cutoff}::timestamptz AND reject_reason IS DISTINCT FROM 'tombstone'`);
+      await db.execute(sql`DELETE FROM uploads WHERE id = ANY(${ids}) AND created_at < ${cutoff}::timestamptz`);
+    },
+    async docIdsHeldByOtherOrders(orderId, ids) {
+      if (!ids.length) return new Set();
+      const lower = ids.map((i) => i.toLowerCase());
+      const r = await db.execute(sql`
+        SELECT DISTINCT d->>'id' AS id
+        FROM orders o, jsonb_array_elements(o.docs) d
+        WHERE o.order_id <> ${orderId} AND o.files_deleted = false AND lower(d->>'id') = ANY(${lower})`);
+      return new Set((r.rows as { id: string }[]).map((x) => x.id.toLowerCase()));
+    },
+    async purgeDeviceNonces(olderThan, limit) {
+      const r = await db.execute(sql`
+        DELETE FROM device_nonces
+        WHERE nonce IN (SELECT nonce FROM device_nonces WHERE created_at < ${iso(olderThan)}::timestamp LIMIT ${limit})`);
+      return r.rowCount ?? 0;
     },
   };
+  const deps_now = () => new Date();
+  const ordersMod = (await import("@/lib/server/orders")) as unknown as Record<string, unknown>;
+  const sweepStuckOrders = typeof ordersMod.sweepStuckOrders === "function" ? (ordersMod.sweepStuckOrders as () => Promise<unknown>) : undefined;
 
   return {
     repo,
@@ -684,12 +805,13 @@ export async function createDefaultDeps(): Promise<CleanupDeps> {
     },
     checkPayment: async (o) => {
       if (!o.cashfreeOrderId) return "unknown";
-      const { getCashfreeOrder } = await import("@/lib/server/cashfree");
-      const r = await getCashfreeOrder(o.cashfreeOrderId);
-      if (r.orderStatus === "PAID") return "paid";
-      if (r.orderStatus === "EXPIRED") return "unpaid_final";
-      return "unknown";
+      // Look up by OUR merchant order id (PB-YYYY-NNNNN), not the numeric cf_order_id.
+      // A 404 (null) is not treated as "unpaid": wrong env/credentials would otherwise delete paid files.
+      const { findCashfreeOrder } = await import("@/lib/server/cashfree");
+      const snap = await findCashfreeOrder(gatewayLookupId(o));
+      return snap ? verdictFromGatewayStatus(snap.orderStatus) : "unknown";
     },
+    sweepStuck: sweepStuckOrders,
     afterCleaned: async (orderId) => {
       const { syncOrderToPrintJob } = await import("@/lib/server/orders");
       await syncOrderToPrintJob(orderId);

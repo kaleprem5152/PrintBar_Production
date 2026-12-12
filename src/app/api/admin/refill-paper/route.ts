@@ -1,13 +1,16 @@
 import "server-only";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { db } from "@/db";
-import { devices, printers } from "@/db/schema";
+import { devices, maintenanceRecords, printers } from "@/db/schema";
 import { audit } from "@/lib/api";
 import { authorizeAdmin } from "@/lib/server/admin-auth";
 import { logAuditEvent } from "@/lib/server/orders";
 import { isCanonPrinter } from "@/lib/server/paper-sync";
 
 export const dynamic = "force-dynamic";
+
+/** Paper tray capacity in sheets (printers.paper_capacity default). A refill never exceeds it. */
+const PAPER_CAPACITY = 250;
 
 /**
  * Adds sheets to a device's paper counters. The device row (`devices.*_paper`) is what the Pi agent adopts on every
@@ -37,25 +40,46 @@ export async function POST(req: Request) {
       return Response.json({ error: `Device ${deviceId} not found` }, { status: 404 });
     }
 
-    const newKyocera = (current.kyoceraPaper ?? 0) + (printer === "kyocera" || printer === "both" ? amount : 0);
-    const newCanon = (current.canonPaper ?? 0) + (printer === "canon" || printer === "both" ? amount : 0);
+    const rows = await db.select().from(printers).where(eq(printers.kioskId, deviceId));
+    const capOf = (canon: boolean) => rows.filter((p) => isCanonPrinter(p) === canon).reduce((m, p) => Math.min(m, p.paperCapacity), PAPER_CAPACITY);
+    const capKyocera = capOf(false);
+    const capCanon = capOf(true);
+    const doK = printer === "kyocera" || printer === "both";
+    const doC = printer === "canon" || printer === "both";
 
+    // Atomic, capped at the tray capacity (250): LEAST(capacity, current + amount) in one statement.
     const [updated] = await db
       .update(devices)
-      .set({ kyoceraPaper: newKyocera, canonPaper: newCanon, paperReady: newKyocera > 0 || newCanon > 0, updatedAt: new Date() })
+      .set({
+        kyoceraPaper: doK ? sql`least(${capKyocera}, ${devices.kyoceraPaper} + ${amount})` : devices.kyoceraPaper,
+        canonPaper: doC ? sql`least(${capCanon}, ${devices.canonPaper} + ${amount})` : devices.canonPaper,
+        paperReady: sql`(${doK ? sql`least(${capKyocera}, ${devices.kyoceraPaper} + ${amount})` : devices.kyoceraPaper} > 0 or ${doC ? sql`least(${capCanon}, ${devices.canonPaper} + ${amount})` : devices.canonPaper} > 0)`,
+        updatedAt: new Date(),
+      })
       .where(eq(devices.id, deviceId))
       .returning();
+    const newKyocera = updated.kyoceraPaper;
+    const newCanon = updated.canonPaper;
+    const addedK = doK ? newKyocera - (current.kyoceraPaper ?? 0) : 0;
+    const addedC = doC ? newCanon - (current.canonPaper ?? 0) : 0;
 
-    // Mirror the same absolute level onto this kiosk's printer rows (admin dashboard view).
-    const rows = await db.select().from(printers).where(eq(printers.kioskId, deviceId));
+    // Mirror the same absolute level onto this kiosk's printer rows (admin dashboard view) and write a maintenance record
+    // (operator + timestamp) per printer. A refill is a MANUAL (operator-entered) level, not a measurement.
     for (const prn of rows) {
       const canon = isCanonPrinter(prn);
-      if ((canon && (printer === "canon" || printer === "both")) || (!canon && (printer === "kyocera" || printer === "both"))) {
-        await db.update(printers).set({ paperRemaining: canon ? newCanon : newKyocera, paperSource: "manual" }).where(eq(printers.id, prn.id));
+      if ((canon && doC) || (!canon && doK)) {
+        const level = canon ? newCanon : newKyocera;
+        await db.update(printers).set({ paperRemaining: level, paperSource: "manual" }).where(eq(printers.id, prn.id));
+        await db.insert(maintenanceRecords).values({
+          printerId: prn.id,
+          type: "paper_refill",
+          note: `Refill requested +${amount} sheets; tray now ${level}/${prn.paperCapacity} (added ${canon ? addedC : addedK}${amount > (canon ? addedC : addedK) ? ", capped at tray capacity" : ""})`,
+          performedBy: admin,
+        });
       }
     }
 
-    const details = { action: "paper_refill", printer, amountAdded: amount, kyoceraPaper: newKyocera, canonPaper: newCanon };
+    const details = { action: "paper_refill", printer, amountRequested: amount, addedKyocera: addedK, addedCanon: addedC, capped: (doK && addedK < amount) || (doC && addedC < amount), kyoceraPaper: newKyocera, canonPaper: newCanon };
     await logAuditEvent({ eventType: "admin_action", deviceId, actorId: admin, details });
     await audit({ user: authz.user, ip: authz.ip }, "inventory.paper_refill", "device", deviceId, details);
 
@@ -65,7 +89,8 @@ export async function POST(req: Request) {
       kyoceraPaper: updated.kyoceraPaper,
       canonPaper: updated.canonPaper,
       paperReady: updated.paperReady,
-      message: `Successfully refilled ${amount} sheets to ${printer}. Current Kyocera: ${updated.kyoceraPaper}, Canon: ${updated.canonPaper}.`,
+      capped: details.capped,
+      message: `Refilled ${printer} (requested +${amount}, tray capacity ${PAPER_CAPACITY}${details.capped ? ", capped" : ""}). Current Kyocera: ${updated.kyoceraPaper}, Canon: ${updated.canonPaper}.`,
     });
   } catch (err) {
     console.error("[refill-paper]", err);

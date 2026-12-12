@@ -164,6 +164,7 @@ test("PIN hashing has no salt in source code; kiosk PIN check has a global DB-ba
 });
 
 test("database TLS verification turns on when DATABASE_CA_CERT is set", () => {
-  const db = src("src/db/index.ts");
+  // TLS policy moved from index.ts to src/db/connection-config.ts (same expression; behaviour tested in e2_platform.test.js)
+  const db = src("src/db/connection-config.ts");
   assert.match(db, /ca: caCert, rejectUnauthorized: true/);
 });

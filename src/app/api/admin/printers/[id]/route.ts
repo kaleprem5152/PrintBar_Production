@@ -116,9 +116,10 @@ export const POST = route<{ id: string }>(["printers.control"], async ({ params,
   }
   if (action === "refill_paper" || action === "refill_250") {
     const refillQty = action === "refill_250" ? 250 : int(b.amount ?? 250, "Amount", { min: 1, max: 5000 });
-    const newRemaining = Math.max(0, (p.paperRemaining ?? 0) + refillQty);
+    // Never above the tray capacity (250); the operator and time are recorded on the maintenance record.
+    const newRemaining = Math.min(p.paperCapacity, Math.max(0, (p.paperRemaining ?? 0) + refillQty));
     await db.update(printers).set({ paperRemaining: newRemaining, paperSource: "manual" }).where(eq(printers.id, p.id));
-    await db.insert(maintenanceRecords).values({ printerId: p.id, type: "paper_refill", note: `Tray refilled with ${refillQty} sheets (now ${newRemaining} sheets)`, performedBy: user.name });
+    await db.insert(maintenanceRecords).values({ printerId: p.id, type: "paper_refill", note: `Tray refilled with ${refillQty} sheets (now ${newRemaining}/${p.paperCapacity} sheets${(p.paperRemaining ?? 0) + refillQty > p.paperCapacity ? ", capped at capacity" : ""})`, performedBy: user.name });
 
     // The agent adopts devices.*_paper on every heartbeat, so write the same absolute level there
     // (for THIS printer's kiosk), otherwise the next heartbeat reverts the refill.

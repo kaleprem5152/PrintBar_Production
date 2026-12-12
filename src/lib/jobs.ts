@@ -1,6 +1,8 @@
-import { and, desc, eq, inArray, max } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, max } from "drizzle-orm";
 import { db } from "@/db";
-import { deviceCommands, jobLogs, kiosks, payments, printAttempts, printJobs, printers, refunds } from "@/db/schema";
+import { deviceCommands, devicePrintJobs, jobLogs, kiosks, orders, payments, printAttempts, printJobs, printers, refundTransactions, refunds } from "@/db/schema";
+import { ADMIN_CANCELLABLE_STATUSES } from "./server/order-state";
+import { syncOrderToPrintJob, transitionOrder } from "./server/orders";
 import { ApiError } from "./api";
 import { cashfreeStatus, cfGetOrderPayments, GatewayError } from "./cashfree";
 import { getGroup } from "./settings";
@@ -22,7 +24,7 @@ export function retryEligibility(job: Job, payment: Payment | undefined, rs: Ref
 }
 
 export function cancelEligibility(job: Job) {
-  if (["uploaded", "awaiting_payment", "payment_successful", "queued"].includes(job.status)) return { ok: true as const, reason: undefined };
+  if (["created", "uploaded", "awaiting_payment", "payment_successful", "queued"].includes(job.status)) return { ok: true as const, reason: undefined };
   return { ok: false, reason: "Only jobs that have not started printing can be cancelled" };
 }
 
@@ -79,6 +81,29 @@ export async function cancelJob(jobId: string, user: { name: string }) {
     const el = cancelEligibility(job);
     if (!el.ok) throw new ApiError(409, el.reason!);
     const now = new Date();
+    // AUTHORITATIVE ledger first: the order row decides. Cancelling only the mirror used to leave a live PIN
+    // and a printable order behind. CAS + status guard: a job a device already started cannot be cancelled.
+    const [ord] = await tx.select({ status: orders.status }).from(orders).where(eq(orders.orderId, jobId)).for("update");
+    if (ord) {
+      const r = await transitionOrder(
+        {
+          orderId: jobId,
+          to: "cancelled",
+          from: ADMIN_CANCELLABLE_STATUSES,
+          actor: `admin:${user.name}`,
+          reason: "cancelled_by_admin",
+          set: { failureReason: "cancelled_by_admin" },
+          now,
+        },
+        tx as unknown as Parameters<typeof transitionOrder>[1],
+      );
+      if (!r.ok) throw new ApiError(409, `Order is '${r.current ?? ord.status}' and can no longer be cancelled (${r.message})`);
+      // Unstarted device attempts must never print (the PIN is already released by the transition).
+      await tx
+        .update(devicePrintJobs)
+        .set({ status: "superseded", failedAt: now, failureReason: "Cancelled by admin" })
+        .where(and(eq(devicePrintJobs.orderId, jobId), eq(devicePrintJobs.status, "queued"), isNull(devicePrintJobs.cupsJobId)));
+    }
     await tx.update(printAttempts).set({ status: "cancelled", endedAt: now }).where(and(eq(printAttempts.jobId, jobId), inArray(printAttempts.status, ["queued"])));
     // Withdraw queued device commands so the kiosk can never print a cancelled job
     const cmds = await tx.select().from(deviceCommands).where(and(eq(deviceCommands.command, "print_job"), eq(deviceCommands.status, "queued")));
@@ -98,6 +123,58 @@ export async function cancelJob(jobId: string, user: { name: string }) {
     }
     return { paid: pay?.status === "success" };
   });
+}
+
+/**
+ * Admin resolution of an order parked in requires_manual_review (stuck sweep, unproven fallback, uncertain print).
+ * The operator inspected the kiosk output:
+ *  - "printed":     paper came out        -> completed (only with no refund in flight on either ledger);
+ *  - "not_printed": nothing came out      -> failed (then the normal admin refund applies; never auto-reprint).
+ * Both go through the central transition (CAS on requires_manual_review, audited, PIN already released), close the
+ * flagged device attempts, and require a written note.
+ */
+export async function resolveManualReview(jobId: string, user: { name: string }, resolution: "printed" | "not_printed", note: string) {
+  const out = await db.transaction(async (tx) => {
+    const [ord] = await tx.select().from(orders).where(eq(orders.orderId, jobId)).for("update");
+    if (!ord) throw new ApiError(404, "Order not found");
+    if (ord.status !== "requires_manual_review") throw new ApiError(409, `Order is '${ord.status}', not awaiting manual review`);
+    if (resolution === "printed") {
+      const rt = await tx.select({ status: refundTransactions.status }).from(refundTransactions).where(eq(refundTransactions.orderId, jobId));
+      const ar = await tx.select({ status: refunds.status }).from(refunds).where(eq(refunds.jobId, jobId));
+      if ([...rt, ...ar].some((r) => !["REFUND_FAILED", "failed"].includes(String(r.status))) || (ord.refundedAmount ?? 0) > 0) {
+        throw new ApiError(409, "A refund exists or is in progress - the job cannot be marked printed");
+      }
+    }
+    const now = new Date();
+    const to = resolution === "printed" ? "completed" : "failed";
+    const r = await transitionOrder(
+      {
+        orderId: jobId,
+        to,
+        from: ["requires_manual_review"],
+        actor: `admin:${user.name}`,
+        reason: `manual_review_resolved:${resolution}: ${note}`.slice(0, 500),
+        set: {
+          completedAt: resolution === "printed" ? now : null,
+          failureReason: resolution === "printed" ? null : `manual_review: not printed (${note})`.slice(0, 500),
+          refundStatus: resolution === "printed" ? "NOT_REQUIRED" : "NOT_REQUIRED",
+          refundableAmount: 0,
+        },
+        details: { resolution, note },
+        now,
+      },
+      tx as unknown as Parameters<typeof transitionOrder>[1],
+    );
+    if (!r.ok) throw new ApiError(409, r.message);
+    await tx
+      .update(devicePrintJobs)
+      .set(resolution === "printed" ? { status: "completed", completedAt: now, failedAt: null, notes: `Resolved by ${user.name}: ${note}`.slice(0, 300) } : { status: "failed", notes: `Resolved by ${user.name}: ${note}`.slice(0, 300) })
+      .where(and(eq(devicePrintJobs.orderId, jobId), eq(devicePrintJobs.status, "manual_review")));
+    await tx.insert(jobLogs).values({ jobId, message: `Manual review resolved by ${user.name}: ${resolution} - ${note}`.slice(0, 900) });
+    return { status: to };
+  });
+  await syncOrderToPrintJob(jobId);
+  return out;
 }
 
 /** Reconcile print ↔ payment state. Optionally pulls truth from Cashfree. Safe fixes only; never creates charges or prints. */

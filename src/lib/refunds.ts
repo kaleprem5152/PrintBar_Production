@@ -1,6 +1,7 @@
 import { and, desc, eq } from "drizzle-orm";
 import { db } from "@/db";
-import { jobLogs, payments, printJobs, refunds } from "@/db/schema";
+import { jobLogs, orders, payments, printJobs, refundTransactions, refunds } from "@/db/schema";
+import { transitionOrder } from "./server/orders";
 import { ApiError } from "./api";
 import { notify } from "./alerts";
 import { PENDING_JOB_STATUSES } from "./constants";
@@ -55,6 +56,16 @@ export async function initiateRefund(
     const rs = payment ? await tx.select().from(refunds).where(eq(refunds.paymentId, payment.id)) : [];
     const el = computeEligibility(job, payment, rs);
     if (!el.ok) throw new ApiError(409, el.blockers[0], { blockers: el.blockers });
+    // Authoritative ledger: the order must be able to enter refund_pending, and no refund may already be in
+    // flight on the payments ledger (refund_transactions) - otherwise Cashfree would be asked twice.
+    const [ord] = await tx.select().from(orders).where(eq(orders.orderId, job.id)).for("update");
+    if (ord) {
+      if (ord.status === "refund_pending" || ord.status === "refunded") throw new ApiError(409, `Order is already '${ord.status}' - duplicate refunds are blocked`);
+      const ledger = await tx.select({ status: refundTransactions.status }).from(refundTransactions).where(eq(refundTransactions.orderId, job.id));
+      if (ledger.some((r) => !["REFUND_FAILED", "failed"].includes(String(r.status)))) {
+        throw new ApiError(409, "A refund for this order already exists on the payments ledger - duplicate refunds are blocked");
+      }
+    }
     const amount = p.amountPaise ?? el.eligiblePaise;
     if (amount < 100) throw new ApiError(400, "Minimum refund is ₹1");
     if (amount > el.eligiblePaise) throw new ApiError(400, `Amount exceeds the eligible refund of ${inr(el.eligiblePaise)}`);
@@ -64,6 +75,13 @@ export async function initiateRefund(
       .insert(refunds)
       .values({ refundRef, paymentId: payment!.id, jobId: job.id, amountPaise: amount, type, reason: p.reason, initiatedBy: user.name })
       .returning();
+    if (ord) {
+      const r = await transitionOrder(
+        { orderId: job.id, to: "refund_pending", actor: `admin:${user.name}`, reason: `admin_refund ${refundRef}`, set: { refundStatus: "REFUND_REQUESTED", refundableAmount: Math.round(amount / 100) } },
+        tx as unknown as Parameters<typeof transitionOrder>[1],
+      );
+      if (!r.ok) throw new ApiError(409, `Order is '${r.current ?? ord.status}' and cannot be refunded from here (${r.message})`);
+    }
     await tx.update(printJobs).set({ status: "refund_pending", updatedAt: new Date() }).where(eq(printJobs.id, job.id));
     await tx.update(payments).set({ customerStatus: CUSTOMER_STATUS.requested }).where(eq(payments.id, payment!.id));
     await tx.insert(jobLogs).values({
@@ -130,9 +148,24 @@ export async function applyRefundStatus(
         completedAt: status === "processing" ? null : now,
       })
       .where(eq(refunds.id, r.id));
+    const orderTx = tx as unknown as Parameters<typeof transitionOrder>[1];
+    const [ord] = await tx.select({ status: orders.status }).from(orders).where(eq(orders.orderId, job.id)).for("update");
     if (status === "success") {
       const refunded = pay.refundedPaise + r.amountPaise;
       const full = refunded >= pay.amountPaise;
+      if (ord && ord.status === "refund_pending") {
+        await transitionOrder(
+          {
+            orderId: job.id,
+            to: full ? "refunded" : "failed",
+            from: ["refund_pending"],
+            actor: "system:refund-gateway",
+            reason: `refund ${r.refundRef} success`,
+            set: { refundedAmount: Math.round(refunded / 100), refundStatus: full ? "REFUNDED" : "PARTIALLY_REFUNDED", refundableAmount: 0 },
+          },
+          orderTx,
+        );
+      }
       await tx.update(payments).set({ refundedPaise: refunded, customerStatus: full ? "Refunded" : "Partially refunded" }).where(eq(payments.id, pay.id));
       await tx
         .update(printJobs)
@@ -144,6 +177,19 @@ export async function applyRefundStatus(
         .where(eq(printJobs.id, job.id));
     } else if (status === "failed") {
       await tx.update(payments).set({ customerStatus: CUSTOMER_STATUS.failed }).where(eq(payments.id, pay.id));
+      if (ord && ord.status === "refund_pending") {
+        await transitionOrder(
+          {
+            orderId: job.id,
+            to: job.errorCode === "cancelled" ? "cancelled" : "failed",
+            from: ["refund_pending"],
+            actor: "system:refund-gateway",
+            reason: `refund ${r.refundRef} failed`,
+            set: { refundStatus: "REFUND_FAILED" },
+          },
+          orderTx,
+        );
+      }
       if (job.status === "refund_pending") {
         await tx
           .update(printJobs)

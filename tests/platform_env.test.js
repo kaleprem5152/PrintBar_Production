@@ -17,7 +17,14 @@ function walk(dir, out = []) {
   return out;
 }
 
-const GOOD = { NODE_ENV: "production", DATABASE_URL: "postgresql://u:p@h:5432/db", PIN_SALT: "x".repeat(32) };
+// CRON_SECRET (30-minute deletion trigger) and DEVICE_KEY_MASTER (kiosk keys) became REQUIRED in production (lane E2).
+const GOOD = {
+  NODE_ENV: "production",
+  DATABASE_URL: "postgresql://u:p@h:5432/db",
+  PIN_SALT: "x".repeat(32),
+  CRON_SECRET: "c".repeat(32),
+  DEVICE_KEY_MASTER: "k".repeat(32),
+};
 
 test("env: production with required vars is ok", () => {
   const r = validateEnv(GOOD);
@@ -28,7 +35,7 @@ test("env: production with required vars is ok", () => {
 test("env: production missing PIN_SALT and DATABASE_URL fails fast with names only", () => {
   const bad = { NODE_ENV: "production", SUPABASE_SERVICE_ROLE_KEY: "super-secret-value" };
   const r = validateEnv(bad);
-  assert.deepEqual(r.missing.sort(), ["DATABASE_URL", "PIN_SALT"]);
+  assert.deepEqual(r.missing.sort(), ["CRON_SECRET", "DATABASE_URL", "DEVICE_KEY_MASTER", "PIN_SALT"]);
   assert.throws(() => enforceEnvAtStartup(bad), /PIN_SALT/);
   assert.ok(!formatEnvProblems(r).includes("super-secret-value"));
 });
@@ -122,7 +129,9 @@ test("Dockerfile: non-root, no secrets baked in", () => {
 test("db pool: tunables come from env, ssl logic intact", () => {
   const s = read("src/db/index.ts");
   for (const k of ["DB_POOL_MAX", "DB_IDLE_TIMEOUT_MS", "DB_CONNECTION_TIMEOUT_MS", "DB_STATEMENT_TIMEOUT_MS"]) assert.ok(s.includes(k), k);
-  assert.ok(s.includes("DATABASE_CA_CERT") && s.includes("rejectUnauthorized: true"));
+  // TLS policy moved to src/db/connection-config.ts (tested in tests/e2_platform.test.js)
+  const c = read("src/db/connection-config.ts");
+  assert.ok(s.includes("DATABASE_CA_CERT") && s.includes("rejectUnauthorized: true") && c.includes("rejectUnauthorized: true"));
 });
 
 test("landing page: no public price advertisement, no invented contact, no fake stats", () => {

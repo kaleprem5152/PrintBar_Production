@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
-import { pollJobRequest, startJobRequest, statusRequest, verifyPinRequest } from "./api";
+import { pollJobRequest, pricingRequest, startJobRequest, statusRequest, verifyPinRequest, type PriceCard } from "./api";
 import { COMPLETED_RETURN_S, idleDecision, secondsUntilReset } from "./idle";
 import { KIOSK_KEY_EVENT, keyEventToInput, parseExternalKeyName, shouldPreventDefaultForInput, type KioskInput } from "./input";
 import {
@@ -51,6 +51,7 @@ export function KioskApp() {
   const [state, dispatch] = useReducer(reduce, undefined, initialState);
   // Only used to build the QR code in a client effect, never rendered as markup (no hydration mismatch).
   const [origin] = useState(() => (typeof window === "undefined" ? "https://printbar.example" : window.location.origin));
+  const [prices, setPrices] = useState<PriceCard | null>(null);
   const [tick, setTick] = useState(0); // seconds on the Completed screen
   const [idleLeft, setIdleLeft] = useState(0);
   const stateRef = useRef(state);
@@ -83,6 +84,18 @@ export function KioskApp() {
     };
     void beat();
     const id = setInterval(beat, HEARTBEAT_MS);
+    return () => {
+      alive = false;
+      clearInterval(id);
+    };
+  }, []);
+
+  /* ---------- price card: refreshed periodically; a failed fetch clears it (no stale price shown) ---------- */
+  useEffect(() => {
+    let alive = true;
+    const load = () => void pricingRequest().then((p) => alive && setPrices(p));
+    load();
+    const id = setInterval(load, 5 * 60_000);
     return () => {
       alive = false;
       clearInterval(id);
@@ -290,7 +303,7 @@ export function KioskApp() {
   let screen: React.ReactNode;
   switch (state.screen) {
     case "welcome":
-      screen = <WelcomeScreen {...common} url={`${origin}/print`} />;
+      screen = <WelcomeScreen {...common} url={`${origin}/print`} prices={prices} />;
       break;
     case "scan":
       screen = <ScanScreen {...common} url={`${origin}/print`} />;

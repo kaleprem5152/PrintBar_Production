@@ -3,6 +3,7 @@ import { eq } from "drizzle-orm";
 import { db } from "@/db";
 import { devices } from "@/db/schema";
 import { DEVICE_ID } from "@/lib/config";
+import { clientIpFromHeaders } from "./security";
 import { createRateLimiter, createUploadService, LIMITS, UploadError } from "./upload-core";
 import { supabaseStorage } from "./upload-storage";
 import { dbUploadStore } from "./upload-store";
@@ -36,9 +37,8 @@ export function uploadService() {
 }
 
 export function clientKey(req: Request): string {
-  const xff = req.headers.get("x-forwarded-for");
-  // Last hop is the one appended by the platform proxy; earlier entries are client-supplied.
-  return xff?.split(",").pop()?.trim() || req.headers.get("x-real-ip") || "anon";
+  // Honours TRUSTED_PROXY_HOPS (same derivation as the rest of the app); entries left of the trusted hops are client-supplied.
+  return clientIpFromHeaders(req.headers) || "anon";
 }
 
 export function errorResponse(e: unknown): Response {

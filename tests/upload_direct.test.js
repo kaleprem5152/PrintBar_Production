@@ -107,7 +107,8 @@ test("finalize accepts valid PDF/PNG/JPG/DOCX/DOC and counts pages on the server
     ["b.png", PNG, 1, false, "png"],
     ["c.JPEG", JPG, 1, false, "jpg"],
     ["d.docx", await docxBytes({ pages: 4 }), 4, false, "docx"],
-    ["e.doc", DOC, 2, true, "doc"],
+    // .doc page count is an estimate; policy (P2-10) is to round UP so it never under-bills: ceil(60008/28000) = 3
+    ["e.doc", DOC, 3, true, "doc"],
   ];
   for (const [name, bytes, pages, estimated, kind] of cases) {
     const a = await upload(f, name, bytes, { token });

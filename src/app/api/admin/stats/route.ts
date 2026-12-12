@@ -1,98 +1,60 @@
-import { desc } from "drizzle-orm";
+import { sql } from "drizzle-orm";
 import { db } from "@/db";
-import { devices, orders } from "@/db/schema";
+import { devices } from "@/db/schema";
 import { authorizeAdmin } from "@/lib/server/admin-auth";
-import { listRecentOrders, getDevicePrinterStatus } from "@/lib/server/orders";
 
 export const dynamic = "force-dynamic";
 
+const PAID_STATUSES = ["paid", "pin_accepted", "queued", "claimed", "processing", "printing", "fallback_pending", "fallback_printing", "completed"];
+const ACTIVE_STATUSES = ["queued", "claimed", "processing", "printing", "fallback_pending", "fallback_printing"];
+
+/**
+ * Aggregated in SQL (one grouped query) instead of loading every order into memory.
+ * Response shape is unchanged. Semantics match the previous in-memory loop:
+ *  - revenue/pages count only paid-or-later statuses; pages = pages_printed, else pages_to_print when 0.
+ *  - "today" is the server's local calendar day, as before.
+ */
 export async function GET() {
   const authz = await authorizeAdmin("overview.view");
   if (!authz.ok) return authz.res;
 
   try {
-    let allOrders: Array<typeof orders.$inferSelect> = [];
-    let allDevices: Array<typeof devices.$inferSelect> = [];
-
-    try {
-      allOrders = await db.select().from(orders).orderBy(desc(orders.id));
-      allDevices = await db.select().from(devices);
-    } catch {
-      allOrders = await listRecentOrders(100);
-      const st = await getDevicePrinterStatus("PB-K01");
-      allDevices = [
-        {
-          id: "PB-K01",
-          name: "PrintBar Kiosk 01",
-          location: "Central Library · Ground floor",
-          secretHash: "demo",
-          secretSalt: null,
-          pairedAt: null,
-          revokedAt: null,
-          isActive: true,
-          lastHeartbeat: new Date(),
-          kyoceraReady: st.kyoceraReady,
-          canonReady: st.canonReady,
-          paperReady: true,
-          kyoceraPaper: 250,
-          canonPaper: 250,
-          maintenanceMode: st.maintenanceMode,
-          createdAt: new Date(),
-          updatedAt: new Date(),
-        },
-      ];
-    }
-
     const now = new Date();
-    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).toISOString();
 
-    let totalRevenue = 0;
-    let todayRevenue = 0;
-    let bwPages = 0;
-    let colorPages = 0;
-    let completedJobs = 0;
-    let activeJobs = 0;
-    let failedJobs = 0;
+    const agg = await db.execute(sql`
+      SELECT
+        count(*)                                                                        AS total_jobs,
+        coalesce(sum(amount)  FILTER (WHERE status::text = ANY(${PAID_STATUSES})), 0)    AS total_revenue,
+        coalesce(sum(amount)  FILTER (WHERE status::text = ANY(${PAID_STATUSES}) AND paid_at >= ${startOfToday}::timestamptz), 0) AS today_revenue,
+        coalesce(sum(CASE WHEN pages_printed <> 0 THEN pages_printed ELSE pages_to_print END)
+                 FILTER (WHERE status::text = ANY(${PAID_STATUSES}) AND color_mode::text = 'color'), 0) AS color_pages,
+        coalesce(sum(CASE WHEN pages_printed <> 0 THEN pages_printed ELSE pages_to_print END)
+                 FILTER (WHERE status::text = ANY(${PAID_STATUSES}) AND color_mode::text <> 'color'), 0) AS bw_pages,
+        count(*) FILTER (WHERE status::text = 'completed')                              AS completed_jobs,
+        count(*) FILTER (WHERE status::text = 'failed')                                 AS failed_jobs,
+        count(*) FILTER (WHERE status::text = ANY(${ACTIVE_STATUSES}))                  AS active_jobs
+      FROM orders`);
+    const a = (agg.rows?.[0] ?? {}) as Record<string, string | number | null>;
+    const n = (k: string) => Number(a[k] ?? 0);
 
-    const paidStatuses = [
-      "paid", "pin_accepted", "queued", "claimed", "processing",
-      "printing", "fallback_pending", "fallback_printing", "completed"
-    ];
-    const activeStatuses = ["queued", "claimed", "processing", "printing", "fallback_pending", "fallback_printing"];
-
-    for (const o of allOrders) {
-      if (paidStatuses.includes(o.status)) {
-        totalRevenue += o.amount;
-        if (o.paidAt && new Date(o.paidAt).getTime() >= startOfToday) {
-          todayRevenue += o.amount;
-        }
-        if (o.colorMode === "color") {
-          colorPages += o.pagesPrinted || o.pagesToPrint;
-        } else {
-          bwPages += o.pagesPrinted || o.pagesToPrint;
-        }
-      }
-
-      if (o.status === "completed") completedJobs++;
-      else if (o.status === "failed") failedJobs++;
-      else if (activeStatuses.includes(o.status)) activeJobs++;
-    }
+    const allDevices = await db.select().from(devices);
 
     return Response.json({
       revenue: {
-        total: totalRevenue,
-        today: todayRevenue,
+        total: n("total_revenue"),
+        today: n("today_revenue"),
       },
       pages: {
-        total: bwPages + colorPages,
-        bw: bwPages,
-        color: colorPages,
+        total: n("bw_pages") + n("color_pages"),
+        bw: n("bw_pages"),
+        color: n("color_pages"),
       },
       jobs: {
-        total: allOrders.length,
-        completed: completedJobs,
-        active: activeJobs,
-        failed: failedJobs,
+        total: n("total_jobs"),
+        completed: n("completed_jobs"),
+        active: n("active_jobs"),
+        failed: n("failed_jobs"),
       },
       devices: allDevices.map((d) => ({
         id:              d.id,

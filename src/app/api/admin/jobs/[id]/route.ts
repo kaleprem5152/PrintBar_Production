@@ -3,7 +3,7 @@ import { db } from "@/db";
 import { jobLogs, payments, printAttempts, printJobs, refunds } from "@/db/schema";
 import { ApiError, audit, int, oneOf, route, str } from "@/lib/api";
 import { cashfreeStatus } from "@/lib/cashfree";
-import { cancelEligibility, cancelJob, reconcileJob, retryEligibility, retryJob } from "@/lib/jobs";
+import { cancelEligibility, cancelJob, reconcileJob, resolveManualReview, retryEligibility, retryJob } from "@/lib/jobs";
 import { computeEligibility, initiateRefund } from "@/lib/refunds";
 import { getGroup } from "@/lib/settings";
 
@@ -45,7 +45,7 @@ export const GET = route<{ id: string }>("jobs.view", async ({ params, user }) =
 
 export const POST = route<{ id: string }>(["jobs.manage", "refunds.manage"], async ({ params, user, ip, body }) => {
   const b = await body();
-  const action = oneOf(b.action, "action", ["retry", "cancel", "reconcile", "refund"] as const);
+  const action = oneOf(b.action, "action", ["retry", "cancel", "reconcile", "refund", "resolve_review"] as const);
   const need = action === "refund" ? "refunds.manage" : "jobs.manage";
   if (!user.permissions.includes(need)) throw new ApiError(403, "You don't have permission to do this");
   const id = params.id;
@@ -54,6 +54,13 @@ export const POST = route<{ id: string }>(["jobs.manage", "refunds.manage"], asy
     const r = await retryJob(id, user);
     await audit({ user, ip }, "job.retry", "job", id, r);
     return { ok: true, message: `Retry queued on ${r.printerId}${r.failover ? " (failover printer)" : ""}. Waiting for the kiosk agent to pick it up — no new payment was created.` };
+  }
+  if (action === "resolve_review") {
+    const resolution = oneOf(b.resolution, "resolution", ["printed", "not_printed"] as const);
+    const note = str(b.note, "Note", { min: 10, max: 300 });
+    const r = await resolveManualReview(id, user, resolution, note);
+    await audit({ user, ip }, "job.resolve_review", "job", id, { resolution, note, status: r.status });
+    return { ok: true, status: r.status, message: resolution === "printed" ? "Marked as printed (completed)." : "Marked as not printed (failed). Issue a refund if appropriate - the job is never reprinted automatically." };
   }
   if (action === "cancel") {
     const r = await cancelJob(id, user);

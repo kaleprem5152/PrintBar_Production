@@ -44,6 +44,11 @@ jobs:
       - name: Unit tests
         run: npm test
 
+      # Fails if drizzle/0002 + 0003 (generated from src/db/schema.ts) were edited by hand or schema.ts changed
+      # without regenerating:  node --experimental-strip-types scripts/gen-schema-sql.mjs
+      - name: Schema migrations are in sync with src/db/schema.ts
+        run: node --experimental-strip-types scripts/gen-schema-sql.mjs --check
+
       - name: Build (no secrets, no database)
         run: npm run build
         env:

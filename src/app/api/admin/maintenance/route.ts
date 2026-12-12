@@ -1,3 +1,6 @@
+import { eq } from "drizzle-orm";
+import { db } from "@/db";
+import { devices } from "@/db/schema";
 import { audit } from "@/lib/api";
 import { authorizeAdmin } from "@/lib/server/admin-auth";
 import { logAuditEvent, setDeviceMaintenance } from "@/lib/server/orders";
@@ -17,6 +20,9 @@ export async function POST(req: Request) {
   if (typeof deviceId !== "string" || !deviceId || typeof maintenanceMode !== "boolean") {
     return Response.json({ error: "deviceId and maintenanceMode (true/false) are required." }, { status: 400 });
   }
+
+  const [known] = await db.select({ id: devices.id }).from(devices).where(eq(devices.id, deviceId));
+  if (!known) return Response.json({ error: `Device ${deviceId} not found` }, { status: 404 });
 
   await setDeviceMaintenance(deviceId, maintenanceMode);
 

@@ -1,6 +1,7 @@
 import "server-only";
 import { cookies } from "next/headers";
 import { pool } from "@/db";
+import { clientIpFromHeaders } from "@/lib/server/security";
 import {
   KIOSK_COOKIE,
   createSqlStore,
@@ -29,7 +30,8 @@ export function legacyGlobalSecretAllowed(): boolean {
 }
 
 export function clientIpOf(req: Request): string | null {
-  return req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || req.headers.get("x-real-ip") || null;
+  // Trusted-proxy aware: the leftmost X-Forwarded-For entry is client-supplied and spoofable.
+  return clientIpFromHeaders(req.headers);
 }
 
 export type KioskSession = { deviceId: string };

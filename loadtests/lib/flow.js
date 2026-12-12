@@ -16,7 +16,8 @@ export function uploadOne(file, name) {
   if (p.status < 200 || p.status >= 300) return null;
   for (let i = 0; i < 4; i++) {
     const f = track(http.post(`${BASE_URL}/api/upload/finalize`, JSON.stringify({ id: auth.id, draftToken: auth.draftToken }), { headers: JSON_HEADERS, timeout: "70s", tags: { kind: "finalize" } }));
-    if (f.status === 200) return f.json();
+    // draftToken is needed by POST /api/orders (a document must belong to the caller's upload session)
+    if (f.status === 200) return { ...f.json(), draftToken: auth.draftToken };
     if (f.status === 503 || f.status === 409) {
       sleep(Number(f.headers["Retry-After"] || i + 1));
       continue;
@@ -29,6 +30,7 @@ export function uploadOne(file, name) {
 /** POST /api/orders for one finalized document. Returns the raw k6 response. */
 export function createOrder(meta) {
   const body = {
+    draftToken: meta.draftToken,
     docs: [{ id: meta.id, name: meta.name, size: meta.size, pages: meta.pages }],
     copies: 1,
     colorMode: "bw",
