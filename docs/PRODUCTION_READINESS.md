@@ -48,3 +48,7 @@ Any customer order creation, payment settlement, progress update, failover, or f
 - **Uploads**: 25 MB, five documents per order (per draft token and, server-side, 40 live documents per client address), PDF/DOC/DOCX/JPG/JPEG/PNG with magic-byte checks.
 - **Deletion**: see `docs/DEPLOYMENT_AND_ROLLBACK.md` section 3 for exactly what is and is not guaranteed within 30 minutes.
 - **Open items for the owner**: set `CRON_SECRET`, `DEVICE_KEY_MASTER`, `DATABASE_CA_CERT`; run migrations on staging then production; upgrade Next.js (see `docs/SECURITY_AUDIT.md`); review the price card limits (max copies / pages); lane B to fix Cashfree expiry and rate-based refund proration.
+
+## Status update 2026-12-12
+
+Classification: READY FOR INTERNAL TESTING. Not ready for a supervised pilot or public production. See `docs/MASTER_PRODUCTION_EXECUTION.md` for the task register, open defects, owner actions and blockers. No P0 or P1 defect from the audit is known to remain open in code; all fixes are AUTOMATED_TESTED only and none has been verified against real Postgres, the Cashfree sandbox or hardware.

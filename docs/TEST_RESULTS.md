@@ -72,3 +72,14 @@ k6 is not installed and was not installed. Scenario files exist: A website, B up
 | Scenario | Status | Measured numbers |
 |---|---|---|
 | A-K | BLOCKED_EXTERNAL (no k6, no staging target) | UNMEASURED |
+
+## Final run, commit da5d35f (coordinator, 2026-12-12)
+
+- `npx tsc --noEmit`: exit 0.
+- `npm test`: 415 tests, 415 pass, 0 fail.
+- `npx eslint .`: 0 errors, 21 warnings.
+- `npm run build`: compiled successfully.
+- Schema generator `--check`: exit 0.
+- Pi agent unittest (6 modules): 190 tests, OK, 2 skipped.
+- Pi agent pytest-style modules: run only through a throwaway shim, not real pytest (39 + 10 + 5 + 9 + 7 + 5 + 9 + 16 passed).
+- k6 load tests: not run, UNMEASURED. No real Postgres, Cashfree sandbox, Pi or browser was used.

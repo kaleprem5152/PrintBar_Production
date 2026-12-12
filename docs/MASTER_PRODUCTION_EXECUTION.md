@@ -1,81 +1,90 @@
 # PrintBar master production execution
 
-Base: `hotfix/security-critical` (worktree `PrintBar_hotfix`), which already contains `origin/main` `77e815c`.
-Started: 2026-12-11. This file is the single source of truth for task status.
+Base: `hotfix/security-critical` (worktree `PrintBar_hotfix`), which already contained `origin/main` `77e815c`.
+Started 2026-12-11, last updated 2026-12-12. This file is the single source of truth for task status.
+Nothing here is pushed. All commits are local.
 
 Statuses: NOT_STARTED, IN_PROGRESS, IMPLEMENTED, AUTOMATED_TESTED, INTEGRATION_TESTED, HARDWARE_VERIFIED, BLOCKED_EXTERNAL.
+No task is INTEGRATION_TESTED or HARDWARE_VERIFIED: nothing was run against a real Postgres, Cashfree sandbox, Pi, printer, relay or fan.
 
-## Baseline (measured 2026-12-11, before any change in this assignment)
+## Final checks (run by the coordinator on commit da5d35f)
 
 | Check | Command | Result |
 |---|---|---|
-| Types | `npx tsc --noEmit` | clean |
-| Node tests | `npm test` | 220 pass, 0 fail |
-| Lint | `npx eslint .` | 0 errors, 59 warnings |
-| Pi agent tests | `python -m unittest discover -s raspberry-pi-agent/tests` | not run: `pytest` is not installed on this machine (6 import errors, all `No module named 'pytest'`). Needs owner OK to install, see Blockers. |
-| Build | `npm run build` | not yet run |
-| Load tests | `loadtests/` | not yet run |
+| Types | `npx tsc --noEmit` | exit 0, no errors |
+| Node tests | `npm test` | 415 tests, 415 pass, 0 fail |
+| Lint | `npx eslint .` | 0 errors, 21 warnings |
+| Build | `npm run build` | compiled successfully |
+| Schema drift | `node --experimental-strip-types scripts/gen-schema-sql.mjs --check` | exit 0 |
+| Pi agent (unittest) | `cd raspberry-pi-agent/tests; python -m unittest test_hardening test_pair test_scripts test_thermal_controller test_lane_a_agent test_lane_a_kiosk` | 190 tests, OK, 2 skipped (no AF_UNIX on Windows) |
+| Pi agent (pytest-style) | run through a throwaway shim outside the repo, NOT real pytest | test_completion_reconcile 39, test_auth 10, test_agent 5, test_config 9, test_cups_manager 7, test_db 5, test_printer_monitor 9, test_production_defects 16: all passed under the shim |
+| Load tests | k6 | not run (k6 not installed). UNMEASURED. |
+| `npm audit --omit=dev` | read-only | 4 vulnerabilities (2 critical, 2 high), mostly Next.js 16.2.6. Not upgraded. See SECURITY_AUDIT.md. |
 
-## Branch situation (must be resolved before merge)
+Baseline before this work: tsc clean, 220 tests, lint 0 errors / 59 warnings, build passed.
 
-Three branches change the same print-completion code, mainly `src/app/api/device/jobs/[orderId]/route.ts`:
+## Commits (local, on hotfix/security-critical)
 
-- `origin/fix/cups-completion-reconciliation` (3 commits ahead of main): touches `device/jobs/[orderId]/route.ts`, `OrderView.tsx`, `orders.ts`.
-- local `fix/print-completion-reconcile` in `PrintBar_Production` (1 commit, not pushed, 19 files): touches the same route, kiosk screens, adds `src/lib/server/print-reconcile.ts` and `tests/print_reconcile.test.js`.
-- `hotfix/security-critical` (this base): has its own version of the route.
-
-Task R1: diff the three, pick one reconciliation design, port the rest. Status: NOT_STARTED. Do not merge any of them blind.
-
-## Defect register (only items verified in the current code)
-
-| ID | Sev | Finding | Status |
-|---|---|---|---|
-| D1 | P1 | `POST /api/payments/prototype` signed a payment id with HMAC for any pending order and fell back to the secret `"printbar-test-secret"`. No caller existed. Removed the route and `signPayment`. | AUTOMATED_TESTED (tsc clean, 220 pass) |
-| D2 | P3 | 59 lint warnings, including `react-hooks/set-state-in-effect` and unused disable directives. | NOT_STARTED |
-
-More entries will be added as each area of Part 1 is reviewed. Nothing is listed here that has not been read in the code.
+e3a3fa0 dead prototype route removed; 0528cad reconcile fix, backend/kiosk side; 6df8c86 payments + kiosk UI; c1fabdd admin redesign; f865c24 Pi fan/kiosk; b585a22 remaining admin pages; 2120e38 Pi reconcile port; ea0021c backend state machine, pricing, migrations; a4c0289 migration safety; 00dd326 review fixes; e7dc4e4 Pi review fixes; da5d35f device HMAC v3.
 
 ## Task register
 
-Parts of the assignment, each with its first concrete step. Everything is NOT_STARTED unless marked.
-
-| # | Part | First step | Status |
-|---|---|---|---|
-| 0 | Branch reconciliation (R1) | diff three branches | NOT_STARTED |
-| 1 | Full audit and defect register | routes, schema, migrations, workers, env vars | IN_PROGRESS (D1 found) |
-| 2 | Customer flow limits (25 MB, 5 docs, formats, pricing server-side) | read `upload-core.ts`, `pricing.ts`, `quote.ts` | NOT_STARTED |
-| 3 | Cashfree payment sheet upgrade | read current Cashfree docs, then `PaymentSheet.tsx`, `payments-core.ts`, webhook routes (`payments/webhook` and `webhooks/cashfree` both exist: check for duplication) | NOT_STARTED |
-| 4 | Backend state machine, idempotency, inventory, deletion | read `orders.ts` `ALLOWED_TRANSITIONS`, `reconciliation.ts`, `cleanup` | NOT_STARTED |
-| 5 | Admin dashboard redesign | inventory existing `src/app/admin` modules | NOT_STARTED |
-| 6 | Kiosk lockdown and navigation | read `start-kiosk.sh`, Chromium policy, `KioskApp.tsx`; confirm real display resolution and input device | NOT_STARTED |
-| 7 | Fan control | `agent.py` mentions fan/thermal/gpio; no `thermal_controller.py` yet | NOT_STARTED |
-| 8 | Observability and alerts | `admin/alerts` exists; map to the alert list in Part 8 | NOT_STARTED |
-| 9 | Performance | run `loadtests/` against a local build | NOT_STARTED |
-| 10 | Tests (tsc, lint, build, Node, Python, k6, security) | baseline recorded above | IN_PROGRESS |
-| 11 | Deployment and rollback docs | `docs/ROLLBACK.md`, `RAILWAY_DEPLOY.md` exist; update | NOT_STARTED |
-| 12 | Required docs (9 files) | `PRODUCTION_READINESS.md`, `TEST_RESULTS.md`, `ROLLBACK.md` exist; the rest are missing | NOT_STARTED |
-
-## Progress log (2026-12-12)
-
-Checkpoint commits on `hotfix/security-critical` (local only, not pushed): e3a3fa0, 0528cad, 6df8c86, c1fabdd, f865c24.
-
-| Lane | Scope | Status |
+| Part | Work | Status |
 |---|---|---|
-| R1 | Backend/kiosk half of the print-completion reconcile fix ported (0528cad) | AUTOMATED_TESTED |
-| R1b | Pi-agent half of that fix (agent.py, cups_manager.py, db.py, config.py, install.sh, upgrade.sh, reconcile_order.py, pi_checks.sh, test_completion_reconcile.py) | IN_PROGRESS: lane stopped by a usage limit, nothing committed. Its tests are pytest-only and cannot run here. |
-| B | Payments: one shared webhook handler, session reuse, create-order guard, refund sums, new PaymentSheet | AUTOMATED_TESTED. Cashfree sandbox checks BLOCKED_EXTERNAL. |
-| D | Kiosk UI: state machine, PIN lockout per device/IP, keyboard input, terminal lock; welcome price from server (uncommitted) | AUTOMATED_TESTED. Real display BLOCKED_EXTERNAL. |
-| C | Admin: new design system, six pages rebuilt | AUTOMATED_TESTED. Not viewed in a browser. |
-| C2 | Admin: analytics, audit, customers, pricing, settings, login restyle | IN_PROGRESS: stopped mid-edit, uncommitted. |
-| A | Pi agent: fan controller, kiosk flags/policy, outbox ordering, recovery bind | AUTOMATED_TESTED (unittest only). Hardware BLOCKED_EXTERNAL. |
-| E1 | State machine, admin cancel/refund via orders ledger, fallback guard, device binding, atomic paper, thermal storage | IN_PROGRESS: stopped mid-edit. Uncommitted files: order-state.ts, paper-deduct.ts, device route. Type errors present. |
-| E2 | Pricing single source, migrations, cleanup, env, deployment docs, npm audit | IN_PROGRESS: stopped mid-edit. Uncommitted pricing and cleanup changes. Type errors present. |
+| 0 | Branch reconciliation: print-completion fix from `fix/print-completion-reconcile` ported (backend, kiosk, Pi agent). `origin/fix/cups-completion-reconciliation` was not merged: it overlaps the same route and the local fix is the superset. | AUTOMATED_TESTED |
+| 1 | Audit and defect register | IMPLEMENTED (see register below) |
+| 2 | Customer flow: server-side pricing from one source, upload limits | AUTOMATED_TESTED |
+| 3 | Cashfree: one shared webhook handler, session reuse, create-order guard, expiry from `created_at`, refund sums, new PaymentSheet, UPI QR/intent behind `CASHFREE_ORDER_PAY_UPI` | AUTOMATED_TESTED. Sandbox BLOCKED_EXTERNAL. |
+| 4 | Backend: central `transitionOrder`, stuck-order sweep, fallback guard, device binding, atomic paper deduction, document cleanup, migrations | AUTOMATED_TESTED. Real Postgres BLOCKED_EXTERNAL. |
+| 5 | Admin dashboard redesign (all pages), fan override, manual-review resolve | AUTOMATED_TESTED. Not viewed in a browser. |
+| 6 | Kiosk UI: state machine, PIN lockout, keyboard input, terminal lock; Chromium flags and policy | AUTOMATED_TESTED. Real 1280x800 display BLOCKED_EXTERNAL. |
+| 7 | Fan automation (`thermal_controller.py`, `gpio_manager.py`, `fan_config.py`), heartbeat `thermal`, admin display and override | AUTOMATED_TESTED with a fake GPIO backend. Relay, wiring, fans BLOCKED_EXTERNAL. |
+| 8 | Observability: thermal alert (>=75C or fault), existing alerts, `/api/ready` cleanup status | IMPLEMENTED. Alert routing/notification BLOCKED_EXTERNAL. |
+| 9 | Performance: SQL-aggregated stats, paging, bounded sweeps; load scenarios G to K written | IMPLEMENTED. Load results UNMEASURED. |
+| 10 | Tests | See final checks above |
+| 11 | Deployment: env validation, `check-env.mjs`, health version, graceful shutdown, migration runner with locks, rollback docs | IMPLEMENTED. Real Railway BLOCKED_EXTERNAL. |
+| 12 | Docs | FAN_CONTROL, HARDWARE_COMMISSIONING, KIOSK_OPERATIONS, PAYMENT_FLOW, DEPLOYMENT_AND_ROLLBACK, SECURITY_AUDIT, ORDER_STATE_MACHINE written. PRODUCTION_READINESS and TEST_RESULTS updated. |
+| 13 | Device HMAC v3 (query string signed), staged rollout | AUTOMATED_TESTED. Real Pi BLOCKED_EXTERNAL. |
 
-Known open defects from the audit (P0-1 pricing split, P0-3 admin cancel/refund, P0-5 fallback guard, P1-3 agent device binding, P1-4 stale status writes, P1-5 central transitions, P1-6 stuck-job sweep, P1-1 token in mirror, schema drift) are NOT yet fixed in committed code.
+## Defect register (all items were read in code; fixed items are AUTOMATED_TESTED only)
 
-## Blockers needing the owner
+Fixed: P0-1 pricing split; P0-2 create-order rewinding paid orders; P0-3 admin cancel/refund not reaching the order; P0-4 wrong Cashfree order id in refund/cleanup calls; P0-5 fallback reprint guard; P1-1 order token in admin mirror; P1-2 PIN brute force (reservation before lookup, per-device lock); P1-3 agent routes not bound to device; P1-4 stale status writes; P1-5 central transition table; P1-6 stuck-order sweep (with the review's R1/R2/R3 corrections); P1-7 cleanup Cashfree id; P1-8 cleanup scheduler and required `CRON_SECRET`; P1-9 refund ledgers summed with a cross-ledger block; P1-10 maintenance/pause flags in create-order; P2 items 2, 4 to 7, 9 to 19; review R1 to R26 except where listed below; webhook routes consolidated.
 
-- Installing `pytest` (dev dependency, `raspberry-pi-agent/requirements-dev.txt`) to run the Pi agent tests.
-- Real Cashfree sandbox credentials for payment integration tests.
-- Physical Pi, printers, relay and fans for HARDWARE_VERIFIED items.
-- The actual kiosk display resolution and input device (keyboard, keypad or GPIO buttons).
+Known open or partial:
+- Refund race: the local refund row is written after the Cashfree call, so a small cross-ledger race remains. Fix is to reserve the row before the gateway call.
+- Legacy refund rows with status `PENDING`/`SUCCESS` are not covered by the one-active-refund unique index.
+- `orders_active_pin_uidx` still lists `failed`: a harmless superset, documented.
+- `create-order` kiosk readiness uses the configured `DEVICE_ID`: a multi-kiosk product decision.
+- The `/track/...?k=` return URL given to Cashfree still carries the order token.
+- Kiosk has no cancel/release call after the PIN is accepted (the agent claims the job at once); the UI says so honestly.
+- Real-Postgres behaviour of every new SQL path is unverified (candidate query, `updated_at` guard, settings-row leases, advisory locks, `FOR UPDATE`, concurrent index file).
+- Next.js 16.2.6 has open advisories; an upgrade needs a staging branch and smoke test.
+- Pi side: the "job number recycled on another queue" guard from the original fix was not ported; real `lpstat`/IPP output is unchecked.
+- Server does not use the heartbeat `activeJob` field as sweeper liveness.
+
+## Owner decisions
+
+- A partial refund that completes asynchronously moves the order to `failed` (matching the admin ledger). Confirm.
+- Treat unknown public database hosts as remote (safer, may break an existing deploy)? Currently they are not.
+- Whether to bump the Pi agent version for release.
+
+## Owner actions before any deploy
+
+1. Set on Railway: `CRON_SECRET` (16+ chars), `DEVICE_KEY_MASTER` (32+ chars), `DATABASE_CA_CERT` for a remote database. Check with `node --experimental-strip-types scripts/check-env.mjs`.
+2. Back up the database. Run `migrate.mjs --plan` on staging first, then production in a maintenance window, then `drizzle/manual/fk-validate-001.sql` off-peak. Optional `unique-indexes-concurrent-001.sql` first.
+3. Run the `customer_ref` backfill SQL (in the backend lane notes and ORDER_STATE_MACHINE.md).
+4. Device signature rollout: deploy the server first, upgrade agents, then set `ALLOW_PATH_ONLY_DEVICE_SIGNATURE=false`. A v3 agent against an old server gets 401.
+5. Upgrade Next.js on a staging branch.
+
+## Blockers needing the owner (BLOCKED_EXTERNAL)
+
+- Real `pytest` (an install; the owner has not approved one). Until then the pytest-style Pi suites are shim-run only.
+- Cashfree sandbox credentials: UPI QR/intent shapes, termination endpoint on the pinned API version, webhook retry signing, real refund flows.
+- Real Postgres and Supabase for migrations, cleanup and concurrency checks.
+- Physical Pi, printers, relay, fans, 1280x800 display, keyboard or keypad input.
+- k6 for load results.
+- A browser pass over the admin and kiosk screens.
+
+## Final readiness classification
+
+READY FOR INTERNAL TESTING. Not ready for a supervised SGU pilot until the external verification above is done: real Postgres migration rehearsal, Cashfree sandbox payments and refunds, and a commissioned Pi with the fan relay signed off by an electrician. Not ready for public production.
