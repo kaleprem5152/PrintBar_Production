@@ -4,7 +4,14 @@
 --  * a foreign key is added NOT VALID (enforced for new/updated rows, existing rows are NOT scanned) and wrapped so a
 --    type mismatch only raises a WARNING. Validate existing rows later, separately, with drizzle/manual/fk-validate-001.sql.
 -- src/db/verify-schema.mjs reports anything that was skipped.
+-- LIVE-DATABASE SAFETY: drizzle runs pending migrations in ONE transaction. Index builds and ADD CONSTRAINT take locks
+-- that block (or queue behind) writes, so the first statement sets lock_timeout: DDL fails fast instead of stalling the
+-- app, and src/db/migrate.mjs retries with backoff. A lock timeout / deadlock is RE-RAISED (never downgraded to the
+-- "skipped with a WARNING" path). For big tables pre-build the unique indexes without a write lock using
+-- drizzle/manual/unique-indexes-concurrent-001.sql (this file then skips them: to_regclass finds them). Run in a maintenance window.
 -- ROLLBACK: DROP INDEX IF EXISTS <name>; ALTER TABLE <t> DROP CONSTRAINT IF EXISTS <fk name>;
+--> statement-breakpoint
+SET LOCAL lock_timeout = '5s';
 --> statement-breakpoint
 DO $$ BEGIN
   IF to_regclass('public.admin_users_email_unique') IS NULL THEN
@@ -210,62 +217,78 @@ DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'device_events_order_id_orders_order_id_fk') THEN
     ALTER TABLE "device_events" ADD CONSTRAINT "device_events_order_id_orders_order_id_fk" FOREIGN KEY ("order_id") REFERENCES "orders" ("order_id") ON DELETE NO ACTION ON UPDATE NO ACTION NOT VALID;
   END IF;
-EXCEPTION WHEN others THEN
-  RAISE WARNING 'foreign key device_events_order_id_orders_order_id_fk NOT added: %', SQLERRM;
+EXCEPTION
+  WHEN lock_not_available OR deadlock_detected OR query_canceled THEN RAISE;
+  WHEN others THEN
+    RAISE WARNING 'foreign key device_events_order_id_orders_order_id_fk NOT added: %', SQLERRM;
 END $$;
 --> statement-breakpoint
 DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'device_print_jobs_order_id_orders_order_id_fk') THEN
     ALTER TABLE "device_print_jobs" ADD CONSTRAINT "device_print_jobs_order_id_orders_order_id_fk" FOREIGN KEY ("order_id") REFERENCES "orders" ("order_id") ON DELETE NO ACTION ON UPDATE NO ACTION NOT VALID;
   END IF;
-EXCEPTION WHEN others THEN
-  RAISE WARNING 'foreign key device_print_jobs_order_id_orders_order_id_fk NOT added: %', SQLERRM;
+EXCEPTION
+  WHEN lock_not_available OR deadlock_detected OR query_canceled THEN RAISE;
+  WHEN others THEN
+    RAISE WARNING 'foreign key device_print_jobs_order_id_orders_order_id_fk NOT added: %', SQLERRM;
 END $$;
 --> statement-breakpoint
 DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'payment_transactions_order_id_orders_order_id_fk') THEN
     ALTER TABLE "payment_transactions" ADD CONSTRAINT "payment_transactions_order_id_orders_order_id_fk" FOREIGN KEY ("order_id") REFERENCES "orders" ("order_id") ON DELETE NO ACTION ON UPDATE NO ACTION NOT VALID;
   END IF;
-EXCEPTION WHEN others THEN
-  RAISE WARNING 'foreign key payment_transactions_order_id_orders_order_id_fk NOT added: %', SQLERRM;
+EXCEPTION
+  WHEN lock_not_available OR deadlock_detected OR query_canceled THEN RAISE;
+  WHEN others THEN
+    RAISE WARNING 'foreign key payment_transactions_order_id_orders_order_id_fk NOT added: %', SQLERRM;
 END $$;
 --> statement-breakpoint
 DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'payments_job_id_print_jobs_id_fk') THEN
     ALTER TABLE "payments" ADD CONSTRAINT "payments_job_id_print_jobs_id_fk" FOREIGN KEY ("job_id") REFERENCES "print_jobs" ("id") ON DELETE NO ACTION ON UPDATE NO ACTION NOT VALID;
   END IF;
-EXCEPTION WHEN others THEN
-  RAISE WARNING 'foreign key payments_job_id_print_jobs_id_fk NOT added: %', SQLERRM;
+EXCEPTION
+  WHEN lock_not_available OR deadlock_detected OR query_canceled THEN RAISE;
+  WHEN others THEN
+    RAISE WARNING 'foreign key payments_job_id_print_jobs_id_fk NOT added: %', SQLERRM;
 END $$;
 --> statement-breakpoint
 DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'refund_transactions_order_id_orders_order_id_fk') THEN
     ALTER TABLE "refund_transactions" ADD CONSTRAINT "refund_transactions_order_id_orders_order_id_fk" FOREIGN KEY ("order_id") REFERENCES "orders" ("order_id") ON DELETE NO ACTION ON UPDATE NO ACTION NOT VALID;
   END IF;
-EXCEPTION WHEN others THEN
-  RAISE WARNING 'foreign key refund_transactions_order_id_orders_order_id_fk NOT added: %', SQLERRM;
+EXCEPTION
+  WHEN lock_not_available OR deadlock_detected OR query_canceled THEN RAISE;
+  WHEN others THEN
+    RAISE WARNING 'foreign key refund_transactions_order_id_orders_order_id_fk NOT added: %', SQLERRM;
 END $$;
 --> statement-breakpoint
 DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'refunds_payment_id_payments_id_fk') THEN
     ALTER TABLE "refunds" ADD CONSTRAINT "refunds_payment_id_payments_id_fk" FOREIGN KEY ("payment_id") REFERENCES "payments" ("id") ON DELETE NO ACTION ON UPDATE NO ACTION NOT VALID;
   END IF;
-EXCEPTION WHEN others THEN
-  RAISE WARNING 'foreign key refunds_payment_id_payments_id_fk NOT added: %', SQLERRM;
+EXCEPTION
+  WHEN lock_not_available OR deadlock_detected OR query_canceled THEN RAISE;
+  WHEN others THEN
+    RAISE WARNING 'foreign key refunds_payment_id_payments_id_fk NOT added: %', SQLERRM;
 END $$;
 --> statement-breakpoint
 DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'refunds_job_id_print_jobs_id_fk') THEN
     ALTER TABLE "refunds" ADD CONSTRAINT "refunds_job_id_print_jobs_id_fk" FOREIGN KEY ("job_id") REFERENCES "print_jobs" ("id") ON DELETE NO ACTION ON UPDATE NO ACTION NOT VALID;
   END IF;
-EXCEPTION WHEN others THEN
-  RAISE WARNING 'foreign key refunds_job_id_print_jobs_id_fk NOT added: %', SQLERRM;
+EXCEPTION
+  WHEN lock_not_available OR deadlock_detected OR query_canceled THEN RAISE;
+  WHEN others THEN
+    RAISE WARNING 'foreign key refunds_job_id_print_jobs_id_fk NOT added: %', SQLERRM;
 END $$;
 --> statement-breakpoint
 DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'uploads_order_id_orders_order_id_fk') THEN
     ALTER TABLE "uploads" ADD CONSTRAINT "uploads_order_id_orders_order_id_fk" FOREIGN KEY ("order_id") REFERENCES "orders" ("order_id") ON DELETE NO ACTION ON UPDATE NO ACTION NOT VALID;
   END IF;
-EXCEPTION WHEN others THEN
-  RAISE WARNING 'foreign key uploads_order_id_orders_order_id_fk NOT added: %', SQLERRM;
+EXCEPTION
+  WHEN lock_not_available OR deadlock_detected OR query_canceled THEN RAISE;
+  WHEN others THEN
+    RAISE WARNING 'foreign key uploads_order_id_orders_order_id_fk NOT added: %', SQLERRM;
 END $$;

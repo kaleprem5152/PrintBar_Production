@@ -24,8 +24,40 @@ export function formatDatabaseUrl(raw?: string): string {
 
 export type DbSsl = { ca: string; rejectUnauthorized: true } | { rejectUnauthorized: false } | undefined;
 
+// Managed-database domains whose hosts are always reached over the public internet. Matched on the PARSED hostname
+// (exact domain or a subdomain of it), never as a substring of the URL: a password, database name or path containing
+// "pooler" or "aws-" must not change the answer, and "notsupabase.co.evil.test" must not match "supabase.co".
+const REMOTE_DOMAINS = ["supabase.co", "supabase.com", "amazonaws.com", "amazonaws.com.cn", "rds.amazonaws.com"] as const;
+
+function hostnameOf(url: string): string | null {
+  try {
+    const h = new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+    return h;
+  } catch {
+    return null;
+  }
+}
+
+function isPrivateOrLoopbackHost(h: string): boolean {
+  if (h === "" || h === "localhost" || h.endsWith(".localhost")) return true;
+  if (h === "::1" || h === "::") return true;
+  // IPv6 unique-local (fc00::/7) and link-local (fe80::/10)
+  if (h.includes(":")) return /^f[cd][0-9a-f]{2}:/.test(h) || /^fe[89ab][0-9a-f]:/.test(h);
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (m) {
+    const [a, b] = [Number(m[1]), Number(m[2])];
+    return a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254);
+  }
+  // Private DNS: *.internal (incl. *.railway.internal) and single-label names (docker/compose service names)
+  return h.endsWith(".internal") || !h.includes(".");
+}
+
+/** True for managed databases on a public network (needs verified TLS). Loopback/private/.internal hosts are never remote. */
 export function isRemoteDatabase(url: string): boolean {
-  return url.includes("supabase.co") || url.includes("aws-") || url.includes("pooler");
+  const host = hostnameOf(url);
+  if (host === null) return true; // unparseable: fail closed, demand the TLS configuration
+  if (isPrivateOrLoopbackHost(host)) return false;
+  return REMOTE_DOMAINS.some((d) => host === d || host.endsWith(`.${d}`));
 }
 
 export function resolveDbConnection(env: Record<string, string | undefined> = process.env): { url: string; ssl: DbSsl } {

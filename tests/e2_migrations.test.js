@@ -11,7 +11,7 @@ const require = createRequire(import.meta.url);
 const { newDb } = require("pg-mem");
 const read = (p) => readFileSync(new URL(`../${p}`, import.meta.url), "utf8");
 const { describeSchema } = await import("../src/db/schema-model.mjs");
-const { generateConvergenceSql, generateGuardedSql, generateFkValidateSql } = await import("../src/db/schema-sql.mjs");
+const { generateConvergenceSql, generateGuardedSql, generateFkValidateSql, generateConcurrentIndexSql } = await import("../src/db/schema-sql.mjs");
 const { compareSchema } = await import("../src/db/verify-schema.mjs");
 
 const model = describeSchema();
@@ -48,6 +48,7 @@ test("committed migrations equal the generator output (no hand edits, schema.ts 
   assert.equal(read("drizzle/0002_schema_convergence.sql"), generateConvergenceSql());
   assert.equal(read("drizzle/0003_constraints_guarded.sql"), generateGuardedSql());
   assert.equal(read("drizzle/manual/fk-validate-001.sql"), generateFkValidateSql());
+  assert.equal(read("drizzle/manual/unique-indexes-concurrent-001.sql"), generateConcurrentIndexSql());
 });
 
 test("journal lists every migration file in order, so the stock migrator and src/db/migrate.mjs see them all", () => {

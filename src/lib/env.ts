@@ -60,6 +60,11 @@ export const ENV_SPECS: readonly EnvSpec[] = [
   { name: "CLEANUP_ORPHAN_MIN_AGE_HOURS", tier: "optional", secret: false, purpose: "Min age of an unreferenced storage object before it counts as orphan (default 24, floor 1)", example: "24" },
   { name: "CLEANUP_BATCH", tier: "optional", secret: false, purpose: "Max orders processed per run (default 100)", example: "100", check: posInt },
   { name: "CLEANUP_ORPHAN_SCAN_MAX", tier: "optional", secret: false, purpose: "Max storage objects listed per orphan scan (default 5000)", example: "5000", check: posInt },
+  // Migration runner (src/db/migrate.mjs; run from a workstation/CI, not by the web app)
+  { name: "MIGRATE_LOCK_TIMEOUT_MS", tier: "optional", secret: false, purpose: "migrate.mjs: Postgres lock_timeout per DDL wait (default 5000)", example: "5000", check: posInt },
+  { name: "MIGRATE_STATEMENT_TIMEOUT_MS", tier: "optional", secret: false, purpose: "migrate.mjs: statement_timeout (default 300000, 0 = off)", example: "300000" },
+  { name: "MIGRATE_MAX_ATTEMPTS", tier: "optional", secret: false, purpose: "migrate.mjs: attempts on lock/deadlock failure, with backoff (default 4, max 10)", example: "4", check: posInt },
+  { name: "MIGRATE_LOCK_WAIT_MS", tier: "optional", secret: false, purpose: "migrate.mjs: how long to wait for another migrator's advisory lock (default 60000)", example: "60000" },
   // Payments
   { name: "CASHFREE_CLIENT_ID", tier: "recommended", secret: true, purpose: "Cashfree client id (server client)", example: "TEST1234..." },
   { name: "CASHFREE_CLIENT_SECRET", tier: "recommended", secret: true, purpose: "Cashfree client secret (server client; also webhook fallback)", example: "cfsk_..." },
@@ -122,20 +127,26 @@ export function validateEnv(env: Record<string, string | undefined> = process.en
     if (env.ALLOW_PAYMENT_SIMULATION === "true") result.warnings.push("ALLOW_PAYMENT_SIMULATION=true has no effect in production; remove it.");
     if (env.CASHFREE_ENV && env.CASHFREE_ENV !== "production" && env.CASHFREE_ENV !== "sandbox") result.warnings.push("CASHFREE_ENV should be sandbox or production.");
     if (env.APP_BASE_URL && !env.APP_BASE_URL.startsWith("https://")) result.warnings.push("APP_BASE_URL should be https:// in production.");
-    if (!env.DATABASE_CA_CERT && /supabase|pooler|aws-/.test(env.DATABASE_URL ?? "")) result.warnings.push("DATABASE_CA_CERT is not set: remote DB link is encrypted but the server identity is not verified.");
+    // DB TLS is NOT checked here: src/db/connection-config.ts (hostname-based) throws in production when a remote database
+    // has no DATABASE_CA_CERT, and scripts/check-env.mjs runs that same check before deploy. (A substring test on the raw
+    // URL here would also match passwords/paths.)
   }
   result.ok = result.missing.length === 0 && result.invalid.length === 0;
   return result;
 }
 
 export function formatEnvProblems(r: EnvResult): string {
-  const lines = ["PrintBar environment check failed:"];
+  // Aggregates EVERY missing/invalid variable in one message so a deploy is fixed in one pass. Names and generic
+  // problems only: no value is ever echoed.
+  const total = r.missing.length + r.invalid.length;
+  const lines = [`PrintBar environment check failed: ${total} problem${total === 1 ? "" : "s"} (${r.missing.length} missing, ${r.invalid.length} invalid)`];
   for (const n of r.missing) {
     const s = ENV_SPECS.find((x) => x.name === n);
-    lines.push(`  - ${n} is required in production: ${s?.purpose ?? ""}`);
+    lines.push(`  - ${n} is MISSING (required in production): ${s?.purpose ?? ""}`);
   }
-  for (const i of r.invalid) lines.push(`  - ${i.name} ${i.problem}`);
+  for (const i of r.invalid) lines.push(`  - ${i.name} is INVALID: ${i.problem}`);
   lines.push("Set the variables in Railway > Service > Variables (see docs/RAILWAY_DEPLOY.md).");
+  lines.push("Check them BEFORE deploying: node --experimental-strip-types scripts/check-env.mjs --file <railway-vars.env> (docs/DEPLOYMENT_AND_ROLLBACK.md).");
   return lines.join("\n");
 }
 

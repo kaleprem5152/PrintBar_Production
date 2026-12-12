@@ -14,8 +14,25 @@ Production start now **fails fast** (src/instrumentation.ts -> `enforceEnvAtStar
 | `DATABASE_CA_CERT` | verifies the Supabase TLS certificate | production now refuses a remote DB without it. Temporary escape hatch: `DATABASE_ALLOW_UNVERIFIED_TLS=true` (not recommended) |
 | `DATABASE_URL`, `PIN_SALT` | already required | no localhost fallback in production any more |
 
-If the first deploy restart-loops, read the deploy log: it names the missing variables (never their values).
+If the first deploy restart-loops, read the deploy log: it lists ALL missing/invalid variables in one message (names only, never values).
 Full list with placeholders: `.env.example`. Registry: `src/lib/env.ts`.
+
+**Check before you deploy (no app boot, no database, prints names only):**
+```
+railway variables --kv > railway-vars.env        # contains secrets: delete the file afterwards
+node --experimental-strip-types scripts/check-env.mjs --file railway-vars.env
+```
+Exit code 0 = the app would start; 1 = it would refuse (the output lists every missing/weak variable, and a remote database without
+`DATABASE_CA_CERT`). Without `--file` it checks the current process environment; `--mode development` relaxes the production-only rules.
+The failure mode itself is deliberately NOT weakened (there is no "warn only" switch): a production server without `CRON_SECRET`
+cannot honour the 30-minute deletion promise, and without `DEVICE_KEY_MASTER` kiosks cannot authenticate.
+
+### OWNER ACTION LIST for this release (in order)
+1. In Railway set `CRON_SECRET` (`openssl rand -hex 32`), `DEVICE_KEY_MASTER` (`openssl rand -hex 32`; never on a Pi), `DATABASE_CA_CERT`, confirm `DATABASE_URL`, `PIN_SALT`.
+2. Run `scripts/check-env.mjs` (above) until it prints `OK`.
+3. Take a backup (section 6). On **staging** with a copy of production data run `node --experimental-strip-types src/db/migrate.mjs --plan`, then the real migration, then `verify-schema.mjs`.
+4. Production: pick a **maintenance window** (section 4), run `migrate.mjs --plan`, then `migrate.mjs`, then `verify-schema.mjs`, then deploy the app.
+5. Off-peak afterwards: `drizzle/manual/fk-validate-001.sql` (section 4, step 6).
 
 ## 2. Release tracking
 
@@ -57,6 +74,14 @@ Files: `drizzle/0000_blue_boomerang.sql` (original), `0001_print_attempt_identit
    - Existing production DB (built by 0000 + `apply-*.js`, no `drizzle.__drizzle_migrations`): the wrapper records 0000 as applied **without running it**, then runs 0001-0003.
    - Clean DB: runs 0000, 0001 (no-op), 0002, 0003. Legacy 0000-shaped `print_jobs` (no `customer_ref`) is renamed to `legacy_print_jobs`, never dropped.
    Do NOT use `drizzle-kit push` and do not run the stock migrator against production (it would replay 0000).
+   **Live-database safety (read before production).** drizzle runs all pending migrations in ONE transaction. `migrate.mjs` therefore:
+   - takes a session advisory lock around the whole run (one migrator at a time; a second one waits up to `MIGRATE_LOCK_WAIT_MS`, then aborts). Use a **direct or session-mode** connection (Supabase port 5432), NOT the transaction pooler (6543): it warns if the lock turns out not to be held;
+   - sets `lock_timeout` (`MIGRATE_LOCK_TIMEOUT_MS`, default 5 s) and `statement_timeout` (`MIGRATE_STATEMENT_TIMEOUT_MS`, default 300 s). 0003 also starts with `SET LOCAL lock_timeout = '5s'`. DDL therefore fails fast instead of queueing behind a long transaction (and blocking every write queued behind it);
+   - on lock timeout / deadlock / serialization failure the transaction has rolled back completely, so it retries (`MIGRATE_MAX_ATTEMPTS`, default 4, backoff 2 s, 4 s, 8 s). A lock timeout inside a foreign-key block is re-raised, never silently turned into "skipped with a WARNING". Any other error (including statement timeout) stops at once;
+   - **Recommendation: run it in a maintenance window** (low traffic, ideally kiosks idle; no long-running admin queries). ADD COLUMN / ADD CONSTRAINT ... NOT VALID are brief, but each takes a short exclusive lock, and the unique-index builds in 0003 take a SHARE lock that blocks writes for the build time of that table.
+   - **Large tables:** `CREATE UNIQUE INDEX CONCURRENTLY` cannot run inside a transaction, so it cannot be part of a migration. Before `migrate.mjs`, optionally run `drizzle/manual/unique-indexes-concurrent-001.sql` with `psql` (autocommit, one statement at a time; each index has a duplicate check first). 0003 then finds those indexes and skips them. If a concurrent build fails it leaves an INVALID index: drop it (`DROP INDEX CONCURRENTLY`) before re-running, otherwise 0003 would skip it.
+   - A rolled-back run leaves nothing half-applied; just re-run after fixing the cause. `--plan` takes no lock and changes nothing.
+   **Unverified:** all of this was tested with fake clients and static checks only; the lock/timeout/retry behaviour against real Postgres (and Supabase's pooler) needs the staging run in step 1.
 4. Verify: `DATABASE_URL=... node --experimental-strip-types src/db/verify-schema.mjs` (read-only SELECTs; exit 1 on errors; warnings = drift that cannot be fixed additively, e.g. `orders.printer_used` enum vs text, `timestamp` vs `timestamptz`, `cleanup_status` default `'CLEANUP_PENDING'` vs `'PENDING'`, `refundable_amount` nullable). Run it from CI or a workstation (it needs the TypeScript schema, which is not in the standalone image).
 5. 0003 raises a `WARNING` (and skips) instead of failing when it meets duplicate rows or an incompatible FK. verify-schema reports each skipped item as an ERROR. Fix the data, then re-run that one statement (copy it from 0003) - never force.
 6. FKs are added `NOT VALID` (enforced for new rows only). Off-peak, run each orphan check in `drizzle/manual/fk-validate-001.sql`, fix any orphans, then its `VALIDATE CONSTRAINT`.

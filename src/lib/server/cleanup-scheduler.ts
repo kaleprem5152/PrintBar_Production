@@ -86,6 +86,28 @@ async function tick(state: NonNullable<G["__printbarCleanupScheduler"]>, cfg: Sc
   }
 }
 
+export type SignalProcess = {
+  pid: number;
+  once(sig: NodeJS.Signals, fn: () => void): unknown;
+  listenerCount(sig: NodeJS.Signals): number;
+  kill(pid: number, sig: NodeJS.Signals): unknown;
+};
+
+/**
+ * Stop our timer on SIGTERM/SIGINT without changing how the process exits. Node's default (terminate) only applies while
+ * NO listener exists for the signal, so merely registering ours would turn SIGTERM into a no-op if nothing else handles it.
+ * `once` removes our listener before it runs; if no other listener remains we re-raise the signal so the default
+ * action (exit) happens. When Next.js (or anything else) handles the signal, we leave the shutdown to it.
+ */
+export function installShutdownHooks(proc: SignalProcess, stop: () => void): void {
+  for (const sig of ["SIGTERM", "SIGINT"] as const) {
+    proc.once(sig, () => {
+      stop();
+      if (proc.listenerCount(sig) === 0) proc.kill(proc.pid, sig);
+    });
+  }
+}
+
 /** Idempotent: safe to call from register() repeatedly (dev reloads). Returns false when disabled/already started. */
 export function startCleanupScheduler(env: Record<string, string | undefined> = process.env): boolean {
   const cfg = schedulerConfig(env);
@@ -110,9 +132,7 @@ export function startCleanupScheduler(env: Record<string, string | undefined> = 
     state.stopped = true;
     if (state.timer) clearTimeout(state.timer);
   };
-  // Adding a listener does not remove Next's own SIGTERM handling; this only stops our timer.
-  process.once("SIGTERM", stop);
-  process.once("SIGINT", stop);
+  installShutdownHooks(process, stop);
   console.log(JSON.stringify({ svc: "cleanup", evt: "scheduler.started", intervalSec: cfg.intervalMs / 1000 }));
   return true;
 }
