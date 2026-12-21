@@ -109,9 +109,10 @@ test("customer-facing price displays use the same price card (print page, /api/c
   }
 });
 
-test("public landing page shows no price", () => {
+test("public landing page shows only the active price card", () => {
   for (const f of ["src/app/page.tsx", "src/components/site/Sections.tsx"]) {
     const t = read(f);
-    assert.ok(!/₹|&#8377;|\bINR\b|\bRs\.?\s?\d|\bPRICING\b|bwPaise|colorPaise/.test(t), `${f} must not show or read prices`);
+    assert.ok(!/₹\s?\d|&#8377;\s?\d|\bRs\.?\s?\d|bwPaise:\s*\d|colorPaise:\s*\d/.test(t), `${f} must not hard-code a price`);
   }
+  assert.match(read("src/app/page.tsx"), /readChargePricing/);
 });
