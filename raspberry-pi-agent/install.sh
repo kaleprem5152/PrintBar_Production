@@ -290,9 +290,10 @@ if [[ "${RESOLVED_SELF}" != "${RESOLVED_REL}" ]]; then
     rm -rf "${REL_DIR}.old"
 fi
 chown -R root:root "${REL_DIR}"
-find "${REL_DIR}" -type d -exec chmod 0755 {} +
-find "${REL_DIR}" -type f -exec chmod 0644 {} +
-find "${REL_DIR}" -type f \( -name '*.sh' -o -name 'pair.py' -o -name 'kiosk_session.py' -o -path "${REL_DIR}/bin/printbar" \) -exec chmod 0755 {} +
+# Skip the kept venv (re-run): resetting its files to 0644 would strip the exec bit from venv/bin/pip and friends.
+find "${REL_DIR}" -path "${REL_DIR}/venv" -prune -o -type d -exec chmod 0755 {} +
+find "${REL_DIR}" -path "${REL_DIR}/venv" -prune -o -type f -exec chmod 0644 {} +
+find "${REL_DIR}" -path "${REL_DIR}/venv" -prune -o -type f \( -name '*.sh' -o -name 'pair.py' -o -name 'kiosk_session.py' -o -path "${REL_DIR}/bin/printbar" \) -exec chmod 0755 {} +
 
 if [[ ! -x "${REL_DIR}/venv/bin/python" ]]; then
     info "Creating virtualenv (with system site-packages so python3-cups is visible)..."
