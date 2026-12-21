@@ -14,7 +14,9 @@ from typing import List, Optional
 
 from dotenv import load_dotenv
 
-load_dotenv()
+# Explicit path: a bare load_dotenv() walks up from the caller's working directory and raises
+# "Starting path not found" when that directory is not readable by the service user.
+load_dotenv(Path(__file__).resolve().with_name(".env"))
 
 logger = logging.getLogger("printbar.config")
 
