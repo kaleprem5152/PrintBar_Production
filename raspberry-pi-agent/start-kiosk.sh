@@ -70,6 +70,19 @@ if [[ ${OFFLINE} -eq 0 && $(( $(date +%s) - URL_MINTED_AT )) -gt "${KIOSK_MAX_TO
     exit 1
 fi
 export XDG_RUNTIME_DIR="${RTD}"
+# A systemd unit inherits no session environment. Chromium's --ozone-platform-hint=auto only picks
+# Wayland when XDG_SESSION_TYPE says so, so on a Wayland desktop (labwc on Raspberry Pi OS Trixie,
+# wayfire on Bookworm) it fell back to X11 and exited "Missing X server or $DISPLAY". Pick explicitly.
+if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+    export XDG_SESSION_TYPE=wayland
+    OZONE_PLATFORM=wayland
+else
+    export XDG_SESSION_TYPE=x11
+    OZONE_PLATFORM=x11
+fi
+if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" && -S "${RTD}/bus" ]]; then
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=${RTD}/bus"
+fi
 if [[ -z "${XAUTHORITY:-}" && -f "${HOME}/.Xauthority" ]]; then export XAUTHORITY="${HOME}/.Xauthority"; fi
 
 CHROMIUM_BIN="$(command -v chromium-browser || command -v chromium || command -v google-chrome || true)"
@@ -108,7 +121,7 @@ CHROMIUM_ARGS=(
     --disable-features=TranslateUI,OverscrollHistoryNavigation
     --password-store=basic
     --check-for-update-interval=31536000
-    --ozone-platform-hint=auto
+    --ozone-platform="${OZONE_PLATFORM}"
 )
 
 if [[ ${OFFLINE} -eq 1 ]]; then
