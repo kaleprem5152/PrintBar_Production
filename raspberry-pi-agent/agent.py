@@ -173,7 +173,8 @@ class _InertThermal:
     def snapshot(self) -> Dict[str, Any]:
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + "000Z"
         return {
-            "cpuTempC": None, "fanState": "unknown", "controlMode": "auto",
+            "cpuTempC": None, "cabinetTempC": None, "tempSource": None,
+            "fanState": "unknown", "controlMode": "auto",
             "lastTransitionAt": None, "lastTransitionReason": None, "activeJob": False,
             "fault": "controller_error", "telemetryAt": now,
         }
@@ -305,6 +306,8 @@ class PrintBarAgent:
             logger.error("Thermal snapshot failed: %s", exc)
             return {
                 "cpuTempC": None,
+                "cabinetTempC": None,
+                "tempSource": None,
                 "fanState": "unknown",
                 "controlMode": "auto",
                 "lastTransitionAt": None,

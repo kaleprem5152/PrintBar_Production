@@ -245,5 +245,45 @@ class TestUpgradeSafety(unittest.TestCase):
         self.assertLess(text.index("No backend URL"), text.index("apt-get update"))
 
 
+class TestOneWireSetup(unittest.TestCase):
+    """install.sh configure_onewire(): run the real function against a temporary config.txt."""
+
+    def _run(self, cfg_text, env_text=""):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        cfg = d / "config.txt"
+        cfg.write_text(cfg_text)
+        envf = d / "printbar.env"
+        envf.write_text(env_text)
+        text = (AGENT_DIR / "install.sh").read_text(encoding="utf-8")
+        fn = re.search(r"(?ms)^configure_onewire\(\) \{.*?^\}\n", text).group(0)
+        script = (
+            f'source "{_posix(AGENT_DIR / "lib" / "common.sh")}"\n'
+            f'PB_ENV_FILE="{_posix(envf)}"; PB_BOOT_CONFIG="{_posix(cfg)}"; ONEWIRE_REBOOT=0\n'
+            + fn + 'configure_onewire\necho "REBOOT=${ONEWIRE_REBOOT}"\n'
+        )
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return cfg.read_text(), r.stdout + r.stderr, sorted(p.name for p in d.iterdir())
+
+    @unittest.skipUnless(BASH, "bash not available")
+    def test_enables_overlay_once_with_backup(self):
+        out_cfg, log, files = self._run("[pi5]\nfoo=1\n")
+        self.assertIn("[all]\n", out_cfg)
+        self.assertTrue(out_cfg.rstrip().endswith("dtoverlay=w1-gpio,gpiopin=4"))
+        self.assertIn("REBOOT=1", log)
+        self.assertTrue(any(f.startswith("config.txt.printbar-bak.") for f in files))
+        # idempotent: an existing overlay is left alone
+        out2, log2, _ = self._run(out_cfg)
+        self.assertEqual(out2, out_cfg)
+        self.assertIn("REBOOT=0", log2)
+
+    @unittest.skipUnless(BASH, "bash not available")
+    def test_cpu_source_leaves_config_untouched(self):
+        out_cfg, log, _ = self._run("x=1\n", "FAN_TEMP_SOURCE=cpu\n")
+        self.assertEqual(out_cfg, "x=1\n")
+        self.assertIn("REBOOT=0", log)
+
+
 if __name__ == "__main__":
     unittest.main()

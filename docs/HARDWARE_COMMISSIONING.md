@@ -18,6 +18,11 @@ Kiosk: ______  Device id: ______  Date: ______  Commissioned by: ______  Electri
 | # | Check | Result |
 |---|---|---|
 | B1 | Raspberry Pi OS (Bookworm) 64-bit, updated, `printbar status` healthy, paired | |
+| B1a | DS18B20 model and lead colours confirmed with the seller; wired 3.3V pin 1, DATA GPIO4 pin 7, GND pin 9, 4.7 kOhm DATA-3.3V | |
+| B1b | After reboot `ls /sys/bus/w1/devices` shows exactly one `28-...`; `printbar diagnose` Cooling section shows a plausible cabinet temperature that changes when the probe is warmed | |
+| B1c | Probe position chosen (warm internal air, not on a printer surface, not in fan exhaust or intake) and recorded | |
+| B1d | Probe DATA lead unplugged: fans forced ON and `cabinet_sensor_*` fault visible on the dashboard; replugged: clears | |
+| B1e | Final cabinet `FAN_ON_TEMP_C` / `FAN_OFF_TEMP_C` chosen from the printers' operating ranges and the heat test (defaults 35/30 are provisional) | |
 | B2 | `python3-lgpio` installed; service user is in group `gpio`; `gpiodetect` shows the header chip; `FAN_GPIO_CHIP` set accordingly | |
 | B3 | Relay board polarity determined; `FAN_RELAY_ACTIVE_LOW` set; wiring `FAN_RELAY_WIRING` set | |
 | B4 | Fan commissioning steps 1-8 of `FAN_CONTROL.md` completed and recorded | |

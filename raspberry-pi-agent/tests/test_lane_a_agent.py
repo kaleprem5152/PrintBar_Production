@@ -19,7 +19,7 @@ agent_mod = th.agent_mod
 db = th.db
 K_Q = th.K_Q
 
-THERMAL_KEYS = {"cpuTempC", "fanState", "controlMode", "lastTransitionAt", "lastTransitionReason",
+THERMAL_KEYS = {"cpuTempC", "cabinetTempC", "tempSource", "fanState", "controlMode", "lastTransitionAt", "lastTransitionReason",
                 "activeJob", "fault", "telemetryAt"}
 
 

@@ -3,21 +3,65 @@
 Status: software implemented and unit-tested against a fake GPIO. **Nothing in this document has been verified on real
 hardware.** Real-hardware checks are the commissioning steps at the end and in `HARDWARE_COMMISSIONING.md`.
 
-Code: `raspberry-pi-agent/thermal_controller.py` (policy), `gpio_manager.py` (relay/GPIO), `fan_config.py` (env
-validation). It runs as a thread inside `agent.py`; there is no second service.
+Code: `raspberry-pi-agent/thermal_controller.py` (policy), `temp_sensors.py` (DS18B20 cabinet probe),
+`gpio_manager.py` (relay/GPIO), `fan_config.py` (env validation). It runs as a thread inside `agent.py`; there is no
+second service.
+
+## 0. System at a glance
+
+```text
+DS18B20 cabinet-air probe --1-Wire (GPIO4)--> Raspberry Pi 5 agent --GPIO17--> isolated relay --> both AC fans together
+```
+
+- **Control input (default `FAN_TEMP_SOURCE=ds18b20`): cabinet air** from one DS18B20 probe. The Pi CPU temperature is
+  still read, reported separately as `cpuTempC`, and is a backup ON demand at `FAN_CPU_ON_TEMP_C` (70 C). The CPU value
+  is never reported or used as the cabinet value.
+- `FAN_TEMP_SOURCE=cpu` restores the older behaviour (CPU thermal zone, 65/55 C).
+- `install.sh` enables the 1-Wire bus (`dtoverlay=w1-gpio,gpiopin=4` in `/boot/firmware/config.txt`, backup kept) and
+  installs `python3-lgpio` and `gpiod`. A reboot is needed once after 1-Wire is first enabled.
+  `sudo printbar diagnose`, section "Cooling", shows the probe, its reading and any fault.
+
+### DS18B20 wiring (low voltage only; confirm the lead colours with the seller, clones differ)
+
+| Probe lead | Pi 5 header |
+|---|---|
+| VDD | 3.3V, physical pin 1 |
+| DATA | GPIO4, physical pin 7 |
+| GND | GND, physical pin 9 |
+| 4.7 kOhm resistor | between DATA and 3.3V |
+
+Mount the probe in the warm internal air, away from printer surfaces, fan exhaust and the cold intake stream. Never
+connect mains to the probe or to any GPIO.
+
+If more than one DS18B20 is ever on the bus, set `FAN_DS18B20_ID` (from `ls /sys/bus/w1/devices`); with no id and
+several probes the controller refuses to guess (`cabinet_sensor_ambiguous`, fans ON).
 
 ## 1. Behaviour
+
+"temp" is the control temperature: cabinet air (default) or CPU (`FAN_TEMP_SOURCE=cpu`). Thresholds below are the
+cabinet defaults; cpu mode uses 65/55 C.
 
 | Condition | Fan |
 |---|---|
 | Print job active (claimed or print thread alive) | ON |
-| CPU temperature >= `FAN_ON_TEMP_C` (65 C) | ON |
-| Temperature cannot be read, or reads outside -20..125 C | ON, fault `temp_read_failed` |
-| 55 C <= temp < 65 C, no job | keep the current state (hysteresis) |
-| No job, temp < `FAN_OFF_TEMP_C` (55 C) **and** `FAN_COOLDOWN_SECONDS` (120 s) have passed since the last moment any of the above ON conditions or the 55 C band held | OFF |
+| temp >= `FAN_ON_TEMP_C` (35 C cabinet) | ON |
+| ds18b20 mode: CPU >= `FAN_CPU_ON_TEMP_C` (70 C) | ON, reason `cpu_temp_high` |
+| Cabinet probe missing, ambiguous, CRC error, malformed, all-zero (open DATA wire), 85.000 C reset value, outside -10..80 C, or no answer in 3 s | ON, fault names the problem (`cabinet_sensor_*`) |
+| cpu mode: temperature cannot be read, or reads outside -20..125 C | ON, fault `temp_read_failed` |
+| 30 C <= temp < 35 C, no job | keep the current state (hysteresis) |
+| No job, temp < `FAN_OFF_TEMP_C` (30 C) **and** `FAN_COOLDOWN_SECONDS` (120 s) have passed since the last moment any of the above ON conditions or the hysteresis band held | OFF |
 
-- The cooldown timer restarts every control tick in which a job is active, the temperature is >= 55 C, or the sensor
-  fails. Startup also starts it, so a restart cannot produce an ON/OFF flap.
+**Thresholds are provisional.** 35/30 C are conservative starting values chosen because printers usually specify a low
+maximum ambient temperature; they are not validated cabinet limits. Read both printers' operating ranges from their
+manuals and set the final values after the sustained-printing heat test (section 5 step 8). The old 65/55 C values
+were CPU-temperature defaults and are not meaningful for cabinet air.
+
+- The cooldown timer restarts every control tick in which a job is active, the temperature is >= the OFF threshold, the
+  CPU is within 5 C of `FAN_CPU_ON_TEMP_C`, or the sensor fails. Startup also starts it, so a restart cannot produce an
+  ON/OFF flap.
+- The probe is read on a helper thread with a 3 s timeout, outside the controller lock, so a hung 1-Wire bus becomes
+  a `cabinet_sensor_timeout` fault (fans ON) and never blocks heartbeats or printing.
+- A failed CPU read in ds18b20 mode is reported (`cpu_temp_read_failed`) but does not by itself force the fans on.
 - A fan that is already OFF is not turned ON by the cooldown rule; it only turns ON for the conditions above.
 - Control period: `FAN_CONTROL_INTERVAL_SECONDS` (5 s). The relay level is re-asserted every tick (idempotent).
 - Every state change is logged as one JSON line (`fan {"event":"transition","from":"on","to":"off","reason":...}`) in the
@@ -44,11 +88,14 @@ validation). It runs as a thread inside `agent.py`; there is no second service.
 - Admin commands `fan_override` (`state` on/off, `seconds` or `minutes`) and `fan_auto`.
 - The duration is capped by `FAN_OVERRIDE_MAX_SECONDS` (default 1800, hard maximum 3600) and **always expires**.
   There is no setting or command that keeps the fan off permanently.
-- An OFF override is cancelled immediately by: an active print job, CPU temp >= `FAN_ON_TEMP_C`, or a failed
-  temperature read. An ON override simply forces ON until it expires.
+- An OFF override is cancelled immediately by: an active print job, temp >= `FAN_ON_TEMP_C`, CPU >=
+  `FAN_CPU_ON_TEMP_C` (ds18b20 mode), or a failed/untrusted temperature read. An ON override simply forces ON until it expires.
 
 ## 2. Heartbeat telemetry
-`thermal` object in both heartbeats; contract and fault codes are in `raspberry-pi-agent/README.md`.
+`thermal` object in both heartbeats; contract and fault codes are in `raspberry-pi-agent/README.md`. `cabinetTempC`
+(DS18B20) and `cpuTempC` (Pi CPU) are separate fields, and `tempSource` says which one the fans follow. The admin
+kiosk page shows both. The backend raises `thermal_warning` on any fault, cabinet >= 45 C (provisional) or CPU >= 75 C.
+`fanState` is the relay command, not measured airflow: there is no fan-speed feedback.
 
 ## 3. Wiring principles (read before any electrical work)
 
@@ -72,9 +119,9 @@ diagram and does not make that work safe.
    it, verify it in commissioning.
 5. **Software cannot guarantee ventilation after a hardware failure.** A welded or stuck relay, an open fan winding, a
    tripped fuse, a seized fan or a failed supply will stop airflow regardless of this software. The agent can only report
-   a CPU temperature trend; it cannot see airflow. Consider an independent hardware safeguard (thermal switch in series
+   a temperature trend; it cannot see airflow. Consider an independent hardware safeguard (thermal switch in series
    or parallel as the electrician designs, and CPU thermal throttling remains the last line of defence) and an
-   alert on the backend for a high `cpuTempC` with `fanState: "on"`.
+   alert on the backend for a high `cabinetTempC` with `fanState: "on"` (that is what the 45 C cabinet alert catches).
 6. Provide a way to isolate mains locally (switch/plug) and label the enclosure. Earth/ground and enclosure rules are
    the electrician's responsibility.
 7. Relay polarity: set `FAN_RELAY_ACTIVE_LOW=true` for boards that energise on a LOW input. Wrong polarity inverts the
@@ -94,6 +141,11 @@ diagram and does not make that work safe.
 ## 5. Commissioning test (with the electrician, panel isolated until told otherwise)
 Do these in order; stop at the first failure. Record results in `HARDWARE_COMMISSIONING.md`.
 
+0. **Cabinet sensor, no mains needed:** wire the DS18B20 (section 0), reboot, then `ls /sys/bus/w1/devices` shows one
+   `28-...` entry and `sudo printbar diagnose` shows "cabinet NN.NN C". Warm the probe in your hand: the value rises
+   within seconds. Unplug its DATA lead: the heartbeat fault becomes `cabinet_sensor_missing` or
+   `cabinet_sensor_disconnected`. Plug it back: the fault clears.
+
 1. **Dead test, mains OFF:** with `FAN_CONTROL_ENABLED=true`, start the agent. Listen for relay click; measure the
    relay contacts with a continuity meter: with the agent just started (fan ON requested) the fan contact must be
    **closed**. Stop the agent: the contact state after release is written down (this is the fail-safe result).
@@ -101,8 +153,8 @@ Do these in order; stop at the first failure. Record results in `HARDWARE_COMMIS
    heartbeat shows `fanState: "on"`.
 3. `fan_override off 120`: contact opens, `controlMode: override`. After 120 s it returns to `auto` and the contact closes
    if CPU is warm or a job is active. Confirm `fan_override off` is cancelled when you start a test print.
-4. Set `FAN_TEMP_SENSOR_PATH` to a missing file and restart: expect fan ON and fault `temp_read_failed` in the
-   heartbeat. Restore the path.
+4. Unplug the DS18B20 DATA lead (fans idle and cool): expect fan ON within one control period and a
+   `cabinet_sensor_*` fault in the heartbeat. Plug it back: fault clears, fan stops after the cooldown.
 5. With mains isolated, set `FAN_GPIO_CHIP` to a wrong number and restart: expect fault `gpio_unavailable`, `fanState:
    "unknown"`, and a test print that still completes normally. Restore the chip number. (A merely disconnected control
    wire is usually undetectable by software: it produces no fault. That is another reason for NC wiring.)
@@ -110,9 +162,11 @@ Do these in order; stop at the first failure. Record results in `HARDWARE_COMMIS
    and both stop when `fan_override off` is applied (cool CPU, no job). Verify airflow direction and that both start.
 7. Kill the agent hard (`sudo systemctl kill -s SIGKILL printbar-agent`, then before it restarts observe the fans): with NC
    wiring they must keep running. Reboot the Pi and observe the fans during boot. Record both.
-8. Heat test: run a stress load (e.g. a long print job and `stress-ng` if installed) and confirm the fan stays ON, then
-   after the load ends the fan stops only after temp < 55 C **and** about 2 minutes.
+8. Heat test: run sustained printing and record cabinet temperature over time. Confirm the fan stays ON during the job,
+   switches ON when the cabinet reaches `FAN_ON_TEMP_C`, and stops only after the cabinet is below `FAN_OFF_TEMP_C`
+   **and** about 2 minutes have passed. Use these readings to set the final cabinet thresholds.
 
 ## 6. Not verified (no hardware in this repository's test environment)
 lgpio calls on the Pi 5, correct gpiochip number, pin states after release/boot, relay polarity of the chosen board,
-actual fan/relay ratings and switching life, any airflow or temperature result.
+actual fan/relay ratings and switching life, any airflow or temperature result, the 1-Wire overlay line on this Pi OS
+image, the DS18B20 probe itself (model, lead colours, placement), and the provisional 35/30 C cabinet thresholds.

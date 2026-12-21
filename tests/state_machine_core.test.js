@@ -274,6 +274,26 @@ test("thermal: strict validation and alert rule", () => {
   assert.equal(thermalNeedsAlert(parseThermal({ ...good, cpuTempC: 74.9 })).alert, false);
 });
 
+test("thermal: DS18B20 cabinet fields are optional, validated and alerted on", () => {
+  const good = { cpuTempC: 52, fanState: "on", controlMode: "auto", lastTransitionAt: null, lastTransitionReason: null, activeJob: false, fault: null, telemetryAt: "2026-12-21T10:00:00Z" };
+  const old = parseThermal(good);
+  assert.equal(old.cabinetTempC, null, "older agents (no cabinet fields) still parse");
+  assert.equal(old.tempSource, null);
+  const cab = parseThermal({ ...good, cabinetTempC: 31.26, tempSource: "cabinet_ds18b20" });
+  assert.equal(cab.cabinetTempC, 31.3);
+  assert.equal(cab.tempSource, "cabinet_ds18b20");
+  assert.equal(cab.cpuTempC, 52, "CPU and cabinet are never merged");
+  for (const bad of [{ ...good, cabinetTempC: "30" }, { ...good, cabinetTempC: 999 }, { ...good, tempSource: "thermocouple" }]) {
+    assert.equal(parseThermal(bad), null);
+  }
+  assert.equal(thermalNeedsAlert(cab).alert, false);
+  const hot = thermalNeedsAlert(parseThermal({ ...good, cabinetTempC: 45, tempSource: "cabinet_ds18b20" }));
+  assert.equal(hot.alert, true);
+  assert.match(hot.details, /cabinet 45 C/);
+  assert.equal(thermalNeedsAlert(parseThermal({ ...good, cabinetTempC: 44.9 })).alert, false);
+  assert.equal(thermalNeedsAlert(parseThermal({ ...good, fault: "cabinet_sensor_missing" })).alert, true);
+});
+
 test("holdsPin matches the unique index set", () => {
   for (const s of ORDER_STATUSES) assert.equal(holdsPin(s), ACTIVE_PIN_STATUSES.includes(s));
 });
