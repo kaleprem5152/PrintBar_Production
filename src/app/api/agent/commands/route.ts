@@ -2,7 +2,7 @@ import { and, asc, eq, inArray, lt, or } from "drizzle-orm";
 import type { NextRequest } from "next/server";
 import { db } from "@/db";
 import { deviceCommands } from "@/db/schema";
-import { agentAuth } from "@/lib/agent";
+import { authenticateAgent, kioskForbidden, kioskMatches } from "@/lib/agent";
 
 export const dynamic = "force-dynamic";
 
@@ -12,13 +12,15 @@ const LEASE_DURATION_MS = 60_000; // 60-second lease
  * Agent polls for queued or lease-expired commands.
  * Delivered commands have an active lease window. If unacknowledged within 60s,
  * they are re-delivered so crashes do not permanently drop commands.
+ * Only the authenticated device's own commands are ever returned.
  */
 export async function GET(req: NextRequest) {
-  const denied = await agentAuth(req);
-  if (denied) return denied;
+  const a = await authenticateAgent(req, { queryDependent: true }); // reads ?kioskId=
+  if (!a.ok) return a.res;
 
   const kioskId = req.nextUrl.searchParams.get("kioskId");
   if (!kioskId) return Response.json({ error: "kioskId required" }, { status: 400 });
+  if (!kioskMatches(a.deviceId, kioskId)) return kioskForbidden();
 
   const leaseCutoff = new Date(Date.now() - LEASE_DURATION_MS);
 
@@ -28,7 +30,7 @@ export async function GET(req: NextRequest) {
     .from(deviceCommands)
     .where(
       and(
-        eq(deviceCommands.kioskId, kioskId),
+        eq(deviceCommands.kioskId, a.deviceId),
         or(
           eq(deviceCommands.status, "queued"),
           and(

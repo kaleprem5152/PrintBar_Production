@@ -1,13 +1,29 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { redirect } from "next/navigation";
+import { getKioskSession } from "@/lib/server/kiosk-identity";
 import { Scaled } from "@/components/kiosk/FitStage";
-import { CompletedScreen, ErrorScreen, IdleScreen, PinScreen, PrintingScreen, RetrievedScreen } from "@/components/kiosk/screens";
-import { SAMPLE_ORDER } from "@/components/kiosk/types";
+import {
+  ActionBar,
+  CompletedScreen,
+  ConfirmScreen,
+  PinScreen,
+  PreparingScreen,
+  PrintingScreen,
+  ProblemScreen,
+  ScanScreen,
+  SummaryScreen,
+  VerifyingScreen,
+  WelcomeScreen,
+} from "@/components/kiosk/screens";
+import { actionsFor, initialState, type KioskState } from "@/components/kiosk/state";
+import { SAMPLE_ORDER, type ErrorKind } from "@/components/kiosk/types";
 import { Logo } from "@/components/ui/Icon";
 
-export const metadata: Metadata = { title: "Kiosk screens — PrintBar" };
+export const metadata: Metadata = { title: "Kiosk screens - PrintBar" };
 
 const ORDER = SAMPLE_ORDER;
+const URL = "https://printbar.example/print";
 
 function Card({ n, title, children }: { n: string; title: string; children: React.ReactNode }) {
   return (
@@ -23,7 +39,19 @@ function Card({ n, title, children }: { n: string; title: string; children: Reac
   );
 }
 
-export default function Gallery() {
+/** The real action bar for a representative state (same code path as the live kiosk). */
+function bar(patch: Partial<KioskState>) {
+  return <ActionBar actions={actionsFor({ ...initialState(), ...patch })} />;
+}
+
+function problem(kind: ErrorKind, screen: KioskState["screen"], patch: Partial<KioskState> = {}) {
+  return <ProblemScreen kind={kind} order={ORDER} bar={bar({ screen, reason: kind, order: ORDER, ...patch })} />;
+}
+
+export const dynamic = "force-dynamic";
+
+export default async function Gallery() {
+  if (!(await getKioskSession())) redirect("/kiosk-unavailable");
   return (
     <div className="min-h-svh bg-paper">
       <header className="border-b border-line/70">
@@ -32,55 +60,70 @@ export default function Gallery() {
             <Logo />
           </Link>
           <Link href="/kiosk" className="text-sm font-semibold hover:underline">
-            Open live kiosk →
+            Open live kiosk
           </Link>
         </div>
       </header>
       <main className="mx-auto max-w-7xl px-5 py-10">
         <h1 className="text-4xl font-semibold tracking-tight">Kiosk screens</h1>
-        <p className="mt-2 max-w-xl text-mute">Every state of the 10-inch (1280×800) landscape touchscreen, using the sample job PB-2026-00142.</p>
+        <p className="mt-2 max-w-xl text-mute">Every state of the 10-inch (1280x800) landscape terminal, keyboard only, using the sample job PB-2026-00142.</p>
         <div className="mt-10 grid gap-x-8 gap-y-10 md:grid-cols-2">
-          <Card n="01" title="Idle / Welcome">
-            <IdleScreen url="https://printbar.example/print" />
+          <Card n="01" title="Welcome">
+            <WelcomeScreen url={URL} bar={bar({ screen: "welcome" })} />
           </Card>
-          <Card n="02" title="PIN entry">
-            <PinScreen digits="48" />
+          <Card n="02" title="Scan QR">
+            <ScanScreen url={URL} bar={bar({ screen: "scan" })} />
           </Card>
-          <Card n="02b" title="PIN — invalid">
-            <PinScreen digits="1234" state="invalid" attemptsLeft={2} />
+          <Card n="03" title="Enter PIN">
+            <PinScreen digits="48" bar={bar({ screen: "pin", pin: "48" })} />
           </Card>
-          <Card n="02c" title="PIN — verified">
-            <PinScreen digits="4827" state="ok" />
+          <Card n="03b" title="PIN invalid">
+            <PinScreen digits="" notice="invalid" attemptsLeft={2} bar={bar({ screen: "pin" })} />
           </Card>
-          <Card n="03" title="Retrieved job">
-            <RetrievedScreen order={ORDER} />
+          <Card n="04" title="PIN verification">
+            <VerifyingScreen bar={bar({ screen: "verifying", pending: "verify" })} />
           </Card>
-          <Card n="04" title="Printing progress">
-            <PrintingScreen order={ORDER} />
+          <Card n="05" title="Order summary">
+            <SummaryScreen order={ORDER} bar={bar({ screen: "summary", order: ORDER })} />
           </Card>
-          <Card n="05" title="Completed">
-            <CompletedScreen order={{ ...ORDER, pagesPrinted: 30, progress: 100, pagesRemaining: 0 }} secondsLeft={25} />
+          <Card n="06" title="Print confirmation">
+            <ConfirmScreen order={ORDER} bar={bar({ screen: "print_confirm", order: ORDER, pending: "start" })} />
           </Card>
-          <Card n="06a" title="Error — expired PIN">
-            <ErrorScreen kind="expired_pin" />
+          <Card n="07" title="Printer preparation">
+            <PreparingScreen order={{ ...ORDER, status: "queued", progress: 0, pagesPrinted: 0, pagesRemaining: 30 }} bar={bar({ screen: "preparing", order: ORDER })} />
           </Card>
-          <Card n="06b" title="Error — too many invalid PINs">
-            <ErrorScreen kind="invalid_pin" />
+          <Card n="08" title="Printing progress">
+            <PrintingScreen order={ORDER} bar={bar({ screen: "printing", order: ORDER })} />
           </Card>
-          <Card n="06c" title="Error — printer offline">
-            <ErrorScreen kind="printer_offline" order={ORDER} />
+          <Card n="09" title="Completed">
+            <CompletedScreen order={{ ...ORDER, pagesPrinted: 30, progress: 100, pagesRemaining: 0 }} secondsLeft={25} bar={bar({ screen: "completed", order: ORDER })} />
           </Card>
-          <Card n="06d" title="Error — paper out">
-            <ErrorScreen kind="paper_out" order={ORDER} />
+          <Card n="10a" title="Failed - PIN attempts used">
+            {problem("invalid_pin", "failed", { order: null })}
           </Card>
-          <Card n="06e" title="Error — paper jam">
-            <ErrorScreen kind="paper_jam" order={ORDER} />
+          <Card n="10b" title="Failed - PIN expired">
+            {problem("expired_pin", "failed", { order: null })}
           </Card>
-          <Card n="06f" title="Error — network failure">
-            <ErrorScreen kind="network" />
+          <Card n="10c" title="Failed - printing failed">
+            {problem("print_failed", "failed")}
           </Card>
-          <Card n="06g" title="Error — printing failed">
-            <ErrorScreen kind="print_failed" order={ORDER} />
+          <Card n="11a" title="Printer unavailable - offline">
+            {problem("printer_offline", "printer_unavailable")}
+          </Card>
+          <Card n="11b" title="Printer unavailable - paper out">
+            {problem("paper_out", "printer_unavailable")}
+          </Card>
+          <Card n="11c" title="Printer unavailable - paper jam">
+            {problem("paper_jam", "printer_unavailable")}
+          </Card>
+          <Card n="12" title="Network unavailable">
+            {problem("network", "network_unavailable", { order: null, online: false })}
+          </Card>
+          <Card n="13" title="Order or payment not found">
+            {problem("order_not_found", "not_found", { order: null })}
+          </Card>
+          <Card n="14" title="Manual assistance required">
+            {problem("needs_staff", "manual_assistance")}
           </Card>
         </div>
       </main>

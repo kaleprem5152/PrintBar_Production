@@ -6,6 +6,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon, Logo } from "@/components/ui/Icon";
 import { ALLOWED_EXT, rupees } from "@/lib/config";
 import { calculatePrintQuote, parsePageRange } from "@/lib/pricing";
+import { createUploadClient, type UploadClient, type UploadHandle } from "@/lib/upload-client";
 import { DocPreview } from "./DocPreview";
 import { PaymentSheet } from "./PaymentSheet";
 import { SettingsPanel } from "./Settings";
@@ -33,7 +34,8 @@ export function Workspace({ cfg }: { cfg: Cfg }) {
   const [notice, setNotice] = useState("");
   const [payOpen, setPayOpen] = useState(false);
   const input = useRef<HTMLInputElement>(null);
-  const xhrs = useRef<Record<string, XMLHttpRequest>>({});
+  const [uploader] = useState<UploadClient>(() => createUploadClient());
+  const uploads = useRef<Record<string, UploadHandle>>({});
 
   const ready = docs.filter((d) => d.status === "ready");
   const uploading = docs.some((d) => d.status === "uploading");
@@ -45,41 +47,26 @@ export function Workspace({ cfg }: { cfg: Cfg }) {
   const startUpload = useCallback(
     async (doc: UDoc) => {
       patch(doc.localId, { status: "uploading", progress: 0, error: undefined });
-      const form = new FormData();
-      form.append("file", doc.file);
-      const xhr = new XMLHttpRequest();
-      xhrs.current[doc.localId] = xhr;
-      xhr.open("POST", "/api/upload");
-      xhr.upload.onprogress = (e) => {
-        if (e.lengthComputable) patch(doc.localId, { progress: Math.min(99, Math.round((e.loaded / e.total) * 100)) });
-      };
-      xhr.onload = () => {
-        delete xhrs.current[doc.localId];
-        let j: Record<string, unknown> = {};
-        try {
-          j = JSON.parse(xhr.responseText);
-        } catch {
-          /* ignore */
-        }
-        if (xhr.status === 200) {
-          patch(doc.localId, {
-            status: "ready",
-            progress: 100,
-            serverId: j.id as string,
-            name: j.name as string,
-            pages: j.pages as number,
-            estimated: !!j.estimated,
-          });
-          setActiveId((cur) => cur ?? doc.localId);
-        } else {
-          patch(doc.localId, { status: "error", error: (j.error as string) || "Upload failed. Please try again." });
-        }
-      };
-      xhr.onerror = () => {
-        delete xhrs.current[doc.localId];
-        patch(doc.localId, { status: "error", error: "Network problem. Check your connection and retry." });
-      };
-      xhr.send(form);
+      // Direct upload: authorize -> PUT to Supabase Storage -> finalize (server verifies + counts pages).
+      const handle = uploader.upload(doc.file, (p) => patch(doc.localId, { progress: p }));
+      uploads.current[doc.localId] = handle;
+      try {
+        const r = await handle.done;
+        patch(doc.localId, {
+          status: "ready",
+          progress: 100,
+          serverId: r.id,
+          name: r.name,
+          pages: r.pages,
+          estimated: !!r.estimated,
+        });
+        setActiveId((cur) => cur ?? doc.localId);
+      } catch (e) {
+        if (e instanceof DOMException && e.name === "AbortError") return; // cancelled by the user
+        patch(doc.localId, { status: "error", error: e instanceof Error ? e.message : "Upload failed. Please try again." });
+      } finally {
+        delete uploads.current[doc.localId];
+      }
     },
     [patch],
   );
@@ -131,9 +118,9 @@ export function Workspace({ cfg }: { cfg: Cfg }) {
   );
 
   function removeDoc(d: UDoc) {
-    xhrs.current[d.localId]?.abort();
-    delete xhrs.current[d.localId];
-    if (d.serverId) void fetch(`/api/upload/${d.serverId}`, { method: "DELETE" }).catch(() => {});
+    uploads.current[d.localId]?.cancel();
+    delete uploads.current[d.localId];
+    if (d.serverId) uploader.remove(d.serverId);
     setDocs((ds) => ds.filter((x) => x.localId !== d.localId));
     if (activeId === d.localId) {
       setActiveId(null);
@@ -192,6 +179,7 @@ export function Workspace({ cfg }: { cfg: Cfg }) {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          draftToken: uploader.draftToken,
           docs: ready.map((d) => ({
             id: d.serverId,
             name: d.name,
@@ -398,7 +386,7 @@ export function Workspace({ cfg }: { cfg: Cfg }) {
                           )}
                           <button
                             type="button"
-                            aria-label={`Remove ${d.name}`}
+                            aria-label={`${d.status === "uploading" ? "Cancel upload of" : "Remove"} ${d.name}`}
                             onClick={(e) => {
                               e.stopPropagation();
                               removeDoc(d);

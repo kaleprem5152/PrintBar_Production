@@ -1,4 +1,4 @@
-import Payments from "@/components/pages/payments";
+import Payments from "@/components/admin/pages/payments";
 
 export const metadata = { title: "Payments & Refunds" };
 export default function Page() {

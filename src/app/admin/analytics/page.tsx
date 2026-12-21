@@ -1,4 +1,4 @@
-import Analytics from "@/components/pages/analytics";
+import Analytics from "@/components/admin/pages/analytics";
 
 export const metadata = { title: "Analytics & Reports" };
 export default function Page() {

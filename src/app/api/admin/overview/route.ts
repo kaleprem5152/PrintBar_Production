@@ -1,4 +1,4 @@
-import { count, desc, eq, inArray, ne, sql } from "drizzle-orm";
+import { and, count, desc, eq, inArray, ne, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { alerts, kiosks, printers, printJobs, refunds } from "@/db/schema";
 import { dateRange, route } from "@/lib/api";
@@ -92,6 +92,11 @@ export const GET = route("overview.view", async ({ req }) => {
     .from(printJobs)
     .where(eq(printJobs.status, "failed"));
 
+  const [{ manualReviewCount }] = await db
+    .select({ manualReviewCount: count() })
+    .from(printJobs)
+    .where(and(eq(printJobs.status, "failed"), eq(printJobs.errorCode, "manual_review")));
+
   const revenue = num(payAgg.revenue);
   return {
     range: { from: F, to: T, days },
@@ -105,6 +110,7 @@ export const GET = route("overview.view", async ({ req }) => {
       colorPages: num(jobAgg.color),
       failed: num(jobAgg.failed),
       failedNeedingAction: failedJobsNeedingAction,
+      manualReviewCount,
       pending,
       refundsCount: num(refAgg.n),
       refundsPaise: num(refAgg.amt),

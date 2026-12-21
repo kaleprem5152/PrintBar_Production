@@ -1,7 +1,8 @@
 import { db } from "@/db";
-import { devices, pricingConfig } from "@/db/schema";
+import { devices } from "@/db/schema";
 import { DEVICE_ID, HARDWARE, PRICING } from "@/lib/config";
-import { desc, eq } from "drizzle-orm";
+import { readChargePricing } from "@/lib/server/active-pricing";
+import { eq } from "drizzle-orm";
 
 export const dynamic = "force-dynamic";
 
@@ -31,22 +32,16 @@ export async function GET() {
   };
 
   try {
-    const [latest] = await db
-      .select()
-      .from(pricingConfig)
-      .orderBy(desc(pricingConfig.createdAt))
-      .limit(1);
-
-    if (latest) {
-      pricing = {
-        bw:             latest.bwPerPage,
-        color:          latest.colorPerPage,
-        currency:       latest.currency,
-        symbol:         "₹",
-        billingBasis:   latest.billingBasis,
-        minOrderAmount: latest.minOrderAmount,
-      };
-    }
+    // Same price card the order route charges from (active pricing_versions row).
+    const card = await readChargePricing();
+    pricing = {
+      bw:             card.bwPaise / 100,
+      color:          card.colorPaise / 100,
+      currency:       PRICING.currency,
+      symbol:         PRICING.symbol,
+      billingBasis:   "per_sheet",
+      minOrderAmount: card.minTxnPaise / 100,
+    };
 
     const [dev] = await db.select().from(devices).where(eq(devices.id, DEVICE_ID)).limit(1);
     if (dev) {

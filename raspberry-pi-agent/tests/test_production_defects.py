@@ -28,7 +28,7 @@ if AGENT_DIR not in sys.path:
     sys.path.insert(0, AGENT_DIR)
 
 from cups_manager import CupsManager
-from printer_monitor import PrinterMonitor, STATE_DISABLED, STATE_ERROR, STATE_READY
+from printer_monitor import PrinterMonitor, STATE_DISABLED, STATE_ERROR, STATE_READY, STATE_UNAVAILABLE
 from agent import PrintBarAgent
 
 
@@ -42,7 +42,7 @@ def test_missing_cups_executables(dev_env):
 
         ok, jid, err = cups.print_file(
             file_path="nonexistent.txt",
-            printer_queue="printbar-kyocera",
+            printer_queue="PRINTBAR_KYOCERA",
         )
         assert ok is False
         assert jid is None
@@ -57,7 +57,7 @@ def test_missing_printer_queues(dev_env):
     )
     with patch.object(monitor, "_check_cups_queue", return_value={"state": "missing"}):
         status = monitor.get_unified_status("kyocera", "192.168.1.101", "nonexistent-queue")
-        assert status["state"] == STATE_ERROR
+        assert status["state"] == STATE_UNAVAILABLE
         assert "does not exist" in status["reason"]
 
 
@@ -66,11 +66,11 @@ def test_printer_reachable_but_queue_disabled(dev_env):
     monitor = PrinterMonitor(
         kyocera_ip="192.168.1.101",
         canon_ip="192.168.1.102",
-        kyocera_queue="printbar-kyocera",
+        kyocera_queue="PRINTBAR_KYOCERA",
     )
     with patch.object(monitor, "_check_cups_queue", return_value={"state": "disabled", "reason": "Paused by admin"}):
         with patch.object(monitor, "_check_tcp", return_value=True):
-            status = monitor.get_unified_status("kyocera", "192.168.1.101", "printbar-kyocera")
+            status = monitor.get_unified_status("kyocera", "192.168.1.101", "PRINTBAR_KYOCERA")
             assert status["state"] == STATE_DISABLED
             ready, reason = monitor.is_printer_ready("kyocera")
             assert ready is False
@@ -109,7 +109,7 @@ def test_backend_outage_buffers_outbox(dev_env, fresh_db):
 
 # 6. Agent restart during printing -> Uncertain output requires MANUAL_REVIEW
 def test_agent_restart_during_printing(dev_env, fresh_db):
-    fresh_db.record_job_claimed("ORD-CRASH", "JR-CRASH", "printbar-kyocera", 8, "bw", 1, {})
+    fresh_db.record_job_claimed("ORD-CRASH", "JR-CRASH", "PRINTBAR_KYOCERA", 8, "bw", 1, {})
     fresh_db.update_job_progress("ORD-CRASH", pages_printed=3, cups_job_id="kyocera-500", status="printing")
 
     with patch("agent.validate_config"):
@@ -126,11 +126,11 @@ def test_agent_restart_during_printing(dev_env, fresh_db):
 
 # 7. CUPS completed job after restart
 def test_cups_completed_job_after_restart(dev_env, fresh_db):
-    fresh_db.record_job_claimed("ORD-CUPS-COMP", "JR-C", "printbar-kyocera", 4, "bw", 1, {})
+    fresh_db.record_job_claimed("ORD-CUPS-COMP", "JR-C", "PRINTBAR_KYOCERA", 4, "bw", 1, {})
     fresh_db.record_print_attempt(
         "ORD-CUPS-COMP",
         1,
-        "printbar-kyocera",
+        "PRINTBAR_KYOCERA",
         cups_job_id="kyocera-700",
         attempt_id="ATT-RESTART-700",
     )
@@ -151,7 +151,7 @@ def test_cups_completed_job_after_restart(dev_env, fresh_db):
                     4,
                     "kyocera-700",
                     attempt_id="ATT-RESTART-700",
-                    printer="printbar-kyocera",
+                    printer="PRINTBAR_KYOCERA",
                 )
 
                 with fresh_db.get_connection() as conn:
@@ -218,7 +218,7 @@ def test_mid_print_failure_manual_review(dev_env, fresh_db, tmp_path):
 
     fresh_db.record_job_claimed("ORD-JAM", "JR-JAM", agent.cups.kyocera_queue, 10, "bw", 1, settings)
 
-    with patch.object(agent.monitor, "is_printer_ready", return_value=(True, "")):
+    with patch.object(agent.monitor, "is_printer_ready", return_value=(True, "")),          patch.object(agent, "_create_backend_attempt", return_value={"attemptId": "ATT-JAM-1", "attemptNo": 1}):
         with patch("requests.get") as mock_dl:
             mock_dl_res = MagicMock()
             mock_dl_res.status_code = 200
@@ -331,7 +331,7 @@ def test_multi_document_per_attempt_identity_and_cups_binding(dev_env, fresh_db)
         {"attemptId": "ATT-MULTI-1", "attemptNo": 1, "docId": "doc_1", "printerName": "kyocera_pa3500x"},
         {"attemptId": "ATT-MULTI-2", "attemptNo": 2, "docId": "doc_2", "printerName": "kyocera_pa3500x"},
     ]
-    fresh_db.record_job_claimed("ORD-MULTI-1", "JR-M1", "printbar-kyocera", 8, "bw", 1, {})
+    fresh_db.record_job_claimed("ORD-MULTI-1", "JR-M1", "PRINTBAR_KYOCERA", 8, "bw", 1, {})
 
     dl_res = MagicMock(status_code=200, headers={"Content-Type": "application/pdf"})
     dl_res.iter_content.return_value = [b"%PDF-1.4 content"]
@@ -344,7 +344,7 @@ def test_multi_document_per_attempt_identity_and_cups_binding(dev_env, fresh_db)
         bound_calls.append((order_id, attempt_id, printer, cups_job_id))
         return True
 
-    def fake_progress(order_id, pages, cups_job_id=None, status=None, attempt_id=None, printer=None):
+    def fake_progress(order_id, pages, cups_job_id=None, status=None, attempt_id=None, printer=None, **_kw):
         progress_calls.append((order_id, attempt_id, cups_job_id, pages, printer))
         return True
 
@@ -355,8 +355,8 @@ def test_multi_document_per_attempt_identity_and_cups_binding(dev_env, fresh_db)
     with patch.object(agent.monitor, "is_printer_ready", return_value=(True, "ready")):
         with patch("agent.requests.get", return_value=dl_res):
             with patch.object(agent.cups, "print_file", side_effect=[
-                (True, "printbar-kyocera-101", None),
-                (True, "printbar-kyocera-102", None),
+                (True, "PRINTBAR_KYOCERA-101", None),
+                (True, "PRINTBAR_KYOCERA-102", None),
             ]):
                 with patch.object(agent.cups, "get_job_progress", side_effect=[
                     {"state": "completed", "impressions_completed": 3, "sheets_completed": 3},
@@ -369,7 +369,7 @@ def test_multi_document_per_attempt_identity_and_cups_binding(dev_env, fresh_db)
                                     agent._execute_print_pipeline(
                                         "ORD-MULTI-1",
                                         "JR-M1",
-                                        "printbar-kyocera",
+                                        "PRINTBAR_KYOCERA",
                                         docs,
                                         {"colorMode": "bw", "copies": 1, "pagesPerSheet": 1},
                                         8,
@@ -377,20 +377,20 @@ def test_multi_document_per_attempt_identity_and_cups_binding(dev_env, fresh_db)
                                     )
 
     assert bound_calls == [
-        ("ORD-MULTI-1", "ATT-MULTI-1", "kyocera_pa3500x", "printbar-kyocera-101"),
-        ("ORD-MULTI-1", "ATT-MULTI-2", "kyocera_pa3500x", "printbar-kyocera-102"),
+        ("ORD-MULTI-1", "ATT-MULTI-1", "kyocera_pa3500x", "PRINTBAR_KYOCERA-101"),
+        ("ORD-MULTI-1", "ATT-MULTI-2", "kyocera_pa3500x", "PRINTBAR_KYOCERA-102"),
     ]
     assert complete_calls == [
-        ("ORD-MULTI-1", "ATT-MULTI-1", "printbar-kyocera-101", 3, "kyocera_pa3500x"),
-        ("ORD-MULTI-1", "ATT-MULTI-2", "printbar-kyocera-102", 5, "kyocera_pa3500x"),
+        ("ORD-MULTI-1", "ATT-MULTI-1", "PRINTBAR_KYOCERA-101", 3, "kyocera_pa3500x"),
+        ("ORD-MULTI-1", "ATT-MULTI-2", "PRINTBAR_KYOCERA-102", 5, "kyocera_pa3500x"),
     ]
     assert all(p[1] in ("ATT-MULTI-1", "ATT-MULTI-2") for p in progress_calls)
     attempts_db = fresh_db.get_attempts_for_order("ORD-MULTI-1")
     assert len(attempts_db) == 2
     assert attempts_db[0]["attempt_id"] == "ATT-MULTI-1"
-    assert attempts_db[0]["cups_job_id"] == "printbar-kyocera-101"
+    assert attempts_db[0]["cups_job_id"] == "PRINTBAR_KYOCERA-101"
     assert attempts_db[1]["attempt_id"] == "ATT-MULTI-2"
-    assert attempts_db[1]["cups_job_id"] == "printbar-kyocera-102"
+    assert attempts_db[1]["cups_job_id"] == "PRINTBAR_KYOCERA-102"
     assert json.dumps(attempts_db[0]["result"]) == '"completed"'
 
 
@@ -403,7 +403,7 @@ def test_preflight_fallback_creates_canon_attempt(dev_env, fresh_db):
     claim_attempts = [
         {"attemptId": "ATT-KYO-PRIMARY", "attemptNo": 1, "docId": "doc_fb", "printerName": "kyocera_pa3500x"},
     ]
-    fresh_db.record_job_claimed("ORD-FB-1", "JR-FB", "printbar-kyocera", 4, "bw", 1, {})
+    fresh_db.record_job_claimed("ORD-FB-1", "JR-FB", "PRINTBAR_KYOCERA", 4, "bw", 1, {})
 
     dl_res = MagicMock(status_code=200, headers={"Content-Type": "application/pdf"})
     dl_res.iter_content.return_value = [b"%PDF-1.4 content"]
@@ -422,7 +422,7 @@ def test_preflight_fallback_creates_canon_attempt(dev_env, fresh_db):
         with patch("agent.requests.get", return_value=dl_res):
             with patch.object(agent, "_report_processing", return_value=True):
                 with patch.object(agent, "_create_backend_attempt", side_effect=fake_create_attempt):
-                    with patch.object(agent.cups, "print_file", return_value=(True, "printbar-canon-201", None)):
+                    with patch.object(agent.cups, "print_file", return_value=(True, "PRINTBAR_CANON-201", None)):
                         with patch.object(agent.cups, "get_job_progress", return_value={"state": "completed", "impressions_completed": 4, "sheets_completed": 4}):
                             with patch.object(agent, "_bind_attempt", return_value=True) as mock_bind:
                                 with patch.object(agent, "_report_progress", return_value=True):
@@ -430,7 +430,7 @@ def test_preflight_fallback_creates_canon_attempt(dev_env, fresh_db):
                                         agent._execute_print_pipeline(
                                             "ORD-FB-1",
                                             "JR-FB",
-                                            "printbar-kyocera",
+                                            "PRINTBAR_KYOCERA",
                                             docs,
                                             {"colorMode": "bw", "copies": 1, "pagesPerSheet": 1},
                                             4,
@@ -441,17 +441,17 @@ def test_preflight_fallback_creates_canon_attempt(dev_env, fresh_db):
     assert created_calls[0]["printer"] == "canon_gx6170"
     assert created_calls[0]["is_fallback"] is True
     assert created_calls[0]["supersede_attempt_id"] == "ATT-KYO-PRIMARY"
-    mock_bind.assert_called_once_with("ORD-FB-1", "ATT-CANON-FB-2", "canon_gx6170", "printbar-canon-201")
-    mock_comp.assert_called_once_with("ORD-FB-1", 4, "printbar-canon-201", attempt_id="ATT-CANON-FB-2", printer="canon_gx6170")
+    mock_bind.assert_called_once_with("ORD-FB-1", "ATT-CANON-FB-2", "canon_gx6170", "PRINTBAR_CANON-201")
+    mock_comp.assert_called_once_with("ORD-FB-1", 4, "PRINTBAR_CANON-201", attempt_id="ATT-CANON-FB-2", printer="canon_gx6170")
 
 
 # 16. Local SQLite unique index enforces 1-to-1 CUPS job ID ownership
 def test_sqlite_unique_cups_job_ownership(dev_env, fresh_db):
     import sqlite3
-    fresh_db.record_job_claimed("ORD-DUP-CUPS", "JR-DC", "printbar-kyocera", 4, "bw", 1, {})
-    a1 = fresh_db.record_print_attempt("ORD-DUP-CUPS", 1, "printbar-kyocera", attempt_id="ATT-DC-1")
-    a2 = fresh_db.record_print_attempt("ORD-DUP-CUPS", 2, "printbar-kyocera", attempt_id="ATT-DC-2")
-    fresh_db.update_print_attempt(a1, cups_job_id="printbar-kyocera-999")
+    fresh_db.record_job_claimed("ORD-DUP-CUPS", "JR-DC", "PRINTBAR_KYOCERA", 4, "bw", 1, {})
+    a1 = fresh_db.record_print_attempt("ORD-DUP-CUPS", 1, "PRINTBAR_KYOCERA", attempt_id="ATT-DC-1")
+    a2 = fresh_db.record_print_attempt("ORD-DUP-CUPS", 2, "PRINTBAR_KYOCERA", attempt_id="ATT-DC-2")
+    fresh_db.update_print_attempt(a1, cups_job_id="PRINTBAR_KYOCERA-999")
     with pytest.raises(sqlite3.IntegrityError):
-        fresh_db.update_print_attempt(a2, cups_job_id="printbar-kyocera-999")
+        fresh_db.update_print_attempt(a2, cups_job_id="PRINTBAR_KYOCERA-999")
 

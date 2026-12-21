@@ -1,8 +1,7 @@
-import { clearAdminSessionCookie } from "@/lib/server/admin-auth";
+import { logoutResponse } from "@/lib/server/admin-auth";
 
 export const dynamic = "force-dynamic";
 
-export async function POST() {
-  await clearAdminSessionCookie();
-  return Response.json({ ok: true });
+export async function POST(req: Request) {
+  return logoutResponse(req);
 }

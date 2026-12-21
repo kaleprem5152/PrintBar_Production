@@ -34,7 +34,7 @@ def test_startup_recovery(dev_env, fresh_db):
     fresh_db.record_job_claimed(
         order_id="ORD-RECOVER-1",
         job_ref="PB-REC-1",
-        printer_name="printbar-kyocera",
+        printer_name="PRINTBAR_KYOCERA",
         pages_to_print=5,
         color_mode="bw",
         copies=1,

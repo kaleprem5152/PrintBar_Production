@@ -10,7 +10,7 @@ import { eq } from "drizzle-orm";
 import { db } from "@/db";
 import { devices, printerStatusHistory } from "@/db/schema";
 import { authenticateDevice } from "@/lib/server/device-auth";
-import { logAuditEvent } from "@/lib/server/orders";
+import { recordThermal } from "@/lib/server/thermal";
 
 export const dynamic = "force-dynamic";
 
@@ -51,6 +51,9 @@ export async function POST(req: Request) {
     .set(updates)
     .where(eq(devices.id, deviceId))
     .returning();
+
+  // Thermal telemetry (strictly validated, stored on the kiosk row, alerts at >= 75 C or a fault).
+  await recordThermal(deviceId, (body as { thermal?: unknown }).thermal);
 
   // Record printer status history for monitoring
   if (body.kyoceraStatus) {

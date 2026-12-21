@@ -40,3 +40,15 @@ Any customer order creation, payment settlement, progress update, failover, or f
 - Webhooks verify signatures using `x-webhook-signature` with `CASHFREE_WEBHOOK_SECRET` / `CASHFREE_CLIENT_SECRET`.
 - Partial failure refunds calculate exact unprinted sheets, issuing automatic refunds via Cashfree API while preventing duplicate refunds.
 
+
+## 8. Pricing, page counts and cleanup (lane E2 addendum)
+
+- **Single price source**: the active `pricing_versions` row (admin-published) is the only price used to charge (`POST /api/orders`), to display (`/print`, `/api/config`, `/api/public/pricing`) and to preview in the admin. Defaults when no row exists: Rs2 B&W, Rs8 colour (`src/lib/config.ts`). The public landing page shows no price. `pricing_config` is legacy and unread.
+- **Page counts**: PDFs and images are counted from the stored bytes. `.doc` and `.docx` files without a usable page count are **estimated** from file size, always flagged `estimated: true` on the order document and as `hasEstimatedPages` in the order response, and rounded UP so an estimate cannot under-bill. The heuristic (28 000 bytes per page) is unmeasured. Alternative (reject such files) was not chosen because it would make `.doc` unusable.
+- **Uploads**: 25 MB, five documents per order (per draft token and, server-side, 40 live documents per client address), PDF/DOC/DOCX/JPG/JPEG/PNG with magic-byte checks.
+- **Deletion**: see `docs/DEPLOYMENT_AND_ROLLBACK.md` section 3 for exactly what is and is not guaranteed within 30 minutes.
+- **Open items for the owner**: set `CRON_SECRET`, `DEVICE_KEY_MASTER`, `DATABASE_CA_CERT`; run migrations on staging then production; upgrade Next.js (see `docs/SECURITY_AUDIT.md`); review the price card limits (max copies / pages); lane B to fix Cashfree expiry and rate-based refund proration.
+
+## Status update 2026-12-12
+
+Classification: READY FOR INTERNAL TESTING. Not ready for a supervised pilot or public production. See `docs/MASTER_PRODUCTION_EXECUTION.md` for the task register, open defects, owner actions and blockers. No P0 or P1 defect from the audit is known to remain open in code; all fixes are AUTOMATED_TESTED only and none has been verified against real Postgres, the Cashfree sandbox or hardware.

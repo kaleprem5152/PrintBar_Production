@@ -15,13 +15,14 @@ export class ApiErr extends Error {
 
 export async function api<T = any>( // eslint-disable-line @typescript-eslint/no-explicit-any
   url: string,
-  opts: { method?: string; body?: unknown; signal?: AbortSignal } = {},
+  opts: { method?: string; body?: unknown; signal?: AbortSignal; poll?: boolean } = {},
 ): Promise<T> {
   let res: Response;
   try {
     res = await fetch(url, {
       method: opts.method ?? "GET",
-      headers: opts.body !== undefined ? { "content-type": "application/json" } : undefined,
+      // x-pb-poll: background auto-refresh. The server does not count it as user activity (idle timeout).
+      headers: { ...(opts.body !== undefined ? { "content-type": "application/json" } : {}), ...(opts.poll ? { "x-pb-poll": "1" } : {}) },
       body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
       signal: opts.signal,
       cache: "no-store",
@@ -52,7 +53,7 @@ export function useApi<T = any>( // eslint-disable-line @typescript-eslint/no-ex
   urlRef.current = url;
   const ctl = useRef<AbortController | null>(null);
 
-  const load = useCallback(async (silent: boolean) => {
+  const load = useCallback(async (silent: boolean, poll = false) => {
     const u = urlRef.current;
     if (!u) return;
     ctl.current?.abort();
@@ -61,7 +62,7 @@ export function useApi<T = any>( // eslint-disable-line @typescript-eslint/no-ex
     if (silent) setRefreshing(true);
     else setLoading(true);
     try {
-      const d = await api<T>(u, { signal: c.signal });
+      const d = await api<T>(u, { signal: c.signal, poll });
       if (c.signal.aborted) return;
       setData(d);
       setError(null);
@@ -87,7 +88,7 @@ export function useApi<T = any>( // eslint-disable-line @typescript-eslint/no-ex
   useEffect(() => {
     if (!opts.interval || !url) return;
     const tick = () => {
-      if (document.visibilityState === "visible") void load(true);
+      if (document.visibilityState === "visible") void load(true, true);
     };
     const t = setInterval(tick, opts.interval);
     document.addEventListener("visibilitychange", tick);

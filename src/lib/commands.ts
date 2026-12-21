@@ -25,7 +25,14 @@ export async function enqueueCommand(c: {
       ),
     )
     .limit(1);
-  if (dupe && c.command !== "print_job") return { row: dupe, duplicate: true };
+  // A queued fan_override with a different state/duration is a NEW request, not a duplicate.
+  const samePayload =
+    c.command !== "fan_override" ||
+    (() => {
+      const p = (dupe?.payload ?? {}) as Record<string, unknown>;
+      return p.state === c.payload?.state && p.seconds === c.payload?.seconds;
+    })();
+  if (dupe && c.command !== "print_job" && samePayload) return { row: dupe, duplicate: true };
   const [row] = await db
     .insert(deviceCommands)
     .values({
@@ -49,4 +56,6 @@ export const COMMAND_LABELS: Record<string, string> = {
   clear_stuck_jobs: "Clear stuck jobs",
   fetch_cups_queue: "Fetch CUPS queue",
   print_job: "Print job",
+  fan_override: "Temporary fan override",
+  fan_auto: "Return fan to automatic control",
 };

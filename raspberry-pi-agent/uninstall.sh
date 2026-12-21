@@ -1,51 +1,59 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# PrintBar Agent Uninstaller
-# Stops services, removes /opt/printbar, /etc/printbar, /etc/sudoers.d/printbar
-# Optionally preserves /var/lib/printbar (job history & DB)
+# PrintBar Pi uninstaller.
+#   sudo ./uninstall.sh [--purge] [--yes]
+# Default: stops and removes services, releases, polkit/logrotate/journald/chromium policy files and the
+# CLI. KEEPS /etc/printbar (device credential), /var/lib/printbar (SQLite incl. unsynced outbox events),
+# /var/backups/printbar and the CUPS queues. --purge also deletes data, config, logs and backups
+# (the device must then be PAIRED AGAIN with a new admin code). CUPS queues are never removed.
 # ==============================================================================
 set -euo pipefail
 
-RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; NC='\033[0m'
-pass() { echo -e "${GREEN}[OK]${NC} $1"; }
-warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/common.sh
+source "${SELF_DIR}/lib/common.sh"
 
-[[ $EUID -ne 0 ]] && { echo -e "${RED}Must run as root${NC}"; exit 1; }
+PURGE=0; YES=0
+for a in "$@"; do
+    case "$a" in
+        --purge) PURGE=1 ;;
+        -y|--yes) YES=1 ;;
+        -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
+        *) die "unknown option: $a" ;;
+    esac
+done
+require_root "$@"
 
-echo ""
-echo "============================================================"
-echo "   PrintBar Agent Uninstaller"
-echo "============================================================"
-echo ""
-read -rp "Remove ALL PrintBar files including job history? [y/N] " CONFIRM_ALL
-
-systemctl stop printbar-agent 2>/dev/null || true
-systemctl stop printbar-kiosk 2>/dev/null || true
-systemctl disable printbar-agent 2>/dev/null || true
-systemctl disable printbar-kiosk 2>/dev/null || true
-pass "Services stopped and disabled"
-
-rm -f /etc/systemd/system/printbar-agent.service
-rm -f /etc/systemd/system/printbar-kiosk.service
-systemctl daemon-reload
-pass "Systemd units removed"
-
-rm -rf /opt/printbar
-pass "Removed /opt/printbar"
-
-rm -rf /etc/printbar
-pass "Removed /etc/printbar (config)"
-
-rm -f /etc/sudoers.d/printbar
-pass "Removed sudoers rules"
-
-if [[ "${CONFIRM_ALL,,}" == "y" ]]; then
-    rm -rf /var/lib/printbar
-    rm -rf /var/log/printbar
-    pass "Removed /var/lib/printbar (job data) and /var/log/printbar"
-else
-    warn "Preserved /var/lib/printbar (job data). Delete manually if needed."
+if [[ ${PURGE} -eq 1 && ${YES} -eq 0 ]]; then
+    warn "--purge deletes the device credential, the job database (unsynced events are LOST) and backups."
+    read -r -p "Type PURGE to continue: " ans
+    [[ "${ans}" == "PURGE" ]] || die "aborted"
 fi
 
-pass "Uninstall complete."
+# The .path unit first: otherwise it would restart the kiosk right after we stop it.
+systemctl stop printbar-kiosk-maintenance.path 2>/dev/null || true
+systemctl disable printbar-kiosk-maintenance.path 2>/dev/null || true
+rm -f "${PB_SYSTEMD_DIR}/printbar-kiosk-maintenance.path"
+for u in printbar-kiosk printbar-agent; do
+    systemctl stop "${u}" 2>/dev/null || true
+    systemctl disable "${u}" 2>/dev/null || true
+    rm -f "${PB_SYSTEMD_DIR}/${u}.service"
+done
+systemctl daemon-reload
+pass "services stopped, disabled and removed"
 
+rm -f /etc/polkit-1/rules.d/50-printbar-cups.rules /etc/logrotate.d/printbar \
+      /etc/systemd/journald.conf.d/printbar.conf \
+      /etc/chromium/policies/managed/printbar.json /etc/chromium-browser/policies/managed/printbar.json \
+      /etc/sudoers.d/printbar /etc/sudoers.d/printbar-cups /usr/local/bin/printbar
+rm -rf "${PB_PREFIX}" /run/printbar /run/printbar-kiosk
+pass "program files removed (${PB_PREFIX})"
+
+if [[ ${PURGE} -eq 1 ]]; then
+    rm -rf "${PB_CONFIG_DIR}" "${PB_DATA_DIR}" "${PB_LOG_DIR}" "${PB_BACKUP_DIR}"
+    id "${PB_SERVICE_USER}" >/dev/null 2>&1 && userdel "${PB_SERVICE_USER}" 2>/dev/null || true
+    pass "purged config, data, logs, backups and service user"
+else
+    info "kept: ${PB_CONFIG_DIR}, ${PB_DATA_DIR}, ${PB_BACKUP_DIR} (use --purge to delete)"
+fi
+info "CUPS queues PRINTBAR_* were left in place: remove with 'sudo lpadmin -x NAME' if wanted."

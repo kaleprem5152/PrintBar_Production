@@ -1,9 +1,14 @@
-import { deleteStoredFiles } from "@/lib/server/files";
+import { errorResponse, uploadService } from "@/lib/server/upload-service";
 
 export const dynamic = "force-dynamic";
+export const runtime = "nodejs";
 
-export async function DELETE(_req: Request, ctx: { params: Promise<{ id: string }> }) {
+/** Deletes one of the caller's own uploads. Needs the draft token (x-upload-draft header). */
+export async function DELETE(req: Request, ctx: { params: Promise<{ id: string }> }) {
   const { id } = await ctx.params;
-  await deleteStoredFiles([id]);
-  return Response.json({ ok: true });
+  try {
+    return Response.json(await uploadService().remove({ id, draftToken: req.headers.get("x-upload-draft") }));
+  } catch (e) {
+    return errorResponse(e);
+  }
 }

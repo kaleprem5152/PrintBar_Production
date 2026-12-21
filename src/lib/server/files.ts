@@ -105,50 +105,8 @@ async function removeObjects(paths: string[]): Promise<void> {
   }
 }
 
-export async function storeFile(
-  id: string,
-  ext: string,
-  data: Buffer,
-  meta: FileMeta
-) {
-  if (!UUID.test(id) || !EXTENSIONS.includes(ext.toLowerCase())) {
-    throw new Error("Invalid document ID or extension.");
-  }
-
-  const extension = ext.toLowerCase();
-
-    const mimeTypes: Record<string, string> = {
-    pdf: "application/pdf",
-    doc: "application/msword",
-    docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    jpg: "image/jpeg",
-    jpeg: "image/jpeg",
-    png: "image/png",
-  };
-
-  await requestStorage(objectUrl(id, `.${extension}`), {
-    method: "POST",
-    headers: {
-      "Content-Type": mimeTypes[extension],
-      "x-upsert": "true",
-    },
-    body: new Uint8Array(data),
-  });
-
-  try {
-    await requestStorage(objectUrl(id, ".meta"), {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-upsert": "true",
-      },
-      body: JSON.stringify(meta),
-    });
-  } catch (error) {
-    await removeObjects([`${id}.${extension}`]).catch(() => {});
-    throw error;
-  }
-}
+// storeFile() (server-buffered upload) was removed: uploads now go browser -> Supabase directly,
+// see upload-core.ts / upload-storage.ts.
 
 export async function readMeta(id: string): Promise<FileMeta | null> {
   if (!UUID.test(id)) return null;
@@ -243,73 +201,38 @@ export async function deleteStoredFiles(
 }
 
 /**
- * Cloud storage does not use local filesystem sweeping.
- * Expired document cleanup must be handled by an order-aware
- * retention process, not by deleting files based only on age.
+ * Opportunistic, throttled cleanup pass (at most once a minute per process).
+ * The real guarantee is the Railway cron -> /api/internal/cleanup (see docs/CLEANUP.md);
+ * this never throws and never blocks the caller beyond one pass.
  */
+let lastSweepAt = 0;
 export async function sweepOldFiles(): Promise<{ swept: number }> {
-  return { swept: 0 };
+  if (Date.now() - lastSweepAt < 60_000) return { swept: 0 };
+  lastSweepAt = Date.now();
+  try {
+    const { createDefaultDeps, runCleanup } = await import("./cleanup");
+    const metrics = await runCleanup(await createDefaultDeps(), { skipOrphans: true });
+    return { swept: metrics.deleted };
+  } catch (error) {
+    console.error("[storage] sweepOldFiles failed:", (error as Error).message);
+    return { swept: 0 };
+  }
 }
 
+/**
+ * Policy-checked cleanup of one order. Only completed orders (immediately) and
+ * aged terminal-failed/cancelled/refunded orders are deleted; active, paid-unprinted,
+ * manual-review and uncertain-payment orders are left untouched (success: true, skipped).
+ * Deletion is verified by re-listing storage; failures are retried by the worker with backoff.
+ */
 export async function cleanupOrderFiles(
   orderId: string
-): Promise<{ success: boolean; error?: string }> {
-  const { db } = await import("@/db");
-  const { orders } = await import("@/db/schema");
-  const { eq } = await import("drizzle-orm");
-
+): Promise<{ success: boolean; error?: string; skipped?: string }> {
   try {
-    const [order] = await db
-      .select()
-      .from(orders)
-      .where(eq(orders.orderId, orderId));
-
-    if (!order) {
-      return { success: false, error: "Order not found." };
-    }
-
-    const docs = (order.docs as { id: string }[]) || [];
-    const ids = docs.map((doc) => doc.id).filter(Boolean);
-
-    if (ids.length > 0) {
-      const deleted = await deleteStoredFiles(ids);
-
-      if (!deleted) {
-        await db
-          .update(orders)
-          .set({
-            cleanupStatus: "CLEANUP_FAILED",
-            cleanupError: "Supabase Storage deletion could not be verified.",
-            updatedAt: new Date(),
-          })
-          .where(eq(orders.orderId, orderId));
-
-        return {
-          success: false,
-          error: "Document deletion could not be verified.",
-        };
-      }
-    }
-
-    await db
-      .update(orders)
-      .set({
-        filesDeleted: true,
-        filesDeletedAt: new Date(),
-        cleanupStatus: "CLEANED",
-        cleanupError: null,
-        updatedAt: new Date(),
-      })
-      .where(eq(orders.orderId, orderId));
-
-    await syncOrderToPrintJob(orderId);
-
-    return { success: true };
+    const { createDefaultDeps, cleanupSingleOrder } = await import("./cleanup");
+    return await cleanupSingleOrder(orderId, await createDefaultDeps());
   } catch (error) {
-    return {
-      success: false,
-      error: (error as Error).message,
-    };
+    return { success: false, error: (error as Error).message };
   }
 }
 

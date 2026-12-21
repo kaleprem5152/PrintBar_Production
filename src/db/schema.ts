@@ -71,7 +71,7 @@ export const auditLogs = pgTable(
     ip: text("ip"),
     createdAt: created(),
   },
-  (t) => [index("audit_created_idx").on(t.createdAt), index("audit_action_idx").on(t.action)],
+  (t) => [index("audit_created_idx").on(t.createdAt), index("audit_action_idx").on(t.action), index("audit_login_ip_idx").on(t.action, t.ip, t.createdAt)],
 );
 
 export const settings = pgTable("settings", {
@@ -287,7 +287,7 @@ export const payments = pgTable(
   "payments",
   {
     id: serial("id").primaryKey(),
-    jobId: text("job_id").notNull(),
+    jobId: text("job_id").notNull().references(() => printJobs.id),
     orderId: text("order_id").notNull().unique(),
     transactionId: text("transaction_id"),
     amountPaise: integer("amount_paise").notNull(),
@@ -309,8 +309,8 @@ export const refunds = pgTable(
   {
     id: serial("id").primaryKey(),
     refundRef: text("refund_ref").notNull().unique(),
-    paymentId: integer("payment_id").notNull(),
-    jobId: text("job_id").notNull(),
+    paymentId: integer("payment_id").notNull().references(() => payments.id),
+    jobId: text("job_id").notNull().references(() => printJobs.id),
     amountPaise: integer("amount_paise").notNull(),
     type: text("type").notNull(), // full | partial
     reason: text("reason").notNull(),
@@ -534,6 +534,11 @@ export const orders = pgTable(
     cleanupStatus:     text("cleanup_status").notNull().default("PENDING"),
     cleanupAttempts:   integer("cleanup_attempts").notNull().default(0),
     cleanupError:      text("cleanup_error"),
+    // Cleanup worker scheduling/lease (were only in drizzle/manual/cleanup-001-worker-columns.sql).
+    cleanupNextAt:     timestamp("cleanup_next_at"),
+    cleanupClaimedUntil: timestamp("cleanup_claimed_until"),
+    // Optional: gateway-side order id when it differs from order_id (lane B / payments). Additive, nullable.
+    gatewayOrderId:    text("gateway_order_id"),
     lastReconciledAt:  timestamp("last_reconciled_at"),
     reconciliationNotes: text("reconciliation_notes"),
     createdAt:         timestamp("created_at").notNull().defaultNow(),
@@ -557,6 +562,10 @@ export const orders = pgTable(
     index("orders_cf_order_idx").on(t.cashfreeOrderId),
     index("orders_device_idx").on(t.deviceId),
     index("orders_expires_idx").on(t.expiresAt),
+    // Mirrors drizzle/manual/payments-001-active-pin-unique.sql (hand-applied; never via drizzle-kit push).
+    uniqueIndex("orders_active_pin_uidx")
+      .on(t.pin)
+      .where(sql`${t.pin} is not null and ${t.status} in ('paid','pin_accepted','queued','claimed','processing','printing','fallback_pending','fallback_printing','failed')`),
   ]
 );
 
@@ -583,6 +592,9 @@ export const paymentTransactions = pgTable(
   (t) => [
     index("pt_order_idx").on(t.orderId),
     index("pt_cf_order_idx").on(t.cashfreeOrderId),
+    // One gateway payment id maps to exactly one transaction row (webhook replay / double-settle guard).
+    // 0000 created an equivalent unique index under another name (payment_transactions_cf_payment_idx).
+    uniqueIndex("pt_cf_payment_uidx").on(t.cashfreePaymentId).where(sql`${t.cashfreePaymentId} is not null`),
   ]
 );
 
@@ -590,7 +602,7 @@ export const refundTransactions = pgTable(
   "refund_transactions",
   {
     id:                   serial("id").primaryKey(),
-    orderId:              text("order_id").notNull(),
+    orderId:              text("order_id").notNull().references(() => orders.orderId),
     paymentTransactionId: integer("payment_transaction_id"),
     cashfreePaymentId:    text("cashfree_payment_id").notNull(),
     cashfreeRefundId:     text("cashfree_refund_id").notNull().unique(),
@@ -611,6 +623,11 @@ export const refundTransactions = pgTable(
     index("rt_order_idx").on(t.orderId),
     index("rt_cf_refund_idx").on(t.cashfreeRefundId),
     index("rt_status_idx").on(t.status),
+    // At most one in-flight refund per order (double-refund guard). Statuses per src/lib/server/refunds.ts
+    // (lane B must confirm this list matches every non-terminal status it writes).
+    uniqueIndex("rt_one_active_per_order_uidx")
+      .on(t.orderId)
+      .where(sql`${t.status} in ('REFUND_REQUESTED','REFUND_PROCESSING','REFUND_REQUIRES_REVIEW')`),
   ]
 );
 
@@ -619,7 +636,7 @@ export const devicePrintJobs = pgTable(
   {
     id:             serial("id").primaryKey(),
     attemptId:      text("attempt_id").notNull(),
-    orderId:        text("order_id").notNull(),
+    orderId:        text("order_id").notNull().references(() => orders.orderId),
     attemptNo:      integer("attempt_no").notNull().default(1),
     docId:          text("doc_id"),
     jobRef:         text("job_ref").notNull(),
@@ -675,6 +692,9 @@ export const devices = pgTable(
     name:            text("name").notNull(),
     location:        text("location").notNull(),
     secretHash:      text("secret_hash").notNull(),
+    secretSalt:      text("secret_salt"), // kiosk-001: per-device credential salt (null = unpaired)
+    pairedAt:        tstz("paired_at"),
+    revokedAt:       tstz("revoked_at"),
     isActive:        boolean("is_active").notNull().default(true),
     lastHeartbeat:   timestamp("last_heartbeat"),
     kyoceraReady:    boolean("kyocera_ready").default(true),
@@ -683,6 +703,8 @@ export const devices = pgTable(
     canonPaper:      integer("canon_paper").notNull().default(250),
     paperReady:      boolean("paper_ready").notNull().default(true),
     maintenanceMode: boolean("maintenance_mode").notNull().default(false),
+    // Latest printer thermal/health report from the heartbeat (free-form jsonb; additive, nullable).
+    thermal:         jsonb("thermal"),
     createdAt:       timestamp("created_at").notNull().defaultNow(),
     updatedAt:       timestamp("updated_at").notNull().defaultNow(),
   }
@@ -737,11 +759,56 @@ export const deviceNonces = pgTable(
   ]
 );
 
+// kiosk-001 (drizzle/manual/kiosk-001-device-identity.sql)
+export const devicePairingCodes = pgTable(
+  "device_pairing_codes",
+  {
+    id:             serial("id").primaryKey(),
+    codeHash:       text("code_hash").notNull(),
+    deviceId:       text("device_id").notNull(),
+    deviceName:     text("device_name"),
+    deviceLocation: text("device_location"),
+    createdBy:      text("created_by"),
+    createdAt:      tstz("created_at").defaultNow().notNull(),
+    expiresAt:      tstz("expires_at").notNull(),
+    usedAt:         tstz("used_at"),
+    usedIp:         text("used_ip"),
+  },
+  (t) => [uniqueIndex("device_pairing_codes_hash_uidx").on(t.codeHash), index("device_pairing_codes_device_idx").on(t.deviceId)],
+);
+
+export const kioskEnterTokens = pgTable(
+  "kiosk_enter_tokens",
+  {
+    tokenHash: text("token_hash").primaryKey(),
+    deviceId:  text("device_id").notNull(),
+    createdAt: tstz("created_at").defaultNow().notNull(),
+    expiresAt: tstz("expires_at").notNull(),
+    usedAt:    tstz("used_at"),
+  },
+  (t) => [index("kiosk_enter_tokens_device_idx").on(t.deviceId)],
+);
+
+export const kioskSessions = pgTable(
+  "kiosk_sessions",
+  {
+    id:                serial("id").primaryKey(),
+    sessionHash:       text("session_hash").notNull(),
+    deviceId:          text("device_id").notNull(),
+    createdAt:         tstz("created_at").defaultNow().notNull(),
+    lastSeenAt:        tstz("last_seen_at").defaultNow().notNull(),
+    expiresAt:         tstz("expires_at").notNull(),
+    absoluteExpiresAt: tstz("absolute_expires_at").notNull(),
+    revokedAt:         tstz("revoked_at"),
+  },
+  (t) => [uniqueIndex("kiosk_sessions_hash_uidx").on(t.sessionHash), index("kiosk_sessions_device_idx").on(t.deviceId)],
+);
+
 export const deviceEvents = pgTable(
   "device_events",
   {
     eventId: text("event_id").primaryKey(),
-    orderId: text("order_id").notNull(),
+    orderId: text("order_id").notNull().references(() => orders.orderId),
     deviceId: text("device_id").notNull(),
     action: text("action").notNull(),
     payload: jsonb("payload").$type<Record<string, unknown>>().default(sql`'{}'::jsonb`),
@@ -753,7 +820,42 @@ export const deviceEvents = pgTable(
   ]
 );
 
+/* ════════════════════════════════════════════════════════════════════════════
+   Direct-upload tracking (mirror of drizzle/manual/upload-001-uploads.sql)
+   One row per authorised upload. status: uploading | ready | rejected.
+   Unfinalised rows past expires_at are orphans for the cleanup worker.
+   ════════════════════════════════════════════════════════════════════════════ */
+export const uploads = pgTable(
+  "uploads",
+  {
+    id:           text("id").primaryKey(),
+    draftHash:    text("draft_hash").notNull(),
+    ext:          text("ext").notNull(),
+    name:         text("name").notNull(),
+    declaredSize: integer("declared_size").notNull(),
+    declaredType: text("declared_type"),
+    status:       text("status").notNull().default("uploading"),
+    rejectReason: text("reject_reason"),
+    size:         integer("size"),
+    pages:        integer("pages"),
+    estimated:    boolean("estimated"),
+    kind:         text("kind"),
+    orderId:      text("order_id").references(() => orders.orderId),
+    // sha256 of the (proxy-derived) client address; lets the server cap live uploads per client, not just per draft token.
+    clientHash:   text("client_hash"),
+    expiresAt:    tstz("expires_at").notNull(),
+    finalizedAt:  tstz("finalized_at"),
+    createdAt:    created(),
+  },
+  (t) => [
+    index("uploads_draft_idx").on(t.draftHash),
+    index("uploads_status_expiry_idx").on(t.status, t.expiresAt),
+    index("uploads_client_idx").on(t.clientHash, t.status),
+  ]
+);
+
 /* Type helpers */
+export type UploadRecord           = typeof uploads.$inferSelect;
 export type OrderRow               = typeof orders.$inferSelect;
 export type OrderInsert            = typeof orders.$inferInsert;
 export type DeviceRow              = typeof devices.$inferSelect;

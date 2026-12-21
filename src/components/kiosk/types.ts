@@ -25,7 +25,12 @@ export type ErrorKind =
   | "paper_out"
   | "paper_jam"
   | "network"
-  | "print_failed";
+  | "print_failed"
+  | "needs_staff"
+  | "printer_error"
+  | "order_not_found";
+
+// KIOSK_STAFF_STATUSES (statuses that need a person) lives in ./state so tests can import it.
 
 export const SAMPLE_ORDER: KOrder = {
   orderId: "PB-2026-00142",

@@ -1,4 +1,4 @@
-import Printers from "@/components/pages/printers";
+import Printers from "@/components/admin/pages/printers";
 
 export const metadata = { title: "Printers" };
 export default function Page() {

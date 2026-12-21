@@ -1,29 +1,44 @@
+# Rendered by install.sh (placeholders @...@). Do not edit /etc/systemd/system copy by hand:
+# `sudo printbar repair` re-renders it.
 [Unit]
-Description=PrintBar Hardware & CUPS Daemon (PB-K01)
+Description=PrintBar Pi agent (printing, heartbeat, durable outbox)
 After=network-online.target cups.service
 Wants=network-online.target cups.service
-Requires=cups.service
+StartLimitIntervalSec=600
+StartLimitBurst=20
 
 [Service]
-Type=simple
-User=printbar
-Group=printbar
-WorkingDirectory=/opt/printbar/agent
+# Type=notify: the agent sends READY=1 after init and WATCHDOG=1 from its main loop.
+Type=notify
+NotifyAccess=main
+User=@SERVICE_USER@
+Group=@SERVICE_USER@
+WorkingDirectory=@AGENT_DIR@
+# Read by systemd as root, so the secrets file can stay 0600 root:root.
 EnvironmentFile=/etc/printbar/printbar.env
 Environment=PYTHONUNBUFFERED=1
-Environment=PYTHONPATH=/opt/printbar/agent
-ExecStart=/opt/printbar/venv/bin/python -u /opt/printbar/agent/agent.py
-Restart=on-failure
+Environment=PYTHONPATH=@AGENT_DIR@
+ExecStart=@AGENT_DIR@/venv/bin/python -u @AGENT_DIR@/agent.py
+Restart=always
 RestartSec=10
-StartLimitIntervalSec=120
-StartLimitBurst=5
+# Fires if the main loop stops petting the watchdog (hung HTTP call, deadlock). Print jobs run on
+# their own thread and do not block it. Must stay well above the longest single HTTP/CUPS call.
+WatchdogSec=180
+TimeoutStartSec=300
+# SIGTERM: stop claiming, let the active print finish (SHUTDOWN_JOB_WAIT_SECONDS=600), flush outbox.
+TimeoutStopSec=660
+KillSignal=SIGTERM
+# /run/printbar is tmpfs: customer documents are downloaded there and vanish on stop/reboot.
+RuntimeDirectory=printbar
+RuntimeDirectoryMode=0700
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=printbar-agent
 NoNewPrivileges=yes
 ProtectSystem=strict
-ReadWritePaths=/var/lib/printbar
+ProtectHome=yes
 PrivateTmp=yes
+ReadWritePaths=@DATA_DIR@ @LOG_DIR@
 
 [Install]
 WantedBy=multi-user.target

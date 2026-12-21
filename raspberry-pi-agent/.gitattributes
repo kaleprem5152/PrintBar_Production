@@ -1,0 +1,9 @@
+# Pi scripts and units must be LF even when checked out on Windows.
+*.sh text eol=lf
+*.service text eol=lf
+*.py text eol=lf
+*.rules text eol=lf
+*.logrotate text eol=lf
+bin/printbar text eol=lf
+VERSION text eol=lf
+release/out/* binary

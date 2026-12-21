@@ -15,6 +15,11 @@ const FAIL_TEXT: Record<string, string> = {
   error: "The printer reported an error.",
 };
 
+/** The order is with the printer (claimed by the kiosk agent, printing, or falling back). */
+const PRINTING_STATUSES: string[] = ["queued", "processing", "printing", "fallback_pending", "fallback_printing"];
+/** Nothing can happen to the order after these, so polling stops. */
+const FINAL_STATUSES: string[] = ["completed", "refunded", "cancelled"];
+
 export function OrderView({ orderId, token, isNew, embed }: { orderId: string; token: string; isNew: boolean; embed: boolean }) {
   const [o, setO] = useState<O | null>(null);
   const [err, setErr] = useState("");
@@ -34,7 +39,14 @@ export function OrderView({ orderId, token, isNew, embed }: { orderId: string; t
         setO(j);
         setErr("");
         lastStatus.current = j.status;
-        if (j.status !== "completed") timer = setTimeout(tick, j.status === "printing" ? 900 : 1800);
+        // Stop only on states nothing can move on from. requires_manual_review can still
+        // become completed (CUPS reconciliation), so keep polling it, just more slowly.
+        if (!FINAL_STATUSES.includes(j.status)) {
+          timer = setTimeout(
+            tick,
+            PRINTING_STATUSES.includes(j.status) ? 900 : j.status === "requires_manual_review" || j.status === "refund_pending" ? 8000 : 1800
+          );
+        }
       } catch {
         if (!alive) return;
         setErr("We couldn't load this order. Check your link or connection.");
@@ -226,8 +238,14 @@ function Heading({ o, expired }: { o: O; expired: boolean }) {
     printing: { badge: "Printing", title: <>Printing <span className="font-display italic font-normal">now.</span></>, tone: "signal" },
     failed: { badge: "Printing paused", title: <>Printing was <span className="font-display italic font-normal">interrupted.</span></>, tone: "warn" },
     completed: { badge: "Completed", title: <>Your prints are <span className="font-display italic font-normal">ready.</span></>, tone: "ok" },
+    requires_manual_review: { badge: "Being checked", title: <>We&apos;re checking your <span className="font-display italic font-normal">print.</span></>, tone: "warn" },
+    refund_pending: { badge: "Refund in progress", title: <>Your refund is <span className="font-display italic font-normal">on its way.</span></>, tone: "warn" },
+    refunded: { badge: "Refunded", title: <>This order was <span className="font-display italic font-normal">refunded.</span></>, tone: "warn" },
+    cancelled: { badge: "Cancelled", title: <>This order was <span className="font-display italic font-normal">cancelled.</span></>, tone: "warn" },
+    pending_payment: { badge: "Awaiting payment", title: <>Waiting for your <span className="font-display italic font-normal">payment.</span></>, tone: "signal" },
+    payment_failed: { badge: "Payment not completed", title: <>Your payment didn&apos;t <span className="font-display italic font-normal">go through.</span></>, tone: "warn" },
   };
-  const m = map[o.status] ?? map.paid;
+  const m = map[o.status] ?? (PRINTING_STATUSES.includes(o.status) ? map.printing : map.paid);
   const cls = expired ? "bg-red-50 text-bad" : m.tone === "ok" ? "bg-ok-soft text-ok" : m.tone === "signal" ? "bg-signal-soft text-signal" : "bg-amber-100 text-warn";
   return (
     <div>
@@ -252,8 +270,10 @@ const STAGES = ["Payment completed", "Waiting for kiosk", "PIN accepted", "Print
 
 function Tracker({ o }: { o: O }) {
   // index of the first stage that is not done yet
-  const doneCount = { paid: 1, pin_accepted: 3, printing: 3, failed: 3, completed: 5 }[o.status as "paid"] ?? 1;
-  const showProgress = ["printing", "failed", "completed"].includes(o.status);
+  const doneCount =
+    ({ paid: 1, pin_accepted: 3, failed: 3, requires_manual_review: 3, refund_pending: 3, completed: 5 } as Record<string, number>)[o.status] ??
+    (PRINTING_STATUSES.includes(o.status) ? 3 : 1);
+  const showProgress = [...PRINTING_STATUSES, "failed", "completed", "requires_manual_review", "refund_pending"].includes(o.status);
   const subs: Record<number, string> = {
     1: "Waiting at any PrintBar kiosk for your PIN",
     3: o.status === "pin_accepted" ? "Waiting for you to start printing on the kiosk" : "",
@@ -273,7 +293,7 @@ function Tracker({ o }: { o: O }) {
         {STAGES.map((s, i) => {
           const done = i < doneCount;
           const current = i === doneCount && o.status !== "completed";
-          const failed = current && o.status === "failed";
+          const failed = current && (o.status === "failed" || o.status === "requires_manual_review" || o.status === "refund_pending");
           return (
             <li key={s} className="relative flex gap-4 pb-6 last:pb-0">
               {i < STAGES.length - 1 && <span className={`absolute left-[13px] top-7 h-[calc(100%-1.75rem)] w-0.5 ${done ? "bg-ok" : "bg-line"}`} />}
@@ -310,7 +330,10 @@ function Progress({ o }: { o: O }) {
         <span className="truncate">{o.currentDocument ?? o.docs[0]?.name}</span>
       </div>
       <div className="mt-3 h-2.5 overflow-hidden rounded-full bg-line" role="progressbar" aria-valuenow={o.progress} aria-valuemin={0} aria-valuemax={100}>
-        <div className={`h-full rounded-full transition-[width] duration-700 ease-linear ${o.status === "failed" ? "bg-warn" : done ? "bg-ok" : "bg-signal"}`} style={{ width: `${o.progress}%` }} />
+        <div
+          className={`h-full rounded-full transition-[width] duration-700 ease-linear ${o.status === "failed" || o.status === "requires_manual_review" ? "bg-warn" : done ? "bg-ok" : "bg-signal"}`}
+          style={{ width: `${Math.min(100, Math.max(0, o.progress))}%` }}
+        />
       </div>
       <div className="mt-3 flex items-baseline justify-between">
         <p className="text-[15px] font-semibold tabular-nums">
@@ -322,6 +345,12 @@ function Progress({ o }: { o: O }) {
       {o.status === "failed" && (
         <p className="mt-3 rounded-xl bg-amber-50 p-3 text-[13.5px] text-ink/80" role="status">
           {FAIL_TEXT[o.failureReason ?? "error"] ?? FAIL_TEXT.error} Your job is saved and will resume from page {o.pagesPrinted + 1} when the kiosk is ready.
+        </p>
+      )}
+      {o.status === "requires_manual_review" && (
+        <p className="mt-3 rounded-xl bg-amber-50 p-3 text-[13.5px] text-ink/80" role="status">
+          The kiosk couldn&apos;t confirm that your print finished, so staff are checking it. Please don&apos;t print it again. Your payment is
+          safe, and this page updates by itself.
         </p>
       )}
     </div>

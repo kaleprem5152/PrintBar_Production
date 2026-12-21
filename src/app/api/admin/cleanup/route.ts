@@ -1,20 +1,33 @@
 import "server-only";
-import { getAuthenticatedAdmin } from "@/lib/server/admin-auth";
-import { sweepOldFiles } from "@/lib/server/files";
+import { authorizeAdmin } from "@/lib/server/admin-auth";
+import { createDefaultDeps, getCleanupSummary, runCleanup } from "@/lib/server/cleanup";
 
 export const dynamic = "force-dynamic";
 
-export async function POST() {
-  const admin = await getAuthenticatedAdmin();
-  if (!admin) {
-    return Response.json({ error: "Unauthorized" }, { status: 401 });
-  }
-
+/** Real cleanup counts for the admin screen (no side effects). */
+export async function GET() {
+  const authz = await authorizeAdmin("settings.manage");
+  if (!authz.ok) return authz.res;
   try {
-    const outcome = await sweepOldFiles();
-    return Response.json({ ok: true, sweptFilesCount: outcome.swept });
+    return Response.json({ ok: true, summary: await getCleanupSummary() });
   } catch (err) {
     return Response.json({ error: (err as Error).message }, { status: 500 });
   }
 }
 
+/** Manual run. Orphans are dry-run here; use ?deleteOrphans=1 to delete clearly-orphaned objects. */
+export async function POST(req: Request) {
+  const authz = await authorizeAdmin("settings.manage");
+  if (!authz.ok) return authz.res;
+  try {
+    const deleteOrphans = new URL(req.url).searchParams.get("deleteOrphans") === "1";
+    const metrics = await runCleanup(await createDefaultDeps(), { deleteOrphans });
+    return Response.json({
+      ok: true,
+      sweptFilesCount: metrics.deleted,
+      metrics,
+    });
+  } catch (err) {
+    return Response.json({ error: (err as Error).message }, { status: 500 });
+  }
+}

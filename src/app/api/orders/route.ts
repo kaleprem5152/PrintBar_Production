@@ -2,21 +2,25 @@
  * POST /api/orders
  *
  * Creates a new print order from uploaded documents.
- * Pricing is strictly calculated server-side from server-stored metadata — never from client input.
+ * Pricing is strictly calculated server-side from server-stored metadata and the ACTIVE pricing_versions
+ * row (src/lib/server/active-pricing.ts readChargePricing) — never from client input.
+ * The legacy pricing_config table is no longer read for charging (kept in the schema for backward compatibility).
  */
 import "server-only";
 import { randomBytes } from "crypto";
-import { desc } from "drizzle-orm";
-import { db } from "@/db";
-import { pricingConfig, type OrderDoc } from "@/db/schema";
-import { HARDWARE, PRICING } from "@/lib/config";
-import { calculatePrintQuote, type PagesPerSheet } from "@/lib/pricing";
+import type { OrderDoc } from "@/db/schema";
+import { HARDWARE } from "@/lib/config";
+import { calculatePrintQuote, limitErrors, type PagesPerSheet } from "@/lib/pricing";
+import { readChargePricing } from "@/lib/server/active-pricing";
 import { createOrderRecord, logAuditEvent } from "@/lib/server/orders";
 import { readMeta, type FileMeta } from "@/lib/server/files";
+import { hashToken } from "@/lib/server/upload-core";
+import { attachUploadsToOrder, draftOwnsDocs } from "@/lib/server/upload-store";
 
 export const dynamic = "force-dynamic";
 
 type Body = {
+  draftToken?:    string;
   docs?:          { id: string; name: string; size: number; pages: number; range?: string | null; estimated?: boolean; kind?: string }[];
   copies?:        number;
   colorMode?:     string;
@@ -60,6 +64,15 @@ export async function POST(req: Request) {
     return Response.json({ error: "Orientation not supported." }, { status: 400 });
   }
 
+  // Every document must belong to the caller's upload session (draft token), so one
+  // customer can never order another customer's file even if its id leaks.
+  if (typeof b.draftToken !== "string" || !/^[0-9a-f]{64}$/.test(b.draftToken)) {
+    return Response.json({ error: "Your upload session expired. Please upload your documents again." }, { status: 409 });
+  }
+  if (!(await draftOwnsDocs(hashToken(b.draftToken), b.docs.map((d) => d.id)))) {
+    return Response.json({ error: "These documents are not available. Please upload them again." }, { status: 409 });
+  }
+
   // Page counts come from the server's own upload record — never trust client metadata
   const metas: FileMeta[] = [];
   for (const d of b.docs) {
@@ -73,48 +86,32 @@ export async function POST(req: Request) {
     metas.push(meta);
   }
 
-  // Fetch current active pricing configuration from DB (with fallback to PRICING defaults)
-  let bwRate: number = PRICING.bw;
-  let colorRate: number = PRICING.color;
-  let billingBasis: "per_sheet" | "per_side" = "per_sheet";
-  let minOrderAmount: number = 2;
-
+  // SINGLE SOURCE OF TRUTH: the active pricing_versions row (what the admin publishes and
+  // /api/public/pricing serves). Read-only here; defaults (Rs2 B&W / Rs8 colour) only when no row exists.
+  // If the database cannot be read we refuse to price (503) instead of silently charging a guess.
+  let pricing: Awaited<ReturnType<typeof readChargePricing>>;
   try {
-    const [latestCfg] = await db
-      .select()
-      .from(pricingConfig)
-      .orderBy(desc(pricingConfig.createdAt))
-      .limit(1);
-
-    if (latestCfg) {
-      bwRate = latestCfg.bwPerPage;
-      colorRate = latestCfg.colorPerPage;
-      billingBasis = (latestCfg.billingBasis as "per_sheet" | "per_side") ?? "per_sheet";
-      minOrderAmount = latestCfg.minOrderAmount;
-    }
-  } catch {
-    // Continue with default pricing
+    pricing = await readChargePricing();
+  } catch (err) {
+    console.error("[orders] could not read active pricing:", (err as Error).message);
+    return Response.json({ error: "Pricing is temporarily unavailable. Please try again in a moment." }, { status: 503 });
   }
 
   const quote = calculatePrintQuote(
     b.docs.map((d, i) => ({ name: metas[i].name, pages: metas[i].pages, range: d.range ?? null })),
-    {
-      copies,
-      colorMode,
-      sides,
-      pagesPerSheet,
-      config: {
-        bwPerPage: bwRate,
-        colorPerPage: colorRate,
-        billingBasis,
-        minOrderAmount,
-      },
-    }
+    { copies, colorMode, sides, pagesPerSheet, config: { pricing, billingBasis: "per_sheet" } }
   );
 
   if (quote.error || quote.pagesPerCopy < 1) {
     return Response.json({ error: quote.error ?? "Select at least one page." }, { status: 400 });
   }
+
+  // Limits published with the price card (max copies / pages, offered sheet layouts and sides).
+  const limits = limitErrors(pricing, { pagesPerCopy: quote.pagesPerCopy, copies, sided: sides, pagesPerSheet: quote.pagesPerSheet });
+  if (limits.length) {
+    return Response.json({ error: limits[0] }, { status: 400 });
+  }
+  const hasEstimatedPages = metas.some((m) => m.estimated);
 
   const docs: OrderDoc[] = b.docs.map((d, i) => ({
     id:        d.id,
@@ -143,12 +140,15 @@ export async function POST(req: Request) {
     billingBasis:    quote.billingBasis,
     amount:          quote.amount,
     amountPaise:     quote.totalPaise,
-    rateApplied:     quote.rate,
+    // Integer rupees per billed sheet (column is integer; refunds.ts prorates from it). The exact paise
+    // rate and price-card version are in pricingSnapshot / amountPaise (amountPaise is what Cashfree charges).
+    rateApplied:     Math.max(1, Math.round(quote.ratePaise / 100)),
     pagesToPrint:    quote.totalLogicalPages,
     pricingSnapshot: quote.pricingSnapshot,
   });
 
   const orderId = row.orderId;
+  await attachUploadsToOrder(orderId, b.docs.map((d) => d.id));
 
   await logAuditEvent({
     eventType: "order_created",
@@ -169,6 +169,8 @@ export async function POST(req: Request) {
     amount: quote.amount,
     physicalSheets: quote.physicalSheets,
     pagesPerSheet: quote.pagesPerSheet,
+    // true when a .doc/.docx page count is an estimate (see docs/PRODUCTION_READINESS.md "Page counts").
+    hasEstimatedPages,
     quote,
   });
 }

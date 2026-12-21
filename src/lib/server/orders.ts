@@ -1,9 +1,31 @@
 import "server-only";
-import { createHmac, randomBytes } from "crypto";
-import { and, desc, eq, gt, inArray, or } from "drizzle-orm";
+import { createHash, createHmac, randomBytes } from "crypto";
+import { and, desc, eq, gt, inArray, lt, notInArray, or, sql } from "drizzle-orm";
 import { db } from "@/db";
-import { auditEvents, devices, orders, payments, printJobs, type OrderDoc } from "@/db/schema";
+import { auditEvents, devicePrintJobs, devices, orders, payments, paymentTransactions, printJobs, type OrderDoc } from "@/db/schema";
 import { PIN_TTL_HOURS } from "@/lib/config";
+import { canMarkPaid, isProduction, PAYABLE_STATUSES } from "@/lib/server/security";
+import { isActivePinUniqueViolation } from "@/lib/server/payments-core";
+import {
+  ACTIVE_PIN_STATUSES,
+  ALLOWED_TRANSITIONS,
+  customerRefFor,
+  DEFAULT_SWEEP_POLICY,
+  isValidTransition,
+  mirrorJobStatus,
+  mirrorPaymentStatus,
+  PIN_RELEASE_STATUSES,
+  runSweep,
+  runTransition,
+  settlementAudit,
+  type OrderSnapshot,
+  type SweepPolicy,
+  type SweepStore,
+  type TransitionRequest,
+  type TransitionResult,
+} from "@/lib/server/order-state";
+
+export { ALLOWED_TRANSITIONS, isValidTransition };
 
 export type OrderRow = typeof orders.$inferSelect;
 
@@ -11,7 +33,9 @@ export type OrderRow = typeof orders.$inferSelect;
 
 /** Computes a keyed HMAC-SHA256 hash for secure PIN comparison & storage */
 export function hashPin(pin: string): string {
-  const salt = process.env.PIN_SALT || process.env.CASHFREE_CLIENT_SECRET || "printbar-pin-salt-production-2026";
+  // Production must set PIN_SALT: a salt that lives in source code protects nothing.
+  const salt = process.env.PIN_SALT || (isProduction() ? "" : "printbar-dev-pin-salt");
+  if (!salt) throw new Error("PIN_SALT must be set in production");
   return createHmac("sha256", salt).update(pin.trim()).digest("hex");
 }
 
@@ -48,31 +72,24 @@ export async function syncOrderToPrintJob(orderOrId: string | OrderRow): Promise
     const fileName = docs[0]?.name || "Document.pdf";
     const amountPaise = o.amountPaise ?? Math.round(o.amount * 100);
 
-    let pjStatus = "created";
-    if (o.status === "completed") pjStatus = "completed";
-    else if (o.status === "failed") pjStatus = "failed";
-    else if (o.status === "cancelled") pjStatus = "cancelled";
-    else if (o.status === "printing" || o.status === "fallback_printing") pjStatus = "printing";
-    else if (o.status === "claimed" || o.status === "processing") pjStatus = "claimed";
-    else if (["paid", "pin_accepted", "queued"].includes(o.status)) pjStatus = "queued";
-    else if (o.status === "payment_failed") pjStatus = "failed";
-
-    let payStatus = "pending";
-    if (["paid", "pin_accepted", "queued", "claimed", "processing", "printing", "completed"].includes(o.status)) {
-      payStatus = "success";
-    } else if (o.status === "payment_failed") {
-      payStatus = "failed";
-    } else if (o.status === "refunded") {
-      payStatus = "refunded";
-    }
+    // The mirror is a PROJECTION of the orders ledger (see order-state.ts): admin cancel/refund now
+    // write the ledger first, so the projection of a cancelled/refunded order is itself cancelled/refunded.
+    const pjStatus = mirrorJobStatus(o.status);
+    const payStatus = mirrorPaymentStatus(o);
+    const jobErrorCode = o.status === "cancelled" ? "cancelled" : o.status === "requires_manual_review" ? "manual_review" : o.failureReason || null;
 
     const printerId = o.printerUsed || (o.colorMode === "color" ? "canon_gx6170" : "kyocera_pa3500x");
+    // Never copy the order token (a bearer secret that reveals the PIN) into admin-visible tables.
+    const customerRef = customerRefFor(o.token, o.orderId, (v) => createHash("sha256").update(v).digest("hex"));
+    // Kiosk comes from the device that holds the order; unassigned orders have none yet (never a hard-coded kiosk).
+    const kioskId = o.deviceId ?? null;
 
+    const REFUND_FAMILY = sql`('cancelled','refund_pending','refunded')`;
     await db
       .insert(printJobs)
       .values({
         id: o.orderId,
-        customerRef: o.token || o.orderId,
+        customerRef,
         fileName,
         pages: o.pagesToPrint || 1,
         colorMode: o.colorMode || "bw",
@@ -82,10 +99,10 @@ export async function syncOrderToPrintJob(orderOrId: string | OrderRow): Promise
         amountPaise,
         paymentStatus: payStatus,
         status: pjStatus,
-        kioskId: "PB-K01",
+        kioskId,
         printerId,
         pagesPrinted: o.pagesPrinted || 0,
-        errorCode: o.failureReason || null,
+        errorCode: jobErrorCode,
         errorMessage: o.failureReason || null,
         retryCount: 0,
         documentDeletedAt: o.filesDeletedAt || null,
@@ -94,8 +111,11 @@ export async function syncOrderToPrintJob(orderOrId: string | OrderRow): Promise
       })
       .onConflictDoUpdate({
         target: printJobs.id,
+        // A stale sync must never walk an admin-set cancelled / refund_pending / refunded job back
+        // to a live status (the cancelled job would regain its queue slot).
+        setWhere: sql`not (${printJobs.status} in ${REFUND_FAMILY} and ${pjStatus} not in ${REFUND_FAMILY})`,
         set: {
-          customerRef: o.token || o.orderId,
+          customerRef,
           fileName,
           pages: o.pagesToPrint || 1,
           colorMode: o.colorMode || "bw",
@@ -103,12 +123,13 @@ export async function syncOrderToPrintJob(orderOrId: string | OrderRow): Promise
           pagesPerSheet: o.pagesPerSheet ?? 1,
           copies: o.copies ?? 1,
           amountPaise,
-          paymentStatus: payStatus,
+          // keep refund bookkeeping written by the admin refund helper
+          paymentStatus: sql`case when ${printJobs.paymentStatus} in ('refunded','partially_refunded') then ${printJobs.paymentStatus} else ${payStatus} end`,
           status: pjStatus,
-          kioskId: "PB-K01",
+          kioskId: kioskId ?? sql`${printJobs.kioskId}`,
           printerId,
           pagesPrinted: o.pagesPrinted || 0,
-          errorCode: o.failureReason || null,
+          errorCode: jobErrorCode,
           errorMessage: o.failureReason || null,
           documentDeletedAt: o.filesDeletedAt || null,
           updatedAt: o.updatedAt || new Date(),
@@ -116,7 +137,8 @@ export async function syncOrderToPrintJob(orderOrId: string | OrderRow): Promise
       });
 
     const cfOrderId = o.cashfreeOrderId || o.orderId;
-    if (payStatus === "success" || o.cashfreePaymentId) {
+    if (payStatus === "success" || payStatus === "refunded" || o.cashfreePaymentId) {
+      const refundedPaise = o.refundedAmount ? Math.round(o.refundedAmount * 100) : 0;
       await db
         .insert(payments)
         .values({
@@ -127,19 +149,20 @@ export async function syncOrderToPrintJob(orderOrId: string | OrderRow): Promise
           feePaise: 0,
           method: o.paymentMethod || "upi",
           status: payStatus,
-          refundedPaise: o.refundedAmount ? Math.round(o.refundedAmount * 100) : 0,
+          refundedPaise,
           failureReason: o.failureReason || null,
           createdAt: o.createdAt || new Date(),
-          paidAt: payStatus === "success" ? (o.paidAt || o.createdAt || new Date()) : null,
+          paidAt: payStatus === "success" || payStatus === "refunded" ? (o.paidAt || o.createdAt || new Date()) : null,
         })
         .onConflictDoUpdate({
           target: payments.orderId,
           set: {
             transactionId: o.cashfreePaymentId || null,
             amountPaise,
-            status: payStatus,
-            refundedPaise: o.refundedAmount ? Math.round(o.refundedAmount * 100) : 0,
-            paidAt: payStatus === "success" ? (o.paidAt || o.createdAt || new Date()) : null,
+            // a refund recorded by the admin helper (partial or full) is never rolled back by a sync
+            status: sql`case when ${payments.status} = 'refunded' then ${payments.status} else ${payStatus} end`,
+            refundedPaise: sql`greatest(${payments.refundedPaise}, ${refundedPaise})`,
+            paidAt: payStatus === "success" || payStatus === "refunded" ? (o.paidAt || o.createdAt || new Date()) : null,
           },
         });
     }
@@ -166,7 +189,8 @@ const memoryOrders = new Map<string, OrderRow>();
 const memoryDevices = new Map<string, typeof devices.$inferSelect>();
 
 function initMemoryStore() {
-  if (memoryOrders.size > 0) return;
+  // Production has no demo data and no in-memory store (also keeps PIN_SALT off the import path).
+  if (isProduction() || memoryOrders.size > 0) return;
 
   const demoOrder: OrderRow = {
     id: 142,
@@ -222,7 +246,7 @@ function initMemoryStore() {
     filesDeletedAt: null,
     cleanupStatus: "PENDING",
     cleanupAttempts: 0,
-    cleanupError: null,
+    cleanupError: null, cleanupNextAt: null, cleanupClaimedUntil: null, gatewayOrderId: null,
     lastReconciledAt: null,
     reconciliationNotes: null,
     deletedAt: null,
@@ -285,7 +309,7 @@ function initMemoryStore() {
     filesDeletedAt: new Date(),
     cleanupStatus: "CLEANED",
     cleanupAttempts: 1,
-    cleanupError: null,
+    cleanupError: null, cleanupNextAt: null, cleanupClaimedUntil: null, gatewayOrderId: null,
     lastReconciledAt: null,
     reconciliationNotes: null,
     deletedAt: null,
@@ -301,7 +325,7 @@ function initMemoryStore() {
     id: "PB-K01",
     name: "PrintBar Kiosk 01",
     location: "Central Library · Ground floor",
-    secretHash: "demo",
+    secretHash: "demo", secretSalt: null, pairedAt: null, revokedAt: null, thermal: null, // devices cols added by kiosk stream
     isActive: true,
     lastHeartbeat: new Date(),
     kyoceraReady: true,
@@ -318,7 +342,7 @@ function initMemoryStore() {
     id: "PB-K02",
     name: "PrintBar Kiosk 02",
     location: "Engineering Block · Lobby",
-    secretHash: "demo",
+    secretHash: "demo", secretSalt: null, pairedAt: null, revokedAt: null, thermal: null, // devices cols added by kiosk stream
     isActive: true,
     lastHeartbeat: new Date(),
     kyoceraReady: true,
@@ -335,7 +359,7 @@ function initMemoryStore() {
     id: "PB-K03",
     name: "PrintBar Kiosk 03",
     location: "Student Centre · Level 1",
-    secretHash: "demo",
+    secretHash: "demo", secretSalt: null, pairedAt: null, revokedAt: null, thermal: null, // devices cols added by kiosk stream
     isActive: true,
     lastHeartbeat: new Date(),
     kyoceraReady: true,
@@ -354,8 +378,11 @@ initMemoryStore();
 // ─── PIN management ───────────────────────────────────────────────────────────
 
 /** Generate a 4-digit PIN not currently in use by any active order */
-export async function generatePin(): Promise<string> {
-  const usedPins = new Set<string>();
+export async function generatePin(exclude?: Iterable<string>): Promise<string> {
+  // `exclude` lets a caller that lost an insert race on the active-PIN unique
+  // index avoid drawing the same PIN again (e.g. an expired-but-unswept order
+  // still holds it in the index although generatePin ignores expired rows).
+  const usedPins = new Set<string>(exclude ?? []);
 
   try {
     const activeOrders = await db
@@ -363,7 +390,8 @@ export async function generatePin(): Promise<string> {
       .from(orders)
       .where(
         and(
-          inArray(orders.status, ["paid", "pin_accepted", "queued", "claimed", "processing", "printing", "fallback_pending", "fallback_printing", "failed"]),
+          inArray(orders.status, [...ACTIVE_PIN_STATUSES]),
+          // Expired-but-unswept orders still hold their PIN in orders_active_pin_uidx; sweepStuckOrders() releases them.
           gt(orders.expiresAt, new Date()),
         ),
       );
@@ -389,28 +417,171 @@ export async function generatePin(): Promise<string> {
 
 // ─── Order state machine ──────────────────────────────────────────────────────
 
-const ALLOWED_TRANSITIONS: Record<string, string[]> = {
-  created:           ["pending_payment", "cancelled"],
-  pending_payment:   ["payment_pending", "payment_failed", "paid", "cancelled"],
-  payment_pending:   ["paid", "payment_failed"],
-  payment_failed:    ["pending_payment"],
-  paid:              ["pin_accepted", "cancelled", "refund_pending"],
-  pin_accepted:      ["queued", "cancelled"],
-  queued:            ["claimed"],
-  claimed:           ["processing", "failed"],
-  processing:        ["printing", "failed"],
-  printing:          ["completed", "fallback_pending", "failed"],
-  fallback_pending:  ["fallback_printing", "failed"],
-  fallback_printing: ["completed", "failed"],
-  completed:         [],
-  failed:            ["refund_pending"],
-  cancelled:         ["refund_pending"],
-  refund_pending:    ["refunded"],
-  refunded:          [],
-};
+// The transition table lives in order-state.ts (pure, tested) and is ENFORCED by transitionOrder().
+// Every writer of `orders.status` must go through transitionOrder(); see docs/ORDER_STATE_MACHINE.md.
 
-export function isValidTransition(from: string, to: string): boolean {
-  return ALLOWED_TRANSITIONS[from]?.includes(to) ?? false;
+type OrdersTx = Pick<typeof db, "select" | "update" | "insert" | "execute">;
+export type OrderTransitionRequest = TransitionRequest;
+export type OrderTransitionResult = TransitionResult<OrderRow>;
+
+const SWEEP_LEASE_KEY = "orders.sweep";
+
+/**
+ * Drizzle implementation of the transition port. `exec` is `db` (root) or an open transaction.
+ * On the root store `transaction()` opens a real transaction and hands the callback a store bound to it;
+ * on a transaction-bound store it just runs the callback (already inside the transaction).
+ */
+function drizzleTransitionStore(exec: OrdersTx, root = false): SweepStore<OrderRow> {
+  let leaseToken: string | null = null;
+  const store: SweepStore<OrderRow> = {
+    async transaction(fn) {
+      if (!root) return fn(store);
+      return (db as unknown as { transaction: <R>(f: (t: OrdersTx) => Promise<R>) => Promise<R> }).transaction((t) =>
+        fn(drizzleTransitionStore(t as unknown as OrdersTx, false)),
+      );
+    },
+    /**
+     * Single-flight for the sweep across the cron path and the in-process scheduler (and replicas): one atomic
+     * INSERT/UPDATE on a settings row guarded by its updated_at (same technique as cleanup-scheduler; no session
+     * advisory locks, they break behind the transaction pooler). A crashed holder's lease simply expires.
+     */
+    async tryAcquireLease(_now, leaseMs) {
+      const token = randomBytes(8).toString("hex");
+      const r = await exec.execute(sql`
+        INSERT INTO settings (key, value, updated_at, updated_by_name)
+        VALUES (${SWEEP_LEASE_KEY}, ${JSON.stringify({ token })}::jsonb, now(), 'order-sweep')
+        ON CONFLICT (key) DO UPDATE
+          SET value = EXCLUDED.value, updated_at = now(), updated_by_name = 'order-sweep'
+          WHERE settings.updated_at < now() - (${Math.max(1, Math.floor(leaseMs / 1000))}::int * interval '1 second')
+        RETURNING key`);
+      const got = ((r as unknown as { rows?: unknown[] }).rows?.length ?? 0) === 1;
+      if (got) leaseToken = token;
+      return got;
+    },
+    async releaseLease() {
+      if (!leaseToken) return;
+      const token = leaseToken;
+      leaseToken = null;
+      // Expire it immediately (only if still ours) so the next run need not wait for the lease to age out.
+      await exec.execute(sql`
+        UPDATE settings SET updated_at = now() - interval '1 day'
+        WHERE key = ${SWEEP_LEASE_KEY} AND value->>'token' = ${token}`);
+    },
+    async lock(orderId) {
+      const q = exec.select().from(orders).where(eq(orders.orderId, orderId));
+      // `.for("update")` exists on selects bound to a transaction; harmless (row lock) on a single statement.
+      const [row] = await (q as unknown as { for: (m: string) => Promise<OrderRow[]> }).for("update");
+      return row ?? null;
+    },
+    async cas(orderId, fromStatuses, patch, guard) {
+      const [row] = await exec
+        .update(orders)
+        .set(patch as Partial<typeof orders.$inferInsert>)
+        .where(
+          and(
+            eq(orders.orderId, orderId),
+            inArray(orders.status, [...fromStatuses] as OrderRow["status"][]),
+            // Postgres keeps microseconds, JS Dates milliseconds: compare at millisecond precision.
+            guard
+              ? guard.updatedAt
+                ? sql`date_trunc('milliseconds', ${orders.updatedAt}) = ${guard.updatedAt.toISOString()}::timestamptz`
+                : sql`${orders.updatedAt} is null`
+              : undefined,
+          ),
+        )
+        .returning();
+      return row ?? null;
+    },
+    async audit(e) {
+      await exec.insert(auditEvents).values({
+        eventType: "admin_action",
+        orderId: e.orderId,
+        actorId: e.actor,
+        details: { kind: "order_transition", from: e.from, to: e.to, reason: e.reason, noop: e.noop, ...(e.details ?? {}) },
+      });
+    },
+    async listCandidates(now, policy, limit, excludeIds) {
+      // The lease / expiry predicates of decideSweep are evaluated HERE, in SQL, so rows that are merely waiting
+      // (e.g. paid and not yet expired) can never fill the page and starve the rows that need action.
+      const ago = (ms: number) => new Date(now.getTime() - ms);
+      const due = or(
+        and(eq(orders.status, "paid"), lt(orders.expiresAt, now)),
+        and(inArray(orders.status, ["pin_accepted", "queued", "claimed"]), lt(orders.updatedAt, ago(policy.unstartedLeaseMs))),
+        and(eq(orders.status, "processing"), lt(orders.updatedAt, ago(policy.processingLeaseMs))),
+        and(inArray(orders.status, ["printing", "fallback_printing", "fallback_pending"]), lt(orders.updatedAt, ago(policy.printingLeaseMs))),
+        and(inArray(orders.status, [...PIN_RELEASE_STATUSES] as OrderRow["status"][]), sql`${orders.pin} is not null`),
+      );
+      // Priority: stuck in-flight, stuck unstarted, terminal rows holding a PIN, expired uncollected; oldest first.
+      const priority = sql`case
+        when ${orders.status} in ('processing','printing','fallback_printing','fallback_pending') then 0
+        when ${orders.status} in ('pin_accepted','queued','claimed') then 1
+        when ${orders.status} = 'paid' then 3
+        else 2 end`;
+      return exec
+        .select()
+        .from(orders)
+        .where(and(due, excludeIds.length > 0 ? notInArray(orders.orderId, [...excludeIds]) : undefined))
+        .orderBy(priority, orders.updatedAt)
+        .limit(limit);
+    },
+    async flagOpenAttempts(orderId, reason, now) {
+      const rows = await exec
+        .update(devicePrintJobs)
+        .set({ status: "manual_review", failedAt: now, failureReason: reason.slice(0, 300), cupsStatus: "manual_review" })
+        .where(and(eq(devicePrintJobs.orderId, orderId), inArray(devicePrintJobs.status, ["queued", "printing"])))
+        .returning({ id: devicePrintJobs.id });
+      return rows.length;
+    },
+    async releasePin(orderId, now) {
+      const rows = await exec
+        .update(orders)
+        .set({ pin: null, pinHash: null, updatedAt: now })
+        .where(
+          and(
+            eq(orders.orderId, orderId),
+            sql`${orders.pin} is not null`,
+            inArray(orders.status, [...PIN_RELEASE_STATUSES] as OrderRow["status"][]),
+          ),
+        )
+        .returning({ id: orders.id });
+      return rows.length > 0;
+    },
+  };
+  return store;
+}
+
+/**
+ * THE central order status writer: compare-and-set on the current status, validated against
+ * ALLOWED_TRANSITIONS, idempotent (same target = no-op), audited (audit_events.admin_action
+ * kind=order_transition) and PIN-releasing (leaving a PIN-holding status NULLs pin and pin_hash
+ * in the same UPDATE).
+ *
+ * Pass `tx` to run inside the caller's transaction (the row is locked FOR UPDATE for its remainder);
+ * without `tx` it opens its own transaction. The admin mirror is re-synced only when no `tx` was given
+ * (callers that pass `tx` call syncOrderToPrintJob after COMMIT).
+ */
+export async function transitionOrder(req: TransitionRequest, tx?: OrdersTx): Promise<OrderTransitionResult> {
+  if (tx) return runTransition(drizzleTransitionStore(tx), req);
+  const res = await db.transaction((t) => runTransition(drizzleTransitionStore(t as unknown as OrdersTx), req));
+  if (res.ok && !res.noop) await syncOrderToPrintJob(res.order);
+  return res;
+}
+
+/**
+ * Stuck / expired order recovery, meant to run from the cleanup worker (wired by the cleanup lane).
+ * - paid (or pin_accepted/queued/claimed) past its PIN expiry / lease -> requires_manual_review (policy default;
+ *   `uncollectedTo: "refund_pending"` is opt-in), PIN released;
+ * - processing / printing / fallback_* with no progress -> requires_manual_review, open device attempts flagged
+ *   `manual_review` so late events are rejected (a later CUPS-history reconcile can still complete it);
+ * - terminal orders still holding a PIN -> PIN released.
+ * NEVER reprints and NEVER marks anything completed. Safe to run concurrently / repeatedly (CAS + idempotent).
+ */
+export async function sweepStuckOrders(opts: { now?: Date; policy?: Partial<SweepPolicy> } = {}) {
+  const store = drizzleTransitionStore(db as unknown as OrdersTx, true);
+  const base = await runSweep(store, { now: opts.now, policy: { ...DEFAULT_SWEEP_POLICY, ...(opts.policy ?? {}) } });
+  // Each order was swept in its own committed transaction (lock, re-decide, flag, CAS, audit); mirrors refresh after COMMIT.
+  for (const t of base.transitioned) await syncOrderToPrintJob(t.orderId);
+  return base;
 }
 
 // ─── Seed & Reset ─────────────────────────────────────────────────────────────
@@ -419,6 +590,12 @@ let seeded = false;
 
 export async function ensureSeed() {
   if (seeded) return;
+  // Never seed demo devices or the demo order (known PIN) into production,
+  // and never load the in-memory demo store there either.
+  if (isProduction()) {
+    seeded = true;
+    return;
+  }
   initMemoryStore();
 
   try {
@@ -543,11 +720,6 @@ export async function getKioskState(id = "PB-K01"): Promise<string> {
   return "ready";
 }
 
-export function signPayment(orderId: string, paymentId: string) {
-  const { createHmac } = require("crypto");
-  const secret = process.env.CASHFREE_CLIENT_SECRET || "printbar-test-secret";
-  return createHmac("sha256", secret).update(`${orderId}|${paymentId}`).digest("hex");
-}
 
 /** Demo simulation: advances the simulated printer if isDemo is true */
 export async function advance(o: OrderRow): Promise<OrderRow> {
@@ -733,7 +905,7 @@ export async function createOrderRecord(data: {
       filesDeletedAt: null,
       cleanupStatus: "PENDING",
       cleanupAttempts: 0,
-      cleanupError: null,
+      cleanupError: null, cleanupNextAt: null, cleanupClaimedUntil: null, gatewayOrderId: null,
       lastReconciledAt: null,
       reconciliationNotes: null,
       deletedAt: null,
@@ -793,18 +965,33 @@ export async function updateOrderPaymentState(params: {
   const status = params.status ?? "pending_payment";
 
   try {
-    const [u] = await db
-      .update(orders)
-      .set({
-        cashfreeOrderId: params.cashfreeOrderId,
-        status,
-        updatedAt: new Date(),
-      })
-      .where(eq(orders.orderId, params.orderId))
-      .returning();
-    if (u) {
-      await syncOrderToPrintJob(u);
-      return u;
+    // Guarded: only an UNPAID order may enter the payment states. The old unconditional UPDATE could
+    // drag a paid / printing / refunded order back to pending_payment when create-order was replayed.
+    const res = await transitionOrder({
+      orderId: params.orderId,
+      to: status,
+      actor: "system:payment",
+      reason: "payment_state",
+      from: [...PAYABLE_STATUSES], // AND status IN (PAYABLE): never touch an order that is paid or later
+      set: { cashfreeOrderId: params.cashfreeOrderId },
+    });
+    if (res.ok && res.noop && ["created", "pending_payment", "payment_pending", "payment_failed"].includes(res.order.status)) {
+      // Same status: the idempotent no-op skips `set`, but a fresh gateway order id must still be stored.
+      const [u] = await db
+        .update(orders)
+        .set({ cashfreeOrderId: params.cashfreeOrderId, updatedAt: new Date() })
+        .where(and(eq(orders.orderId, params.orderId), eq(orders.status, res.order.status)))
+        .returning();
+      if (u) {
+        await syncOrderToPrintJob(u);
+        return u;
+      }
+    }
+    if (res.ok) return res.order;
+    if (res.code === "invalid_transition" || res.code === "stale") {
+      console.warn(`[orders] updateOrderPaymentState refused for ${params.orderId}: ${res.message}`);
+      const [cur] = await db.select().from(orders).where(eq(orders.orderId, params.orderId));
+      return cur ?? null;
     }
   } catch (err) {
     if (process.env.NODE_ENV === "production") {
@@ -834,26 +1021,42 @@ export async function markOrderPaid(params: {
   const pinHash = hashPin(params.pin);
 
   try {
-    const [u] = await db
-      .update(orders)
-      .set({
-        status: "paid",
-        pin: params.pin,
-        pinHash,
-        pinAttempts: 0,
-        pinLockedUntil: null,
-        cashfreePaymentId: params.paymentId,
-        paymentMethod: params.paymentMethod ?? "upi",
-        paidAt: now,
-        expiresAt,
-        updatedAt: now,
-      })
-      .where(eq(orders.orderId, params.orderId))
-      .returning();
+    const u = await db.transaction(async (tx) => {
+      const [prior] = await tx.select({ status: orders.status }).from(orders).where(eq(orders.orderId, params.orderId)).for("update");
+      const [row] = await tx
+        .update(orders)
+        .set({
+          status: "paid",
+          pin: params.pin,
+          pinHash,
+          pinAttempts: 0,
+          pinLockedUntil: null,
+          cashfreePaymentId: params.paymentId,
+          paymentMethod: params.paymentMethod ?? "upi",
+          paidAt: now,
+          expiresAt,
+          updatedAt: now,
+        })
+        // Atomic guard: only an unpaid order can become paid. Webhook, verify,
+        // order polling and reconciliation all call this concurrently; without the
+        // guard each call issued a new PIN, and finished/refunded orders were reset
+        // to `paid` (reprint after refund).
+        .where(and(eq(orders.orderId, params.orderId), inArray(orders.status, [...PAYABLE_STATUSES])))
+        .returning();
+      if (row) {
+        await drizzleTransitionStore(tx as unknown as OrdersTx).audit(
+          settlementAudit({ orderId: row.orderId, from: prior?.status ?? "unknown", source: "mark_order_paid", paymentId: params.paymentId }),
+        );
+      }
+      return row;
+    });
     if (u) {
       await syncOrderToPrintJob(u);
       return u;
     }
+    // Already paid (or further along): idempotent no-op, keep the existing PIN.
+    const [current] = await db.select().from(orders).where(eq(orders.orderId, params.orderId));
+    if (current) return current;
   } catch (err) {
     if (process.env.NODE_ENV === "production") {
       console.error("[orders] Database error in markOrderPaid:", err);
@@ -862,6 +1065,7 @@ export async function markOrderPaid(params: {
   }
 
   const mem = memoryOrders.get(params.orderId);
+  if (mem && !canMarkPaid(mem.status)) return mem;
   if (mem) {
     mem.status = "paid";
     mem.pin = params.pin;
@@ -878,6 +1082,177 @@ export async function markOrderPaid(params: {
   throw new Error("Order not found to mark as paid");
 }
 
+export type SettleResult = { order: OrderRow; transitioned: boolean };
+
+/**
+ * Single settlement path for a payment that has ALREADY been confirmed and
+ * amount-checked by the caller (webhook / verify / poll / reconciliation).
+ *
+ * - One atomic UPDATE guarded by PAYABLE_STATUSES: only one concurrent caller
+ *   transitions the order and issues a PIN; everyone else gets
+ *   `transitioned: false` and the existing row (no second PIN, no reset of
+ *   completed/refunded/failed orders).
+ * - The payment_transactions row is written in the same transaction and only by
+ *   the caller that transitioned, so duplicates cannot create extra rows.
+ * - If two orders race for the same PIN, the active-PIN unique index
+ *   (drizzle/manual/payments-001-active-pin-unique.sql) rejects one insert and
+ *   we retry with a fresh PIN. Without that index the race is still possible
+ *   (generatePin only checks, it does not reserve).
+ */
+export async function settleConfirmedPayment(params: {
+  orderId: string;
+  paymentId: string;
+  paymentMethod?: string;
+  amountPaise: number;
+  source: "webhook" | "verify" | "poll" | "reconciliation" | "simulation";
+  webhookPayload?: Record<string, unknown>;
+}): Promise<SettleResult> {
+  const tried = new Set<string>();
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const pin = await generatePin(tried);
+    try {
+      return await settleOnce(params, pin);
+    } catch (err) {
+      if (isActivePinUniqueViolation(err)) {
+        tried.add(pin);
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new Error("Could not allocate a unique PIN after 6 attempts");
+}
+
+async function settleOnce(
+  params: Parameters<typeof settleConfirmedPayment>[0],
+  pin: string,
+): Promise<SettleResult> {
+  const now = new Date();
+  const expiresAt = expiryFromNow();
+  const pinHash = hashPin(pin);
+
+  try {
+    const out = await db.transaction(async (tx) => {
+      // Row lock only to read the pre-transition status for the audit row; the guarded UPDATE below stays the
+      // single atomic CAS (status IN PAYABLE) and the only thing that issues the PIN.
+      const [prior] = await tx
+        .select({ status: orders.status })
+        .from(orders)
+        .where(eq(orders.orderId, params.orderId))
+        .for("update");
+      const [u] = await tx
+        .update(orders)
+        .set({
+          status: "paid",
+          pin,
+          pinHash,
+          pinAttempts: 0,
+          pinLockedUntil: null,
+          cashfreePaymentId: params.paymentId,
+          paymentMethod: params.paymentMethod ?? "upi",
+          paidAmountPaise: params.amountPaise,
+          paidAt: now,
+          expiresAt,
+          updatedAt: now,
+        })
+        .where(and(eq(orders.orderId, params.orderId), inArray(orders.status, [...PAYABLE_STATUSES])))
+        .returning();
+      if (!u) {
+        const [current] = await tx.select().from(orders).where(eq(orders.orderId, params.orderId));
+        return { order: current ?? null, transitioned: false };
+      }
+      // Same transaction as the UPDATE: audited iff the transition really happened (rolled back with it on a PIN collision).
+      await drizzleTransitionStore(tx as unknown as OrdersTx).audit(
+        settlementAudit({ orderId: u.orderId, from: prior?.status ?? "unknown", source: params.source, paymentId: params.paymentId }),
+      );
+      await tx
+        .insert(paymentTransactions)
+        .values({
+          orderId: u.orderId,
+          cashfreeOrderId: u.cashfreeOrderId ?? "",
+          cashfreePaymentId: params.paymentId,
+          status: "success",
+          amount: u.amount,
+          amountPaise: params.amountPaise,
+          currency: "INR",
+          paymentMethod: params.paymentMethod ?? "upi",
+          signatureVerified: params.source === "webhook",
+          webhookReceivedAt: params.source === "webhook" ? now : null,
+          webhookPayload: params.webhookPayload ?? { source: params.source },
+          processedAt: now,
+        })
+        .onConflictDoNothing();
+      return { order: u, transitioned: true };
+    });
+    if (out.order) {
+      if (out.transitioned) await syncOrderToPrintJob(out.order);
+      return { order: out.order, transitioned: out.transitioned };
+    }
+  } catch (err) {
+    if (isActivePinUniqueViolation(err)) throw err;
+    if (process.env.NODE_ENV === "production") {
+      console.error("[orders] Database error in settleConfirmedPayment:", err);
+      throw err;
+    }
+  }
+
+  // Non-production in-memory fallback only.
+  const mem = memoryOrders.get(params.orderId);
+  if (!mem) throw new Error("Order not found to mark as paid");
+  const transitioned = canMarkPaid(mem.status);
+  const order = await markOrderPaid({ orderId: params.orderId, paymentId: params.paymentId, pin, paymentMethod: params.paymentMethod });
+  return { order, transitioned };
+}
+
+/**
+ * Records a failed/expired payment: only pending_payment / payment_pending orders
+ * move to payment_failed (never paid or later). `payment_failed` stays payable,
+ * so a later confirmed success on the same Cashfree order can still settle.
+ * Returns true if the order transitioned.
+ */
+export async function markPaymentFailed(params: {
+  orderId: string;
+  cfPaymentId?: string;
+  paymentStatus: string;
+}): Promise<boolean> {
+  const now = new Date();
+  const row = await db.transaction(async (tx) => {
+    // Central writer: transition-table check + audit row + status CAS, inside this transaction.
+    const res = await transitionOrder(
+      {
+        orderId: params.orderId,
+        to: "payment_failed",
+        from: ["pending_payment", "payment_pending"],
+        actor: "system:payment",
+        reason: "payment_failed",
+        details: { paymentStatus: params.paymentStatus, ...(params.cfPaymentId ? { paymentId: params.cfPaymentId } : {}) },
+        now,
+      },
+      tx as unknown as OrdersTx,
+    );
+    const u = res.ok && !res.noop ? res.order : undefined;
+    if (u && params.cfPaymentId) {
+      await tx
+        .insert(paymentTransactions)
+        .values({
+          orderId: u.orderId,
+          cashfreeOrderId: u.cashfreeOrderId ?? "",
+          cashfreePaymentId: params.cfPaymentId,
+          status: "failed",
+          amount: u.amount,
+          amountPaise: u.amountPaise,
+          currency: "INR",
+          webhookReceivedAt: now,
+          webhookPayload: { paymentStatus: params.paymentStatus },
+        })
+        .onConflictDoNothing();
+    }
+    return u ?? null;
+  });
+  if (row) await syncOrderToPrintJob(row);
+  return Boolean(row);
+}
+
 export async function findOrderByPin(pin: string): Promise<OrderRow | null> {
   await ensureSeed();
   const hashed = hashPin(pin);
@@ -890,10 +1265,13 @@ export async function findOrderByPin(pin: string): Promise<OrderRow | null> {
         and(
           or(eq(orders.pin, pin), eq(orders.pinHash, hashed)),
           eq(orders.status, "paid"),
+          // A demo order (PIN 4827) was seeded into production by earlier builds.
+          isProduction() ? eq(orders.isDemo, false) : undefined,
         ),
       )
       .orderBy(desc(orders.id));
     if (o) return o;
+    if (isProduction()) return null;
   } catch (err) {
     if (process.env.NODE_ENV === "production") {
       console.error("[orders] Database error in findOrderByPin:", err);
@@ -940,14 +1318,20 @@ export async function recordFailedPinAttempt(orderId: string): Promise<{ locked:
 
 export async function updateOrderStatus(orderId: string, status: typeof orders.$inferSelect["status"]): Promise<OrderRow | null> {
   try {
-    const [u] = await db
-      .update(orders)
-      .set({ status, updatedAt: new Date() })
-      .where(eq(orders.orderId, orderId))
-      .returning();
-    if (u) {
-      await syncOrderToPrintJob(u);
-      return u;
+    const res = await transitionOrder({ orderId, to: status, actor: "system:orders", reason: "updateOrderStatus" });
+    if (res.ok) return res.order;
+    if (res.code === "invalid_transition" || res.code === "stale") {
+      const [cur] = await db.select().from(orders).where(eq(orders.orderId, orderId));
+      // Local demo simulation only (paid -> printing without a device). Never in production, never a real order.
+      if (cur?.isDemo && !isProduction()) {
+        const [u] = await db.update(orders).set({ status, updatedAt: new Date() }).where(eq(orders.orderId, orderId)).returning();
+        if (u) {
+          await syncOrderToPrintJob(u);
+          return u;
+        }
+      }
+      console.warn(`[orders] updateOrderStatus refused for ${orderId}: ${res.message}`);
+      return cur ?? null;
     }
   } catch (err) {
     if (process.env.NODE_ENV === "production") {
@@ -1115,4 +1499,33 @@ export async function logAuditEvent(params: {
   } catch {
     // Fail silently in memory fallback mode
   }
+}
+
+
+const RESERVATION_STALE_MS = 2 * 60_000;
+
+/**
+ * Failed PIN lookups across ALL clients in the last `windowMs`.
+ * Stored in audit_events, so it survives restarts and cannot be dodged by
+ * spoofing X-Forwarded-For. Throws on DB error so callers fail closed.
+ */
+export async function countRecentPinFailures(windowMs: number): Promise<number> {
+  const since = new Date(Date.now() - windowMs);
+  // A reservation row that is still `attempt_reserved` after RESERVATION_STALE_MS was never finalised (the request
+  // crashed between reserve and outcome), so it counts as a failure. Fresh ones are in-flight and not counted yet.
+  const staleBefore = new Date(Date.now() - RESERVATION_STALE_MS);
+  const [row] = await db
+    .select({ n: sql<number>`count(*)::int` })
+    .from(auditEvents)
+    .where(
+      and(
+        eq(auditEvents.eventType, "pin_verified"),
+        gt(auditEvents.createdAt, since),
+        or(
+          sql`${auditEvents.details}->>'outcome' = 'failed_not_found'`,
+          and(sql`${auditEvents.details}->>'outcome' = 'attempt_reserved'`, lt(auditEvents.createdAt, staleBefore)),
+        ),
+      ),
+    );
+  return row?.n ?? 0;
 }

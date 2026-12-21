@@ -160,3 +160,6 @@ input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; }
 .no-scrollbar { scrollbar-width: none; }
 .no-scrollbar::-webkit-scrollbar { display: none; }
 .live-dot { animation: pulse-ring 1.8s ease-out infinite; }
+
+/* Keyboard focus: visible on every interactive element */
+:focus-visible { outline: 3px solid #1d4ed8; outline-offset: 2px; }

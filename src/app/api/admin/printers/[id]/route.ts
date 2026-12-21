@@ -9,6 +9,7 @@ import { evaluatePrinterAlerts, resolveAlerts } from "@/lib/alerts";
 import { MAINTENANCE_TYPES } from "@/lib/constants";
 import { getGroup } from "@/lib/settings";
 import { getStaleMs, kioskView, printerView } from "@/lib/live";
+import { setDevicePaperLevel } from "@/lib/server/paper-sync";
 
 export const dynamic = "force-dynamic";
 
@@ -114,39 +115,20 @@ export const POST = route<{ id: string }>(["printers.control"], async ({ params,
     return done(`${stuck.length} stuck job(s) marked failed and a CUPS clean-up command was queued.`, { jobs: stuck.map((s) => s.jobId) });
   }
   if (action === "refill_paper" || action === "refill_250") {
-    const refillQty = action === "refill_250" ? 250 : (Number(b.amount) || 250);
-    const newRemaining = Math.max(0, (p.paperRemaining ?? 0) + refillQty);
+    const refillQty = action === "refill_250" ? 250 : int(b.amount ?? 250, "Amount", { min: 1, max: 5000 });
+    // Never above the tray capacity (250); the operator and time are recorded on the maintenance record.
+    const newRemaining = Math.min(p.paperCapacity, Math.max(0, (p.paperRemaining ?? 0) + refillQty));
     await db.update(printers).set({ paperRemaining: newRemaining, paperSource: "manual" }).where(eq(printers.id, p.id));
-    await db.insert(maintenanceRecords).values({ printerId: p.id, type: "paper_refill", note: `Tray refilled with ${refillQty} sheets (now ${newRemaining} sheets)`, performedBy: user.name });
+    await db.insert(maintenanceRecords).values({ printerId: p.id, type: "paper_refill", note: `Tray refilled with ${refillQty} sheets (now ${newRemaining}/${p.paperCapacity} sheets${(p.paperRemaining ?? 0) + refillQty > p.paperCapacity ? ", capped at capacity" : ""})`, performedBy: user.name });
 
-    // Synchronize devices table so customer upload & payment allow printing
-    try {
-      const { devices } = await import("@/db/schema");
-      const isCanon = p.supportsColor || p.id.toLowerCase().includes("canon") || p.model.toLowerCase().includes("canon") || p.name.toLowerCase().includes("colour") || p.name.toLowerCase().includes("color");
-      const [dev] = await db.select().from(devices).limit(1);
-      if (dev) {
-        let kyoceraPaper = dev.kyoceraPaper ?? 0;
-        let canonPaper = dev.canonPaper ?? 0;
-        if (isCanon) {
-          canonPaper += refillQty;
-        } else {
-          kyoceraPaper += refillQty;
-        }
-        await db.update(devices).set({
-          kyoceraPaper,
-          canonPaper,
-          paperReady: (kyoceraPaper > 0 || canonPaper > 0),
-          updatedAt: new Date(),
-        }).where(eq(devices.id, dev.id));
-      }
-    } catch {
-      // safe fallback
-    }
+    // The agent adopts devices.*_paper on every heartbeat, so write the same absolute level there
+    // (for THIS printer's kiosk), otherwise the next heartbeat reverts the refill.
+    const sync = await setDevicePaperLevel(p.kioskId, p, newRemaining);
 
     const [fresh] = await db.select().from(printers).where(eq(printers.id, p.id));
     await resolveAlerts({ printerId: p.id, types: ["paper_out", "paper_low"] }, user.name, "Paper tray refilled");
     await evaluatePrinterAlerts(fresh);
-    return done(`Paper refilled with ${refillQty} sheets (Total remaining: ${newRemaining}).`);
+    return done(`Paper refilled with ${refillQty} sheets (Total remaining: ${newRemaining}).${sync.synced ? "" : " Warning: " + sync.reason + "."}`, { refillQty, newRemaining, deviceSynced: sync.synced });
   }
   if (action === "set_levels") {
     const patch: Partial<typeof printers.$inferInsert> = {};
@@ -159,6 +141,7 @@ export const POST = route<{ id: string }>(["printers.control"], async ({ params,
     await db.update(printers).set(patch).where(eq(printers.id, p.id));
     const [fresh] = await db.select().from(printers).where(eq(printers.id, p.id));
     await evaluatePrinterAlerts(fresh);
+    if (patch.paperRemaining != null) await setDevicePaperLevel(p.kioskId, p, patch.paperRemaining);
     return done("Levels saved and marked as manually entered.", patch);
   }
   const type = oneOf(b.type, "Type", Object.keys(MAINTENANCE_TYPES) as [string, ...string[]]);

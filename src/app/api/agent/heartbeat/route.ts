@@ -2,7 +2,8 @@ import { desc, eq } from "drizzle-orm";
 import type { NextRequest } from "next/server";
 import { db } from "@/db";
 import { connectivityEvents, deviceCommands, kioskLogs, kiosks, printerEvents, printers } from "@/db/schema";
-import { agentAuth } from "@/lib/agent";
+import { authenticateAgent, kioskForbidden, kioskMatches } from "@/lib/agent";
+import { recordThermal } from "@/lib/server/thermal";
 import { evaluatePrinterAlerts, resolveAlerts } from "@/lib/alerts";
 import { isFresh, getStaleMs } from "@/lib/live";
 import { getGroup } from "@/lib/settings";
@@ -17,11 +18,12 @@ const int = (v: unknown, lo = 0, hi = 100000000) => (typeof v === "number" && Nu
  * and each printer metric is tagged as `telemetry` — missing sensors stay NULL/"unsupported" instead of being invented.
  */
 export async function POST(req: NextRequest) {
-  const denied = await agentAuth(req);
-  if (denied) return denied;
+  const au = await authenticateAgent(req);
+  if (!au.ok) return au.res;
   const b = (await req.json().catch(() => null)) as Record<string, any> | null; // eslint-disable-line @typescript-eslint/no-explicit-any
   if (!b?.kioskId) return Response.json({ error: "kioskId required" }, { status: 400 });
-  const [k] = await db.select().from(kiosks).where(eq(kiosks.id, String(b.kioskId)));
+  if (!kioskMatches(au.deviceId, b.kioskId)) return kioskForbidden();
+  const [k] = await db.select().from(kiosks).where(eq(kiosks.id, au.deviceId));
   if (!k) return Response.json({ error: "Unknown kiosk" }, { status: 404 });
   const stale = await getStaleMs();
   const wasOnline = isFresh(k.lastHeartbeat, stale);
@@ -41,6 +43,7 @@ export async function POST(req: NextRequest) {
       upsStatus: typeof b.upsStatus === "string" ? b.upsStatus.slice(0, 30) : null,
     })
     .where(eq(kiosks.id, k.id));
+  await recordThermal(k.id, b.thermal);
   if (!wasOnline) {
     const [last] = await db.select().from(connectivityEvents).where(eq(connectivityEvents.kioskId, k.id)).orderBy(desc(connectivityEvents.createdAt)).limit(1);
     if (!last || last.kind !== "online") await db.insert(connectivityEvents).values({ kioskId: k.id, kind: "online", detail: "Heartbeat resumed" });

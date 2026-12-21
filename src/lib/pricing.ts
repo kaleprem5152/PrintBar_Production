@@ -1,7 +1,7 @@
 import { PRICING, type ColorMode, type Sides } from "./config";
-import { DEFAULT_PRICING, type PricingConfig } from "./quote";
+import { DEFAULT_PRICING, priceSheets, type PricingConfig } from "./quote";
 
-export { calcQuote, DEFAULT_PRICING } from "./quote";
+export { calcQuote, DEFAULT_PRICING, limitErrors, priceSheets } from "./quote";
 export type { PricingConfig, QuoteInput } from "./quote";
 
 export type PagesPerSheet = 1 | 2 | 4 | 6;
@@ -53,11 +53,16 @@ export type QuoteDocInput = {
 };
 
 export type PricingConfigParams = {
-  bwPerPage?:           number; // in Rupees
-  colorPerPage?:        number; // in Rupees
+  bwPerPage?:           number; // in Rupees (legacy client preview path)
+  colorPerPage?:        number; // in Rupees (legacy client preview path)
   billingBasis?:        "per_sheet" | "per_side";
   minOrderAmount?:      number; // in Rupees
   duplexDiscountPaise?: number; // in paise
+  /**
+   * Authoritative price card (the active pricing_versions row). When present it wins over every
+   * rupee field above and the charge is computed in integer paise.
+   */
+  pricing?:             PricingConfig & { id?: number };
 };
 
 export type PricingSnapshot = {
@@ -66,6 +71,13 @@ export type PricingSnapshot = {
   billingBasis:   "per_sheet" | "per_side";
   minOrderAmount: number;
   calculatedAt:   string;
+  /** Present when charged from pricing_versions: which row and the exact paise values. */
+  pricingVersionId?:  number | null;
+  bwPaise?:           number;
+  colorPaise?:        number;
+  duplexDiscountPct?: number;
+  minTxnPaise?:       number;
+  source?:            "pricing_versions" | "defaults" | "legacy_params";
 };
 
 export type DetailedQuote = {
@@ -132,10 +144,16 @@ export function calculatePrintQuote(
   const pagesPerSheet = options.pagesPerSheet ?? 1;
 
   const cfg = options.config ?? {};
-  const bwRate = cfg.bwPerPage ?? PRICING.bw;
-  const colorRate = cfg.colorPerPage ?? PRICING.color;
+  const authoritative = cfg.pricing;
+  // Rupee fields are only the legacy/client-preview path; the server charge passes `pricing` (paise).
+  const bwPaise = authoritative ? authoritative.bwPaise : Math.round((cfg.bwPerPage ?? PRICING.bw) * 100);
+  const colorPaise = authoritative ? authoritative.colorPaise : Math.round((cfg.colorPerPage ?? PRICING.color) * 100);
+  const minOrderPaise = authoritative ? authoritative.minTxnPaise : Math.round((cfg.minOrderAmount ?? 2) * 100);
+  const duplexDiscountPct = authoritative ? authoritative.duplexDiscountPct : 0;
+  const bwRate = bwPaise / 100;
+  const colorRate = colorPaise / 100;
   const billingBasis = cfg.billingBasis ?? "per_sheet";
-  const minOrderAmount = cfg.minOrderAmount ?? 2;
+  const minOrderAmount = minOrderPaise / 100;
 
   let error: string | undefined;
 
@@ -153,27 +171,17 @@ export function calculatePrintQuote(
   const pagesPerCopy = lines.reduce((acc, l) => acc + l.selectedPages, 0);
   const totalLogicalPages = pagesPerCopy * copies;
 
-  // Calculate physical sheets using imposition & duplex rules
-  const physicalSheets = calculatePhysicalSheets(totalLogicalPages, pagesPerSheet, sides);
-
-  // Calculate impressions (sides printed)
-  // Single-sided: 1 impression per sheet.
-  // Double-sided: 2 impressions per sheet (or 1 for the trailing single page on an odd sheet count).
-  const sidesPerSheet = Math.ceil(totalLogicalPages / pagesPerSheet);
-  const impressions = sides === "double" ? sidesPerSheet : physicalSheets;
-
-  const applicableRateRupees = colorMode === "color" ? colorRate : bwRate;
-  const ratePaise = applicableRateRupees * 100;
-
-  // Calculate billable units based on configured business billing policy
-  const billableUnits = billingBasis === "per_side" ? impressions : physicalSheets;
-
-  // Integer paise arithmetic
-  let subtotalPaise = billableUnits * ratePaise;
-
-  // Apply minimum order constraint
-  const minOrderPaise = minOrderAmount * 100;
-  const totalPaise = Math.max(minOrderPaise, subtotalPaise);
+  // One shared formula (quote.ts priceSheets): sheets, impressions, billable units, integer paise.
+  const price = priceSheets(
+    { bwPaise, colorPaise, duplexDiscountPct, minTxnPaise: minOrderPaise },
+    { logicalPages: totalLogicalPages, color: colorMode === "color", sided: sides, pagesPerSheet, billing: billingBasis },
+  );
+  const physicalSheets = price.physicalSheets;
+  const impressions = price.impressions;
+  const ratePaise = price.ratePaise;
+  const applicableRateRupees = ratePaise / 100;
+  const subtotalPaise = price.subtotalPaise;
+  const totalPaise = price.totalPaise;
   const amountRupees = Math.round(totalPaise / 100);
 
   const pricingSnapshot: PricingSnapshot = {
@@ -182,6 +190,16 @@ export function calculatePrintQuote(
     billingBasis,
     minOrderAmount,
     calculatedAt: new Date().toISOString(),
+    ...(authoritative
+      ? {
+          pricingVersionId: authoritative.id ?? null,
+          bwPaise,
+          colorPaise,
+          duplexDiscountPct,
+          minTxnPaise: minOrderPaise,
+          source: authoritative.id ? ("pricing_versions" as const) : ("defaults" as const),
+        }
+      : { source: "legacy_params" as const }),
   };
 
   return {

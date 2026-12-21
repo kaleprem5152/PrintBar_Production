@@ -3,8 +3,10 @@
 // The server is always the source of truth; the frontend reads from the API.
 
 // ─── Pricing ──────────────────────────────────────────────────────────────────
-// These are default values. Production pricing is stored in the pricing_config DB table
-// and served by the API. These values are used as fallback when the DB is not reachable.
+// DEFAULT values only (Rs2 B&W, Rs8 colour). The authoritative price card is the active
+// pricing_versions row (admin-published); see src/lib/server/active-pricing.ts readChargePricing.
+// The legacy pricing_config table is no longer read for charging or display.
+// src/lib/quote.ts DEFAULT_PRICING must equal these (tests/pricing_single_source.test.js checks it).
 export const PRICING = {
   bw:       2,    // Rupees per page — Black & White
   color:    8,    // Rupees per page — Colour

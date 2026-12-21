@@ -1,8 +1,9 @@
 import { desc, eq } from "drizzle-orm";
 import { db } from "@/db";
-import { connectivityEvents, deviceCommands, kioskLogs, kiosks, printers } from "@/db/schema";
+import { connectivityEvents, deviceCommands, devices, kioskLogs, kiosks, printers } from "@/db/schema";
 import { ApiError, audit, oneOf, route, str } from "@/lib/api";
 import { COMMAND_LABELS, enqueueCommand } from "@/lib/commands";
+import { parseFanOverride } from "@/lib/fan-command";
 import { getStaleMs, kioskView, printerView } from "@/lib/live";
 import { computeUptime } from "@/lib/uptime";
 
@@ -16,8 +17,10 @@ export const GET = route<{ id: string }>("kiosks.view", async ({ params }) => {
   const events = await db.select().from(connectivityEvents).where(eq(connectivityEvents.kioskId, k.id)).orderBy(desc(connectivityEvents.createdAt)).limit(30);
   const logs = await db.select().from(kioskLogs).where(eq(kioskLogs.kioskId, k.id)).orderBy(desc(kioskLogs.createdAt)).limit(60);
   const commands = await db.select().from(deviceCommands).where(eq(deviceCommands.kioskId, k.id)).orderBy(desc(deviceCommands.createdAt)).limit(20);
+  const [dev] = await db.select({ thermal: devices.thermal }).from(devices).where(eq(devices.id, k.id));
   const up = await computeUptime(new Date(Date.now() - 30 * 86400_000), new Date());
-  return { kiosk: kv, printers: ps.map((p) => printerView(p, kv.online)), events, logs, commands, uptime30d: up.perKiosk[k.id] ?? null };
+  // thermal: last validated heartbeat report (same shape as the list endpoint) or null.
+  return { kiosk: { ...kv, thermal: dev?.thermal ?? null },printers: ps.map((p) => printerView(p, kv.online)), events, logs, commands, uptime30d: up.perKiosk[k.id] ?? null };
 });
 
 export const PATCH = route<{ id: string }>(["kiosks.configure", "kiosks.control"], async ({ params, user, ip, body }) => {
@@ -53,12 +56,20 @@ export const PATCH = route<{ id: string }>(["kiosks.configure", "kiosks.control"
 
 export const POST = route<{ id: string }>("kiosks.control", async ({ params, user, ip, body }) => {
   const b = await body();
-  const command = oneOf(b.command, "command", ["restart_agent", "restart_print_service", "run_diagnostics", "fetch_logs"] as const);
+  const command = oneOf(b.command, "command", ["restart_agent", "restart_print_service", "run_diagnostics", "fetch_logs", "fan_override", "fan_auto"] as const);
   if ((command === "restart_agent" || command === "restart_print_service") && b.confirm !== true) throw new ApiError(400, "This action requires confirmation");
+  // Fan override: strict server-side validation, always time-limited; forcing the fan OFF needs confirmation.
+  let payload: Record<string, unknown> | undefined;
+  if (command === "fan_override") {
+    const parsed = parseFanOverride({ state: b.state, seconds: b.seconds });
+    if (!parsed.ok) throw new ApiError(400, parsed.error);
+    if (parsed.payload.state === "off" && b.confirm !== true) throw new ApiError(400, "Turning the fan off requires confirmation");
+    payload = parsed.payload;
+  }
   const [k] = await db.select().from(kiosks).where(eq(kiosks.id, params.id));
   if (!k) throw new ApiError(404, "Kiosk not found");
-  const { duplicate } = await enqueueCommand({ kioskId: k.id, command, by: user.name });
-  await audit({ user, ip }, "kiosk.command", "kiosk", k.id, { command, duplicate });
+  const { duplicate } = await enqueueCommand({ kioskId: k.id, command, payload, by: user.name });
+  await audit({ user, ip }, "kiosk.command", "kiosk", k.id, { command, duplicate, ...(payload ? { payload } : {}) });
   return {
     ok: true,
     message: duplicate

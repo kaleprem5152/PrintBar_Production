@@ -1,113 +1,159 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# PrintBar Printer Configuration Wizard (Safe Queue Registration)
-# Configures Kyocera ECOSYS PA3500x and Canon MAXIFY GX6170 via IPP Everywhere
-# Safe: Never deletes working queues before verifying parameters.
+# PrintBar printer queue configuration (idempotent, safe to re-run).
+#
+#   configure-printers.sh [--auto] [--interactive] [--kyocera-ip IP] [--canon-ip IP]
+#                         [--force] [--strict] [--list]
+#
+# Queue names (canonical): PRINTBAR_KYOCERA, PRINTBAR_CANON. Legacy lowercase queues
+# (printbar-kyocera / printbar-canon) are left untouched and still accepted by the agent.
+#
+# Printer address, in priority order: flag > environment (KYOCERA_IP/CANON_IP) > value already in
+# /etc/printbar/printbar.env > network discovery (ippfind / lpinfo) > prompt (--interactive only).
+# A printer that cannot be found or reached is a WARNING: the script continues, creates the other
+# queue and exits 0 (exit 3 with --strict). Nothing is ever deleted: an existing queue is only
+# modified in place, never removed first.
 # ==============================================================================
-set -euo pipefail
+set -uo pipefail
 
-RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC='\033[0m'
-pass() { echo -e "${GREEN}[PASS]${NC} $1"; }
-warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
-fail() { echo -e "${RED}[FAIL]${NC} $1"; }
-info() { echo -e "${BLUE}[INFO]${NC} $1"; }
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/common.sh
+source "${SELF_DIR}/lib/common.sh"
 
-echo ""
-echo "============================================================"
-echo "   PrintBar Printer Network Setup"
-echo "============================================================"
+AUTO=0; INTERACTIVE=0; FORCE=0; STRICT=0; LIST=0
+K_IP="${KYOCERA_IP:-}"; C_IP="${CANON_IP:-}"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --auto) AUTO=1 ;;
+        --interactive) INTERACTIVE=1 ;;
+        --force) FORCE=1 ;;
+        --strict) STRICT=1 ;;
+        --list) LIST=1 ;;
+        --kyocera-ip) shift; K_IP="${1:-}" ;;
+        --canon-ip) shift; C_IP="${1:-}" ;;
+        -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
+        *) die "unknown option: $1" ;;
+    esac
+    shift
+done
 
-if [[ $EUID -ne 0 ]]; then
-    fail "Must be run as root: sudo bash configure-printers.sh"
-    exit 1
-fi
+require_root "$@"
+command -v lpadmin >/dev/null || die "CUPS is not installed (apt-get install cups cups-client)"
+systemctl enable --now cups >/dev/null 2>&1 || true
 
-CONFIG_FILE="/etc/printbar/printbar.env"
-KYOCERA_QUEUE="printbar-kyocera"
-CANON_QUEUE="printbar-canon"
+K_Q="$(env_get "${PB_ENV_FILE}" KYOCERA_QUEUE)"; K_Q="${K_Q:-${PB_KYOCERA_QUEUE_DEFAULT}}"
+C_Q="$(env_get "${PB_ENV_FILE}" CANON_QUEUE)";   C_Q="${C_Q:-${PB_CANON_QUEUE_DEFAULT}}"
+# Normalise legacy names found in an old env file.
+case "${K_Q,,}" in printbar-kyocera|printbar_kyocera) K_Q="${PB_KYOCERA_QUEUE_DEFAULT}";; esac
+case "${C_Q,,}" in printbar-canon|printbar_canon) C_Q="${PB_CANON_QUEUE_DEFAULT}";; esac
 
-read -rp "Enter Kyocera ECOSYS PA3500x IP (e.g. 192.168.1.101): " KYOCERA_IP
-read -rp "Enter Canon MAXIFY GX6170 IP (e.g. 192.168.1.102):     " CANON_IP
+MISSING=0
 
-if [[ -z "${KYOCERA_IP}" || -z "${CANON_IP}" ]]; then
-    fail "Both printer IP addresses are required."
-    exit 1
-fi
+tcp_open() { timeout 3 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
 
-check_port() {
-    local ip="$1" port="$2"
-    timeout 3 bash -c "echo >/dev/tcp/${ip}/${port}" 2>/dev/null
+# discover ROLE REGEX -> prints "ip" or nothing. Never fails the script.
+discover() {
+    local regex="$1" line name host port ip found=""
+    if command -v ippfind >/dev/null 2>&1; then
+        while IFS='|' read -r name host port; do
+            [[ -n "${name}" ]] || continue
+            if [[ "${name}" =~ ${regex} ]]; then
+                ip=$(getent ahostsv4 "${host}" 2>/dev/null | awk 'NR==1{print $1}')
+                [[ -n "${ip}" ]] && { found="${ip}"; break; }
+            fi
+        done < <(ippfind -T 5 _ipp._tcp --exec printf '%s|%s|%s\n' '{service_name}' '{service_hostname}' '{service_port}' \; 2>/dev/null)
+    fi
+    if [[ -z "${found}" ]] && command -v lpinfo >/dev/null 2>&1; then
+        # dnssd URIs carry the printer name; resolve via the same ippfind-less route when possible
+        while IFS= read -r line; do
+            if [[ "${line}" =~ ${regex} && "${line}" =~ (ipp|socket)://([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+) ]]; then
+                found="${BASH_REMATCH[2]}"; break
+            fi
+        done < <(lpinfo -v 2>/dev/null)
+    fi
+    printf '%s' "${found}"
 }
 
-info "Testing IPP capabilities on port 631..."
-if ! check_port "${KYOCERA_IP}" 631; then
-    fail "Kyocera PA3500x IPP service (port 631) is not reachable at ${KYOCERA_IP}."
-    fail "Both PrintBar printers require driverless IPP Everywhere (RFC 8011) on port 631. Raw -m raw fallback is discontinued."
-    exit 1
-fi
-
-if ! check_port "${CANON_IP}" 631; then
-    fail "Canon GX6170 IPP service (port 631) is not reachable at ${CANON_IP}."
-    fail "Both PrintBar printers require driverless IPP Everywhere (RFC 8011) on port 631. Raw -m raw fallback is discontinued."
-    exit 1
-fi
-
-KYOCERA_URI="ipp://${KYOCERA_IP}:631/ipp/print"
-CANON_URI="ipp://${CANON_IP}:631/ipp/print"
-pass "IPP endpoints validated: ${KYOCERA_URI} and ${CANON_URI}"
-
-info "Configuring driverless IPP Everywhere queues (safe staged replacement)..."
-
-# Stage Kyocera configuration safely
-KYOCERA_TEST="pb-test-kyocera"
-lpadmin -p "${KYOCERA_TEST}" -E -v "${KYOCERA_URI}" -m everywhere 2>/dev/null || {
-    fail "Could not register driverless PPD for Kyocera via IPP Everywhere. Check printer IPP configuration."
-    exit 1
+list_devices() {
+    echo "--- ippfind (_ipp._tcp) ---"
+    ippfind -T 5 _ipp._tcp --exec printf '%s  %s:%s\n' '{service_name}' '{service_hostname}' '{service_port}' \; 2>&1 || echo "(ippfind unavailable: apt install cups-ipp-utils avahi-daemon)"
+    echo "--- lpinfo -v ---"; lpinfo -v 2>&1 | head -n 40
+    echo "--- lsusb ---"; lsusb 2>&1 | grep -iE 'kyocera|canon' || echo "(no Kyocera/Canon USB device)"
 }
-# Validate required options (duplex, monochrome)
-if lpoptions -p "${KYOCERA_TEST}" -l &>/dev/null; then
-    pass "Kyocera driverless capabilities successfully queried."
-    lpadmin -x "${KYOCERA_TEST}" 2>/dev/null || true
-    lpadmin -p "${KYOCERA_QUEUE}" -E -v "${KYOCERA_URI}" -m everywhere
-    cupsenable "${KYOCERA_QUEUE}" 2>/dev/null || true
-    cupsaccept "${KYOCERA_QUEUE}" 2>/dev/null || true
-    pass "Queue '${KYOCERA_QUEUE}' registered."
+[[ ${LIST} -eq 1 ]] && { list_devices; exit 0; }
+
+# ensure_queue QUEUE IP LABEL ROLE_REGEX
+ensure_queue() {
+    local queue="$1" ip="$2" label="$3" uri current
+    uri="ipp://${ip}:631/ipp/print"
+    if ! tcp_open "${ip}" 631; then
+        warn "${label}: ${ip} does not answer on IPP port 631 - queue '${queue}' NOT (re)configured. Check cable/IP, then re-run."
+        return 1
+    fi
+    current=$(lpstat -v "${queue}" 2>/dev/null | sed -n 's/^device for [^:]*: *//p')
+    if [[ "${current}" == "${uri}" && ${FORCE} -eq 0 ]]; then
+        cupsenable "${queue}" 2>/dev/null || true
+        cupsaccept "${queue}" 2>/dev/null || true
+        pass "${label}: queue '${queue}' already points at ${uri}"
+        return 0
+    fi
+    # lpadmin modifies an existing queue in place; a failure leaves the old queue as it was.
+    # printer-error-policy=abort-job: a failed job is aborted instead of stopping the whole queue and
+    # leaving the customer's job pending to print later (after the order was refunded).
+    if lpadmin -p "${queue}" -E -v "${uri}" -m everywhere -o printer-error-policy=abort-job 2>/tmp/pb-lpadmin.err; then
+        cupsenable "${queue}" 2>/dev/null || true
+        cupsaccept "${queue}" 2>/dev/null || true
+        pass "${label}: queue '${queue}' -> ${uri}"
+        return 0
+    fi
+    warn "${label}: lpadmin failed for '${queue}': $(head -c 300 /tmp/pb-lpadmin.err 2>/dev/null)"
+    warn "  (driverless IPP Everywhere must be enabled on the printer's web page)"
+    return 1
+}
+
+resolve_ip() {  # resolve_ip LABEL ENVKEY CURRENT REGEX
+    local label="$1" envkey="$2" current="$3" regex="$4" ip="${3}"
+    if [[ -z "${ip}" ]]; then ip="$(env_get "${PB_ENV_FILE}" "${envkey}")"; fi
+    if [[ -z "${ip}" ]]; then
+        info "${label}: no IP configured, trying network discovery..." >&2
+        ip="$(discover "${regex}")"
+        [[ -n "${ip}" ]] && info "${label}: discovered ${ip}" >&2
+    fi
+    if [[ -z "${ip}" && ${INTERACTIVE} -eq 1 && -t 0 ]]; then
+        read -r -p "${label} IP address (blank to skip): " ip
+    fi
+    printf '%s' "${ip}"
+}
+
+[[ "${K_IP}" =~ ^[0-9.]*$ && "${C_IP}" =~ ^[0-9.]*$ ]] || die "printer IPs must be IPv4 addresses (use a DHCP reservation)"
+
+K_IP="$(resolve_ip 'Kyocera ECOSYS PA3500x' KYOCERA_IP "${K_IP}" '[Kk]yocera|ECOSYS|PA3500')"
+C_IP="$(resolve_ip 'Canon MAXIFY GX6170' CANON_IP "${C_IP}" '[Cc]anon|MAXIFY|GX6170|GX6000')"
+
+if [[ -n "${K_IP}" ]]; then
+    ensure_queue "${K_Q}" "${K_IP}" "Kyocera" || MISSING=$((MISSING+1))
+    [[ -f "${PB_ENV_FILE}" ]] && env_set "${PB_ENV_FILE}" KYOCERA_IP "${K_IP}"
 else
-    lpadmin -x "${KYOCERA_TEST}" 2>/dev/null || true
-    fail "Failed to query Kyocera capabilities. Preserving existing queue."
-    exit 1
+    warn "Kyocera not found: B&W jobs will fall back to Canon only if Canon is ready. Set it later: printbar repair  (or configure-printers.sh --kyocera-ip IP)"
+    MISSING=$((MISSING+1))
 fi
-
-# Stage Canon configuration safely
-CANON_TEST="pb-test-canon"
-lpadmin -p "${CANON_TEST}" -E -v "${CANON_URI}" -m everywhere 2>/dev/null || {
-    fail "Could not register driverless PPD for Canon via IPP Everywhere. Check printer IPP configuration."
-    exit 1
-}
-if lpoptions -p "${CANON_TEST}" -l &>/dev/null; then
-    pass "Canon driverless capabilities successfully queried."
-    lpadmin -x "${CANON_TEST}" 2>/dev/null || true
-    lpadmin -p "${CANON_QUEUE}" -E -v "${CANON_URI}" -m everywhere
-    cupsenable "${CANON_QUEUE}" 2>/dev/null || true
-    cupsaccept "${CANON_QUEUE}" 2>/dev/null || true
-    pass "Queue '${CANON_QUEUE}' registered."
+if [[ -n "${C_IP}" ]]; then
+    ensure_queue "${C_Q}" "${C_IP}" "Canon" || MISSING=$((MISSING+1))
+    [[ -f "${PB_ENV_FILE}" ]] && env_set "${PB_ENV_FILE}" CANON_IP "${C_IP}"
 else
-    lpadmin -x "${CANON_TEST}" 2>/dev/null || true
-    fail "Failed to query Canon capabilities. Preserving existing queue."
-    exit 1
+    warn "Canon not found: colour jobs cannot print until it is configured."
+    MISSING=$((MISSING+1))
 fi
 
-# Update environment file
-if [[ -f "${CONFIG_FILE}" ]]; then
-    sed -i "s|^KYOCERA_IP=.*|KYOCERA_IP=${KYOCERA_IP}|" "${CONFIG_FILE}"
-    sed -i "s|^CANON_IP=.*|CANON_IP=${CANON_IP}|"       "${CONFIG_FILE}"
-    sed -i "s|^KYOCERA_QUEUE=.*|KYOCERA_QUEUE=${KYOCERA_QUEUE}|" "${CONFIG_FILE}"
-    sed -i "s|^CANON_QUEUE=.*|CANON_QUEUE=${CANON_QUEUE}|"       "${CONFIG_FILE}"
-    pass "Updated ${CONFIG_FILE}"
+if [[ -f "${PB_ENV_FILE}" ]]; then
+    env_set "${PB_ENV_FILE}" KYOCERA_QUEUE "${K_Q}"
+    env_set "${PB_ENV_FILE}" CANON_QUEUE "${C_Q}"
 fi
 
-echo ""
-pass "Printers successfully configured:"
-lpstat -p "${KYOCERA_QUEUE}" || true
-lpstat -p "${CANON_QUEUE}" || true
-echo ""
+echo
+for q in "${K_Q}" "${C_Q}"; do lpstat -p "${q}" 2>&1 | head -n 2 || true; done
+if [[ ${MISSING} -gt 0 ]]; then
+    warn "${MISSING} printer(s) missing or unreachable: continuing (agent reports them as unavailable until fixed)."
+    [[ ${STRICT} -eq 1 ]] && exit 3
+fi
+exit 0

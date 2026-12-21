@@ -6,7 +6,7 @@ import { sweepOffline } from "@/lib/live";
 
 export const dynamic = "force-dynamic";
 
-export const GET = route(null, async ({ req }) => {
+export const GET = route("overview.view", async ({ req }) => {
   await sweepOffline();
   const sp = req.nextUrl.searchParams;
   const { page, size, offset } = pageParams(sp, 25);

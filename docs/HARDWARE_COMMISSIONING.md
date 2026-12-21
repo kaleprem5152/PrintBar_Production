@@ -1,0 +1,47 @@
+# Hardware commissioning checklist (kiosk)
+
+Everything here is **unverified until someone ticks it on the real unit**. Software tests in this repository use fakes and
+mocks only. Fill in the Result column; keep a copy per kiosk (device id).
+
+Kiosk: ______  Device id: ______  Date: ______  Commissioned by: ______  Electrician: ______
+
+## A. Electrical (electrician, before any software step that applies mains)
+| # | Check | Result |
+|---|---|---|
+| A1 | Fan relay/contactor is isolated from the GPIO (opto/contactor) and rated for **motor (inductive) load** of both fans combined; rating read from the actual nameplates/datasheets, not assumed | |
+| A2 | Fan circuit fused/protected for its own load, upstream of the relay | |
+| A3 | Fans wired on the relay's normally-closed contact (fail-safe) or the deviation is documented and accepted | |
+| A4 | Enclosure earthing, strain relief, insulation and labelling checked; local mains isolator present | |
+| A5 | Written sign-off by the electrician | |
+
+## B. Pi and OS
+| # | Check | Result |
+|---|---|---|
+| B1 | Raspberry Pi OS (Bookworm) 64-bit, updated, `printbar status` healthy, paired | |
+| B2 | `python3-lgpio` installed; service user is in group `gpio`; `gpiodetect` shows the header chip; `FAN_GPIO_CHIP` set accordingly | |
+| B3 | Relay board polarity determined; `FAN_RELAY_ACTIVE_LOW` set; wiring `FAN_RELAY_WIRING` set | |
+| B4 | Fan commissioning steps 1-8 of `FAN_CONTROL.md` completed and recorded | |
+| B5 | Heartbeat shows `thermal` in the dashboard/backend (once the backend stores it) | |
+
+## C. Display and input
+| # | Check | Result |
+|---|---|---|
+| C1 | 10" panel at 1280x800 native; no overscan; kiosk fills the screen with no scrollbars | |
+| C2 | Keyboard works for every kiosk screen without a pointer; pointer hidden (non-touch panel) | |
+| C3 | Browser zoom keys (Ctrl +/-/0), Ctrl+W, Alt+F4, F11, F5, Ctrl+L, Ctrl+Shift+I, the Menu/context-menu key and Ctrl+Alt+T / Ctrl+Alt+F-keys were tried: results recorded (see `KIOSK_OPERATIONS.md` section 6) | |
+| C4 | Pull the network cable: offline page appears within ~1 minute after a browser restart; reconnect: kiosk returns on its own | |
+| C5 | Kill Chromium (`pkill chromium`): it is back in about 15 s | |
+
+## D. Printers and payment
+| # | Check | Result |
+|---|---|---|
+| D1 | Both printers online in CUPS; test page printed from each queue | |
+| D2 | One real print order end to end (small), including power-cycle of the Pi mid-job: the order lands in manual review, nothing is reprinted automatically | |
+| D3 | Payment screen loads inside the kiosk URL allowlist (sdk/payments origins); one test payment completes | |
+
+## E. Power and recovery
+| # | Check | Result |
+|---|---|---|
+| E1 | Pull power and restore: kiosk, agent and fan return without anyone touching the unit | |
+| E2 | SSH access works (admin key only) and the maintenance procedure in `KIOSK_OPERATIONS.md` works | |
+| E3 | Time sync works (the agent's request signatures depend on the clock) | |

@@ -1,15 +1,34 @@
+# Rendered by install.sh (placeholders @...@). `sudo printbar repair` re-renders it.
 [Unit]
-Description=PrintBar Kiosk Fullscreen Browser
+Description=PrintBar kiosk browser (Chromium, fullscreen)
 After=graphical.target network-online.target printbar-agent.service
-Wants=graphical.target
+Wants=network-online.target
+# Maintenance mode: while this flag file exists the unit is skipped (also on every automatic restart).
+ConditionPathExists=!/etc/printbar/kiosk-maintenance
+# Deliberately NO start limit: a limit that trips during a slow boot / backend outage would leave the
+# panel dark until someone reboots it. The fixed RestartSec below is the backoff (at most 4 starts/min),
+# and start-kiosk.sh shows a local offline page instead of a browser error while the backend is away.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-EnvironmentFile=/etc/printbar/printbar.env
-ExecStartPre=/bin/sleep 3
-ExecStart=/opt/printbar/agent/start-kiosk.sh
-Restart=on-failure
-RestartSec=5
+User=@KIOSK_USER@
+# Non-secret settings only. The secrets file is NOT readable by the kiosk user and is never sourced here.
+EnvironmentFile=-/etc/printbar/kiosk.env
+Environment=HOME=@KIOSK_HOME@
+Environment=XDG_RUNTIME_DIR=/run/user/@KIOSK_UID@
+# Root-run (the "+" prefix): signs a one-time session request with the device secret and writes the
+# launch URL to /run/printbar-kiosk/url for the kiosk user. The secret never reaches the browser.
+# A fresh token is minted on every (re)start, so crashes and reboots recover on their own.
+RuntimeDirectory=printbar-kiosk
+RuntimeDirectoryMode=0700
+ExecStartPre=+@AGENT_DIR@/mint-kiosk-url.sh
+ExecStart=@AGENT_DIR@/start-kiosk.sh
+Restart=always
+RestartSec=15
+# start-kiosk.sh exits 64 when the maintenance flag is present: do not restart in that case.
+RestartPreventExitStatus=64
+TimeoutStopSec=15
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=printbar-kiosk

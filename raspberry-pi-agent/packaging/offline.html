@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>PrintBar</title>
+<meta name="viewport" content="width=1280, initial-scale=1">
+<!-- Local, self-contained fallback shown by start-kiosk.sh when the PrintBar service cannot be reached.
+     No external resources, no scripts: it must render with no network at all. -->
+<style>
+  html, body { margin: 0; height: 100%; background: #0b1220; color: #f1f5f9;
+               font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; cursor: none; }
+  main { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; }
+  h1 { font-size: 56px; margin: 0 0 16px; }
+  p  { font-size: 26px; margin: 6px 0; color: #cbd5e1; }
+  small { margin-top: 40px; font-size: 18px; color: #64748b; }
+</style>
+</head>
+<body>
+<main>
+  <h1>PrintBar is temporarily unavailable</h1>
+  <p>We are reconnecting. This screen will refresh by itself.</p>
+  <p>Please ask the staff for help if this message stays.</p>
+  <small>Reconnecting automatically</small>
+</main>
+</body>
+</html>

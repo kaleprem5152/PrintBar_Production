@@ -1,4 +1,3 @@
-
 name: PrintBar CI
 
 on:
@@ -7,11 +6,21 @@ on:
       - main
   push:
     branches:
-      - fix/pin-accepted-job-claim
+      - main
+      - "hotfix/**"
+      - "fix/**"
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
   validate:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository
@@ -26,8 +35,57 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: ESLint
+        run: npm run lint
+
       - name: TypeScript check
         run: npm run typecheck
 
-      - name: ESLint check
-        run: npm run lint
+      - name: Unit tests
+        run: npm test
+
+      # Fails if drizzle/0002 + 0003 (generated from src/db/schema.ts) were edited by hand or schema.ts changed
+      # without regenerating:  node --experimental-strip-types scripts/gen-schema-sql.mjs
+      - name: Schema migrations are in sync with src/db/schema.ts
+        run: node --experimental-strip-types scripts/gen-schema-sql.mjs --check
+
+      - name: Build (no secrets, no database)
+        run: npm run build
+        env:
+          NEXT_TELEMETRY_DISABLED: "1"
+
+      # NON-BLOCKING: reports known advisories without failing the pipeline. A high/critical
+      # finding shows up as a warning annotation. Change to a blocking step once the
+      # dependency set is clean (Next.js upgrade pending, see docs/IMPLEMENTATION_MATRIX.md).
+      - name: Dependency audit (non-blocking)
+        continue-on-error: true
+        run: |
+          if ! npm audit --omit=dev --audit-level=high; then
+            echo "::warning title=npm audit::High or critical advisories found in production dependencies"
+            exit 1
+          fi
+
+  pi-agent-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run Raspberry Pi agent tests (only if present)
+        working-directory: raspberry-pi-agent
+        run: |
+          if [ ! -d tests ]; then echo "No raspberry-pi-agent/tests, skipping"; exit 0; fi
+          python -m pip install --upgrade pip
+          python -m pip install pytest
+          # Hardware-only packages (pycups) may fail to build on the runner; tests must not need them.
+          if [ -f requirements.txt ]; then
+            grep -v -i '^pycups' requirements.txt > /tmp/req.txt || true
+            python -m pip install -r /tmp/req.txt || echo "::warning::some agent requirements failed to install"
+          fi
+          python -m pytest -q tests
