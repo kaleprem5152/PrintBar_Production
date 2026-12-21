@@ -134,14 +134,19 @@ test("db pool: tunables come from env, ssl logic intact", () => {
   assert.ok(s.includes("DATABASE_CA_CERT") && s.includes("rejectUnauthorized: true") && c.includes("rejectUnauthorized: true"));
 });
 
-test("landing page: no public price advertisement, no invented contact, no fake stats", () => {
+test("landing page: prices only from the live price card, contact only from site-config, no fake stats", () => {
+  // The owner restored the original landing design (with prices and a contact section) on 2026-12-21.
+  // Prices must never be hard-coded there: they come from the active pricing_versions row.
   const files = ["src/app/page.tsx", "src/components/site/Sections.tsx", "src/components/site/SiteHeader.tsx", "src/components/site/site-config.ts"];
   for (const f of files) {
     const t = read(f);
-    assert.ok(!/₹|&#8377;|\bINR\b|\bRs\.?\s?\d/.test(t), `${f} must not show prices`);
-    assert.ok(!/PRICING\./.test(t), `${f} must not read the price table`);
-    assert.ok(!/\b9642912613\b|kj1201577/.test(t), `${f} must not hard-code personal contact details`);
+    assert.ok(!/₹\s?\d|&#8377;\s?\d|\bRs\.?\s?\d/.test(t), `${f} must not hard-code a price`);
     assert.ok(!/\b\d{2,}[,\d]*\+?\s*(students|users|prints|pages|orders)\b/i.test(t), `${f} must not carry made-up statistics`);
+  }
+  const page = read("src/app/page.tsx");
+  assert.match(page, /readChargePricing\(\)/, "landing page must read the active price card");
+  for (const f of ["src/app/page.tsx", "src/components/site/Sections.tsx", "src/components/site/SiteHeader.tsx"]) {
+    assert.ok(!/\b\d{10}\b|@[a-z0-9-]+\.[a-z]{2,}/i.test(read(f)), `${f}: contact details belong in site-config.ts`);
   }
 });
 

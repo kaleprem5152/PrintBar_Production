@@ -1,15 +1,14 @@
 // Single place for public marketing facts. Edit here, not in components.
 
 /**
- * SUPPORT CONTACT - PLACEHOLDER.
- * Fill these in before launch. While a value is null the landing page shows
- * "Support contact coming soon" instead of inventing one. Do not put a personal
- * number or address here without the owner's say-so.
+ * SUPPORT CONTACT shown in the landing page "Contact PrintBar" section.
+ * Values are the ones the owner published on the page before (commit 77e815c).
+ * Set a value to null to hide it; with both null the page says "Support contact coming soon".
  */
 export const SUPPORT = {
-  phone: null as string | null, // e.g. "+91 XXXXX XXXXX" (TODO: owner to supply)
-  email: null as string | null, // e.g. "support@your-domain" (TODO: owner to supply)
-  hours: null as string | null, // e.g. "10:00-18:00 on college days" (TODO)
+  phone: "9642912613" as string | null,
+  email: "kj1201577@gmail.com" as string | null,
+  hours: null as string | null, // e.g. "10:00-18:00 on college days"
 };
 
 /**

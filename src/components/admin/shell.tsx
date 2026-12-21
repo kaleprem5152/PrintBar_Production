@@ -32,6 +32,9 @@ export const NAV_GROUPS: NavGroup[] = [
   ] },
 ];
 const ALL_ITEMS = NAV_GROUPS.flatMap((g) => g.items);
+/** Phone bottom bar: four shortcuts plus "More" (opens the full menu). Later entries fill in when the user lacks a permission. */
+const BOTTOM_PREFERRED = ["/admin", "/admin/jobs", "/admin/printers", "/admin/notifications", "/admin/kiosks", "/admin/payments"];
+const SHORT: Record<string, string> = { "/admin/jobs": "Jobs", "/admin/notifications": "Alerts", "/admin/payments": "Payments" };
 const isActive = (path: string, href: string) => (href === "/admin" ? path === "/admin" : path.startsWith(href));
 
 export function AdminShell({ children }: { children: ReactNode }) {
@@ -80,6 +83,10 @@ function ShellInner({ children }: { children: ReactNode }) {
   const visible = (n: NavItem) => !n.perm || canDo(me?.permissions, n.perm);
   const current = ALL_ITEMS.find((n) => isActive(path, n.href) && n.href !== "/admin") ?? ALL_ITEMS[0];
   const bell = me?.unread ?? 0;
+  const bottomItems = BOTTOM_PREFERRED
+    .map((h) => ALL_ITEMS.find((n) => n.href === h)!)
+    .filter((n) => !n.perm || !me || canDo(me.permissions, n.perm))
+    .slice(0, 4);
 
   const nav = (
     <nav aria-label="Main" className="scroll-thin flex-1 space-y-5 overflow-y-auto px-3 py-3">
@@ -164,7 +171,7 @@ function ShellInner({ children }: { children: ReactNode }) {
                 <Badge tone={me.fleet.total === 0 ? "neutral" : me.fleet.online === me.fleet.total ? "good" : "warn"} dot>{me.fleet.online}/{me.fleet.total} kiosks online</Badge>
               </span>
             )}
-            <Button size="sm" icon="zap" onClick={() => setQuick(true)} className="hidden sm:inline-flex">Quick actions</Button>
+            <span className="hidden sm:inline-flex"><Button size="sm" icon="zap" onClick={() => setQuick(true)}>Quick actions</Button></span>
             <button type="button" aria-label="Quick actions" onClick={() => setQuick(true)} className={cx("grid h-10 w-10 place-items-center rounded-md text-slate-600 hover:bg-slate-100 sm:hidden", FOCUS)}><Icon name="zap" /></button>
             <Link href="/admin/notifications" aria-label={`Notifications${bell ? `, ${bell} unread` : ""}`} className={cx("relative grid h-10 w-10 place-items-center rounded-md text-slate-600 hover:bg-slate-100", FOCUS)}>
               <Icon name="bell" />
@@ -187,7 +194,7 @@ function ShellInner({ children }: { children: ReactNode }) {
           )}
         </header>
 
-        <main id="admin-main" tabIndex={-1} className="print-full mx-auto w-full max-w-[1360px] px-4 pb-12 pt-5 outline-none md:px-6">
+        <main id="admin-main" tabIndex={-1} className="print-full mx-auto w-full max-w-[1360px] px-4 pb-[calc(env(safe-area-inset-bottom)+5.5rem)] pt-5 outline-none md:px-6 lg:pb-12">
           {me?.demo && (
             <div className="no-print mb-4"><Notice2 text={<><b>Demo dataset.</b> Sample data with simulated heartbeats. <Link href="/admin/settings?tab=system" className="font-medium underline">Manage</Link></>} /></div>
           )}
@@ -196,6 +203,37 @@ function ShellInner({ children }: { children: ReactNode }) {
           )}
           {me || meError ? children : <div aria-busy="true" className="space-y-3"><Skeleton className="h-8 w-48" /><Skeleton className="h-32 w-full" /><Skeleton className="h-64 w-full" /></div>}
         </main>
+
+        {/* Phone/tablet bottom navigation */}
+        <nav aria-label="Primary" className="no-print pb-safe fixed inset-x-0 bottom-0 z-30 border-t border-slate-200 bg-white/95 shadow-[0_-4px_16px_-8px_rgba(15,23,42,0.15)] backdrop-blur lg:hidden">
+          <ul className="mx-auto grid max-w-xl grid-cols-5">
+            {bottomItems.map((n) => {
+              const active = isActive(path, n.href);
+              const badge = n.href === "/admin/notifications" ? (me?.alerts.critical ?? 0) || bell : 0;
+              return (
+                <li key={n.href}>
+                  <Link href={n.href} aria-current={active ? "page" : undefined}
+                    aria-label={badge > 0 ? `${SHORT[n.href] ?? n.label}, ${badge} new` : undefined}
+                    className={cx("relative flex min-h-[58px] flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors", FOCUS, active ? "text-blue-600" : "text-slate-500 hover:text-slate-900")}>
+                    {active && <span className="absolute inset-x-5 top-0 h-0.5 rounded-b bg-blue-600" aria-hidden />}
+                    <span className={cx("relative grid h-7 w-12 place-items-center rounded-full transition-colors", active && "bg-blue-50")}>
+                      <Icon name={n.icon} className="h-[22px] w-[22px]" strokeWidth={active ? 2.2 : 1.8} />
+                      {badge > 0 && <span className="absolute -top-1 right-1 grid min-w-4 place-items-center rounded-full bg-red-600 px-1 text-[9px] font-bold leading-4 text-white" aria-hidden>{badge > 99 ? "99+" : badge}</span>}
+                    </span>
+                    <span className="max-w-full truncate px-1">{SHORT[n.href] ?? n.label}</span>
+                  </Link>
+                </li>
+              );
+            })}
+            <li>
+              <button type="button" onClick={() => setDrawer(true)} aria-label="More sections" aria-expanded={drawer}
+                className={cx("flex min-h-[58px] w-full flex-col items-center justify-center gap-0.5 text-[11px] font-medium text-slate-500 hover:text-slate-900", FOCUS)}>
+                <span className="grid h-7 w-12 place-items-center"><Icon name="menu" className="h-[22px] w-[22px]" strokeWidth={1.8} /></span>
+                More
+              </button>
+            </li>
+          </ul>
+        </nav>
 
         <QuickActions open={quick} onClose={() => setQuick(false)} onDone={reload} navigate={(h) => { setQuick(false); router.push(h); }} />
       </div>

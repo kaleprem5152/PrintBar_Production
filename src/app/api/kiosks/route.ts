@@ -40,14 +40,9 @@ export async function GET() {
       return Response.json({ kiosks });
     }
   } catch {
-    /* fallback to default kiosks */
+    /* fall through: the landing page shows the configured kiosk site instead */
   }
 
-  return Response.json({
-    kiosks: [
-      { id: "PB-K01", name: "PrintBar Kiosk 01", location: "Central Library · Ground floor", state: "ready" },
-      { id: "PB-K02", name: "PrintBar Kiosk 02", location: "Engineering Block · Lobby", state: "ready" },
-      { id: "PB-K03", name: "PrintBar Kiosk 03", location: "Student Centre · Level 1", state: "ready" },
-    ],
-  });
+  // No made-up kiosks: an empty list makes the landing page show the configured site (site-config.ts).
+  return Response.json({ kiosks: [] });
 }
