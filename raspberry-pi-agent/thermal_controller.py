@@ -1,12 +1,19 @@
 """
 Thermal controller: decides when the cabinet fans (one relay, two AC fans) run.
 
+Control temperature ("temp" below):
+  FAN_TEMP_SOURCE=ds18b20 (default): CABINET AIR from the DS18B20 probe (temp_sensors.CabinetSensor).
+      The Pi CPU temperature is still read and reported separately (cpuTempC) and is a second ON demand
+      at/above FAN_CPU_ON_TEMP_C (70 C). It is never used in place of the cabinet value.
+  FAN_TEMP_SOURCE=cpu: the Pi CPU thermal zone (older behaviour, thresholds 65/55 C).
+
 Policy (fail-safe towards ventilation):
-  ON   when a print job is active  OR  CPU temp >= FAN_ON_TEMP_C (65 C)
-  ON   when the temperature cannot be read (fault 'temp_read_failed' is recorded)
-  OFF  only when NO job is active AND temp < FAN_OFF_TEMP_C (55 C) AND the cooldown
+  ON   when a print job is active  OR  temp >= FAN_ON_TEMP_C  OR  (ds18b20 mode) CPU >= FAN_CPU_ON_TEMP_C
+  ON   when the control temperature cannot be trusted (missing/CRC/malformed/out-of-range/timeout probe, or an
+       unreadable CPU zone in cpu mode); the specific fault code is recorded
+  OFF  only when NO job is active AND temp < FAN_OFF_TEMP_C AND the cooldown
        (FAN_COOLDOWN_SECONDS, default 120 s) has elapsed since the last moment any ON-demand existed.
-  Between 55 and 65 C the previous state is kept (hysteresis).
+  Between the OFF and ON thresholds the previous state is kept (hysteresis).
 
 Manual override: time limited, in memory only (an agent restart returns to automatic), capped by
 FAN_OVERRIDE_MAX_SECONDS. An override to OFF is cancelled immediately when a job is active, when the
@@ -33,6 +40,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from fan_config import FanConfig
 from gpio_manager import GpioError, GpioVerifyError, RelayDriver, create_backend
+from temp_sensors import CabinetSensor, SensorError
 
 logger = logging.getLogger("printbar.thermal")
 
@@ -40,6 +48,7 @@ TEMP_PLAUSIBLE_MIN_C = -20.0
 TEMP_PLAUSIBLE_MAX_C = 125.0
 GPIO_REOPEN_INTERVAL_S = 30.0
 STALL_MIN_S = 30.0
+CPU_BLOCK_MARGIN_C = 5.0   # ds18b20 mode: CPU within this of FAN_CPU_ON_TEMP_C still holds the cooldown
 
 
 def read_cpu_temp_c(path: str) -> float:
@@ -68,15 +77,29 @@ class ThermalController:
         config: FanConfig,
         driver: Optional[RelayDriver] = None,
         temp_reader: Optional[Callable[[], float]] = None,
+        cpu_reader: Optional[Callable[[], float]] = None,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], datetime] = _utcnow,
     ):
         self.cfg = config
         self._driver = driver
-        self._temp_reader = temp_reader or (lambda: read_cpu_temp_c(config.sensor_path))
+        self.cabinet_mode = config.temp_source == "ds18b20"
+        self.sensor: Optional[CabinetSensor] = None
+        if temp_reader is None:
+            if self.cabinet_mode:
+                self.sensor = CabinetSensor(config.w1_devices_dir, config.ds18b20_id)
+                temp_reader = self.sensor.read
+            else:
+                temp_reader = lambda: read_cpu_temp_c(config.sensor_path)  # noqa: E731
+        self._temp_reader = temp_reader
+        # CPU is a separate, secondary input only when the cabinet probe is the control input.
+        if self.cabinet_mode and cpu_reader is None:
+            cpu_reader = lambda: read_cpu_temp_c(config.sensor_path)  # noqa: E731
+        self._cpu_reader = cpu_reader if self.cabinet_mode else None
         self._clock = clock
         self._wall = wall_clock
         self._lock = threading.RLock()
+        self._read_lock = threading.Lock()
 
         self._started = False
         self._start_mono = clock()
@@ -84,8 +107,10 @@ class ThermalController:
         self._last_tick_mono: Optional[float] = None
         self._telemetry_wall: Optional[datetime] = None
         self._last_temp: Optional[float] = None
+        self._last_cpu: Optional[float] = None
         self._last_job_active = False
-        self._temp_fault = False
+        self._temp_fault: Optional[str] = None       # fault code of the control temperature, None = good
+        self._cpu_fault: Optional[str] = None        # ds18b20 mode only: 'cpu_temp_read_failed'
         self._gpio_fault: Optional[str] = None       # 'gpio_unavailable' | 'gpio_write_failed'
         self._config_fault: Optional[str] = None     # 'fake_backend_in_production'
         self._next_reopen_mono = 0.0
@@ -192,12 +217,34 @@ class ThermalController:
             value = float(self._temp_reader())
             if math.isnan(value) or value < TEMP_PLAUSIBLE_MIN_C or value > TEMP_PLAUSIBLE_MAX_C:
                 raise ValueError(f"implausible temperature {value}")
-            self._temp_fault = False
+            if self._temp_fault:
+                self._log("temp_read_recovered", previous=self._temp_fault, temp=round(value, 2))
+            self._temp_fault = None
             return value
         except Exception as exc:
-            if not self._temp_fault:
-                self._log("temp_read_failed", logging.ERROR, error=str(exc))
-            self._temp_fault = True
+            if isinstance(exc, SensorError):
+                code = exc.code
+            else:
+                code = "cabinet_sensor_read_error" if self.cabinet_mode else "temp_read_failed"
+            if self._temp_fault != code:
+                self._log("temp_read_failed", logging.ERROR, fault=code, error=str(exc),
+                          source="cabinet_ds18b20" if self.cabinet_mode else "cpu")
+            self._temp_fault = code
+            return None
+
+    def _read_cpu(self) -> Optional[float]:
+        if self._cpu_reader is None:
+            return None
+        try:
+            value = float(self._cpu_reader())
+            if math.isnan(value) or value < TEMP_PLAUSIBLE_MIN_C or value > TEMP_PLAUSIBLE_MAX_C:
+                raise ValueError(f"implausible CPU temperature {value}")
+            self._cpu_fault = None
+            return value
+        except Exception as exc:
+            if self._cpu_fault is None:
+                self._log("cpu_temp_read_failed", logging.WARNING, error=str(exc))
+            self._cpu_fault = "cpu_temp_read_failed"
             return None
 
     def _current_on(self) -> Optional[bool]:
@@ -205,9 +252,12 @@ class ThermalController:
             return self._driver.fan_on
         return None
 
-    def _decide(self, job_active: bool, temp: Optional[float], now: float) -> "tuple[bool, str]":
+    def _decide(self, job_active: bool, temp: Optional[float], now: float,
+                cpu: Optional[float] = None) -> "tuple[bool, str]":
         cfg = self.cfg
-        blocked = job_active or temp is None or temp >= cfg.off_temp_c
+        cpu_high = self.cabinet_mode and cpu is not None and cpu >= cfg.cpu_on_temp_c
+        cpu_warm = self.cabinet_mode and cpu is not None and cpu >= cfg.cpu_on_temp_c - CPU_BLOCK_MARGIN_C
+        blocked = job_active or temp is None or temp >= cfg.off_temp_c or cpu_warm
         if blocked:
             self._last_block_mono = now
 
@@ -226,6 +276,8 @@ class ThermalController:
                     why = "temp_read_failed"
                 elif temp >= cfg.on_temp_c:
                     why = "temp_high"
+                elif cpu_high:
+                    why = "cpu_temp_high"
                 if why:
                     self._log("override_cancelled", logging.WARNING, state="off", reason=why)
                     self._override = None
@@ -239,6 +291,8 @@ class ThermalController:
             return True, "temp_read_failed"
         if temp >= cfg.on_temp_c:
             return True, "temp_high"
+        if cpu_high:
+            return True, "cpu_temp_high"
         current = self._current_on()
         if temp >= cfg.off_temp_c:
             return (current is not False), "hysteresis_band"
@@ -252,8 +306,13 @@ class ThermalController:
     def tick(self, job_active: bool, now: Optional[float] = None) -> None:
         """One control step. Never raises."""
         try:
+            # Sensor reads happen OUTSIDE the state lock: a DS18B20 conversion takes ~0.75 s (up to the read
+            # timeout on a sick bus) and must not hold up heartbeat snapshots or override commands.
+            with self._read_lock:
+                temp = self._read_temp()
+                cpu = self._read_cpu()
             with self._lock:
-                self._tick_locked(bool(job_active), self._clock() if now is None else now)
+                self._tick_locked(bool(job_active), self._clock() if now is None else now, temp, cpu)
         except Exception as exc:  # last resort: a controller bug must not reach the print path
             logger.error("fan controller tick crashed: %s", exc, exc_info=True)
             try:
@@ -261,19 +320,19 @@ class ThermalController:
             except Exception:
                 pass
 
-    def _tick_locked(self, job_active: bool, now: float) -> None:
+    def _tick_locked(self, job_active: bool, now: float, temp: Optional[float], cpu: Optional[float]) -> None:
         self._last_tick_mono = now
         self._telemetry_wall = self._wall()
         self._last_job_active = job_active
-        temp = self._read_temp()
         self._last_temp = temp
+        self._last_cpu = cpu
 
         if self._stopped or not self.cfg.enabled or self._config_fault or self._driver is None:
             # Temperature is still reported; no relay is driven.
             self._log_fault_change()
             return
 
-        want_on, reason = self._decide(job_active, temp, now)
+        want_on, reason = self._decide(job_active, temp, now, cpu)
 
         if not self._driver.is_open:
             if now >= self._next_reopen_mono:
@@ -330,7 +389,9 @@ class ThermalController:
         if self._gpio_fault:
             faults.append(self._gpio_fault)
         if self._temp_fault:
-            faults.append("temp_read_failed")
+            faults.append(self._temp_fault)
+        if self._cpu_fault:
+            faults.append(self._cpu_fault)
         if include_stall and self._started and self.cfg.enabled and not self._stopped:
             ref = self._last_tick_mono if self._last_tick_mono is not None else self._start_mono
             if now - ref > max(STALL_MIN_S, 6 * self.cfg.interval_s):
@@ -343,8 +404,14 @@ class ThermalController:
             now = self._clock()
             drv_state = self._current_on() if (self.cfg.enabled and not self._stopped) else None
             fan_state = "unknown" if drv_state is None else ("on" if drv_state else "off")
+            def r1(v: Optional[float]) -> Optional[float]:
+                return None if v is None else round(v, 1)
+
             return {
-                "cpuTempC": None if self._last_temp is None else round(self._last_temp, 1),
+                # cpuTempC is ALWAYS the Pi CPU; cabinetTempC is ALWAYS the DS18B20 (null in cpu mode).
+                "cpuTempC": r1(self._last_cpu) if self.cabinet_mode else r1(self._last_temp),
+                "cabinetTempC": r1(self._last_temp) if self.cabinet_mode else None,
+                "tempSource": "cabinet_ds18b20" if self.cabinet_mode else "cpu",
                 "fanState": fan_state,
                 "controlMode": "override" if self._override_active(now) else "auto",
                 "lastTransitionAt": _iso(self._last_transition_wall),

@@ -111,6 +111,8 @@ export function sumStatuses(statusCounts: Record<string, number> | null | undefi
 
 export type ThermalView = {
   cpuTempC: number | null;
+  cabinetTempC: number | null;
+  tempSource: string | null;
   fanState: string | null;
   controlMode: string | null;
   lastTransitionAt: string | null;
@@ -137,6 +139,8 @@ export function extractThermal(kiosk: unknown): ThermalView | null {
   const t = raw as Record<string, unknown>;
   const view: ThermalView = {
     cpuTempC: numOrNull(t.cpuTempC),
+    cabinetTempC: numOrNull(t.cabinetTempC),
+    tempSource: str(t.tempSource),
     fanState: str(t.fanState),
     controlMode: str(t.controlMode),
     lastTransitionAt: str(t.lastTransitionAt),

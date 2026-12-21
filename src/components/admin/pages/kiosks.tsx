@@ -169,7 +169,9 @@ function KioskDetail({ id, listRow, onClose, onChanged }: { id: string | null; l
                     {thermal.fault && <Notice tone="bad" title="Cooling fault reported">{thermal.fault}</Notice>}
                     {thermalFresh?.state !== "current" && <Notice tone="warn" title={thermalFresh?.state === "stale" ? "Thermal telemetry is stale" : "Thermal telemetry has no timestamp"}>{thermalFresh?.state === "stale" ? `Last thermal report was ${relTime(thermal.telemetryAt)}. ` : ""}Values below are last known and may not reflect the current fan or temperature.</Notice>}
                     <dl className="grid grid-cols-2 gap-x-4 gap-y-3 rounded-lg border border-slate-200 p-3 md:grid-cols-3">
+                      <KV label="Cabinet temperature">{thermal.cabinetTempC != null ? `${thermal.cabinetTempC}°C` : UNAVAILABLE}</KV>
                       <KV label="CPU temperature">{thermal.cpuTempC != null ? `${thermal.cpuTempC}°C` : UNAVAILABLE}</KV>
+                      <KV label="Fan follows">{thermal.tempSource === "cabinet_ds18b20" ? "Cabinet sensor (DS18B20)" : thermal.tempSource === "cpu" ? "CPU temperature" : UNAVAILABLE}</KV>
                       <KV label="Fan state">{thermal.fanState ?? UNAVAILABLE}</KV>
                       <KV label="Control mode">{thermal.controlMode === "override" ? <Badge tone="warn">Override (manual)</Badge> : thermal.controlMode ?? UNAVAILABLE}</KV>
                       <KV label="Last transition">{thermal.lastTransitionAt ? `${dateTime(thermal.lastTransitionAt)}${thermal.lastTransitionReason ? `: ${thermal.lastTransitionReason}` : ""}` : UNAVAILABLE}</KV>
@@ -177,7 +179,7 @@ function KioskDetail({ id, listRow, onClose, onChanged }: { id: string | null; l
                       <KV label="Cooling fault">{thermal.fault ?? "None reported"}</KV>
                       <KV label="Thermal telemetry time">{thermal.telemetryAt ? `${dateTime(thermal.telemetryAt)} (${relTime(thermal.telemetryAt)})` : UNAVAILABLE}</KV>
                     </dl>
-                    <p className="text-xs text-slate-500">Fan override and return-to-automatic are on the Controls tab.</p>
+                    <p className="text-xs text-slate-500">Fan state is the relay command, not measured airflow. Fan override and return-to-automatic are on the Controls tab.</p>
                     </div>
                   ) : (
                     <Notice tone="neutral" title="Fan and cooling telemetry unavailable">

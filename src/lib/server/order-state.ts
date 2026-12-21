@@ -604,7 +604,12 @@ async function sweepOne<O extends SweepCandidate>(store: SweepStore<O>, orderId:
 /* ───────────────────────── device input validation ───────────────────────── */
 
 export type ThermalReport = {
+  /** Always the Raspberry Pi CPU temperature. */
   cpuTempC: number | null;
+  /** Always the DS18B20 cabinet-air probe; null when absent/faulty or the agent controls on CPU (older agents omit it). */
+  cabinetTempC: number | null;
+  /** Which input the fan control follows: "cabinet_ds18b20" | "cpu"; null for older agents. */
+  tempSource: "cabinet_ds18b20" | "cpu" | null;
   fanState: "on" | "off" | "unknown";
   controlMode: "auto" | "override";
   lastTransitionAt: string | null;
@@ -615,6 +620,8 @@ export type ThermalReport = {
 };
 
 export const THERMAL_ALERT_TEMP_C = 75;
+/** PROVISIONAL cabinet-air alert level (not a validated limit): fans should already be running well below it. */
+export const THERMAL_CABINET_ALERT_TEMP_C = 45;
 
 const isIso = (v: unknown): v is string => typeof v === "string" && v.length <= 40 && !Number.isNaN(Date.parse(v));
 
@@ -624,6 +631,10 @@ export function parseThermal(raw: unknown): ThermalReport | null {
   const t = raw as Record<string, unknown>;
   const temp = t.cpuTempC;
   if (!(temp === null || (typeof temp === "number" && Number.isFinite(temp) && temp >= -40 && temp <= 150))) return null;
+  const cab = t.cabinetTempC;
+  if (!(cab === undefined || cab === null || (typeof cab === "number" && Number.isFinite(cab) && cab >= -40 && cab <= 150))) return null;
+  const src = t.tempSource;
+  if (!(src === undefined || src === null || src === "cabinet_ds18b20" || src === "cpu")) return null;
   if (t.fanState !== "on" && t.fanState !== "off" && t.fanState !== "unknown") return null;
   if (t.controlMode !== "auto" && t.controlMode !== "override") return null;
   if (!(t.lastTransitionAt === null || isIso(t.lastTransitionAt))) return null;
@@ -633,6 +644,8 @@ export function parseThermal(raw: unknown): ThermalReport | null {
   if (!isIso(t.telemetryAt)) return null;
   return {
     cpuTempC: temp === null ? null : Math.round((temp as number) * 10) / 10,
+    cabinetTempC: typeof cab === "number" ? Math.round(cab * 10) / 10 : null,
+    tempSource: src === "cabinet_ds18b20" || src === "cpu" ? src : null,
     fanState: t.fanState,
     controlMode: t.controlMode,
     lastTransitionAt: t.lastTransitionAt as string | null,
@@ -645,8 +658,10 @@ export function parseThermal(raw: unknown): ThermalReport | null {
 
 export function thermalNeedsAlert(t: ThermalReport): { alert: boolean; details: string } {
   const hot = t.cpuTempC !== null && t.cpuTempC >= THERMAL_ALERT_TEMP_C;
-  if (!hot && !t.fault) return { alert: false, details: "" };
+  const cabinetHot = t.cabinetTempC !== null && t.cabinetTempC >= THERMAL_CABINET_ALERT_TEMP_C;
+  if (!hot && !cabinetHot && !t.fault) return { alert: false, details: "" };
   const parts: string[] = [];
+  if (cabinetHot) parts.push(`cabinet ${t.cabinetTempC} C (limit ${THERMAL_CABINET_ALERT_TEMP_C} C)`);
   if (hot) parts.push(`CPU ${t.cpuTempC} C (limit ${THERMAL_ALERT_TEMP_C} C)`);
   if (t.fault) parts.push(`fan/thermal fault: ${t.fault}`);
   parts.push(`fan ${t.fanState}, ${t.controlMode} mode`);

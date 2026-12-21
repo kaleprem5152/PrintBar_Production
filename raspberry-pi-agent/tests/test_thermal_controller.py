@@ -79,8 +79,15 @@ class ConfigTests(unittest.TestCase):
     def test_defaults(self):
         c = load_fan_config({})
         self.assertFalse(c.enabled)
-        self.assertEqual((c.on_temp_c, c.off_temp_c, c.cooldown_s), (65.0, 55.0, 120))
+        # The agent's default control input is the DS18B20 cabinet probe with provisional cabinet thresholds.
+        self.assertEqual(c.temp_source, "ds18b20")
+        self.assertEqual((c.on_temp_c, c.off_temp_c, c.cooldown_s), (35.0, 30.0, 120))
+        self.assertEqual(c.cpu_on_temp_c, 70.0)
+        self.assertIsNone(c.ds18b20_id)
+        self.assertEqual(c.w1_devices_dir, "/sys/bus/w1/devices")
+        self.assertEqual(c.sensor_path, "/sys/class/thermal/thermal_zone0/temp")
         self.assertEqual(c.wiring, "nc")
+        self.assertTrue(c.active_low, "the chosen 4-channel Songle board is low-level trigger")
         self.assertEqual(c.warnings, [])
 
     def test_valid_values_are_applied(self):
@@ -100,7 +107,7 @@ class ConfigTests(unittest.TestCase):
             "FAN_ON_TEMP_C_": "1",
         })
         self.assertEqual(c.gpio_pin, 17)
-        self.assertEqual(c.on_temp_c, 65.0)
+        self.assertEqual(c.on_temp_c, 35.0)
         self.assertEqual(c.cooldown_s, 120)
         self.assertEqual(c.wiring, "nc")
         self.assertFalse(c.enabled)
@@ -112,11 +119,15 @@ class ConfigTests(unittest.TestCase):
     def test_threshold_inversion_or_no_hysteresis_resets_both(self):
         for on, off in (("50", "60"), ("60", "59"), ("60", "60")):
             c = load_fan_config({"FAN_ON_TEMP_C": on, "FAN_OFF_TEMP_C": off})
+            self.assertEqual((c.on_temp_c, c.off_temp_c), (35.0, 30.0), (on, off))
+            c = load_fan_config({"FAN_TEMP_SOURCE": "cpu", "FAN_ON_TEMP_C": on, "FAN_OFF_TEMP_C": off})
             self.assertEqual((c.on_temp_c, c.off_temp_c), (65.0, 55.0), (on, off))
             self.assertTrue(any("must exceed" in w for w in c.warnings))
 
     def test_non_finite_numbers_rejected(self):
         c = load_fan_config({"FAN_ON_TEMP_C": "nan", "FAN_OFF_TEMP_C": "inf"})
+        self.assertEqual((c.on_temp_c, c.off_temp_c), (35.0, 30.0))
+        c = load_fan_config({"FAN_TEMP_SOURCE": "cpu", "FAN_ON_TEMP_C": "nan", "FAN_OFF_TEMP_C": "inf"})
         self.assertEqual((c.on_temp_c, c.off_temp_c), (65.0, 55.0))
 
     def test_there_is_no_setting_that_forces_the_fan_off(self):
@@ -467,7 +478,7 @@ class OverrideTests(unittest.TestCase):
 
 
 class TelemetryContractTests(unittest.TestCase):
-    KEYS = {"cpuTempC", "fanState", "controlMode", "lastTransitionAt", "lastTransitionReason",
+    KEYS = {"cpuTempC", "cabinetTempC", "tempSource", "fanState", "controlMode", "lastTransitionAt", "lastTransitionReason",
             "activeJob", "fault", "telemetryAt"}
     ISO = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$")
 

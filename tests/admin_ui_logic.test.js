@@ -102,6 +102,11 @@ test("thermal telemetry is only shown when the API provides it", () => {
   assert.equal(t.fault, null);
   assert.equal(extractThermal({ config: { thermal: { fanState: "off" } } }).fanState, "off");
   assert.equal(extractThermal({ thermal: { cpuTempC: "hot" } }), null, "non-numeric temperature is ignored, not coerced");
+  const c = extractThermal({ thermal: { cpuTempC: 50, cabinetTempC: 31.2, tempSource: "cabinet_ds18b20", fanState: "on" } });
+  assert.equal(c.cabinetTempC, 31.2);
+  assert.equal(c.cpuTempC, 50);
+  assert.equal(c.tempSource, "cabinet_ds18b20");
+  assert.equal(t.cabinetTempC, null, "older agents report no cabinet temperature");
 });
 
 test("manual review is counted only from requires_manual_review orders", () => {

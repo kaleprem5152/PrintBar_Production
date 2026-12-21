@@ -86,6 +86,51 @@ fi
 [[ -e /etc/sudoers.d/printbar ]] && wn "old /etc/sudoers.d/printbar still present: run install.sh to replace it with the polkit rule"
 [[ -f /etc/polkit-1/rules.d/50-printbar-cups.rules ]] && ok "polkit rule for cups restart present" || wn "polkit rule missing (cups restart command will fail)"
 
+section "Cooling (cabinet DS18B20 + fan relay)"
+FAN_SRC="$(env_get "${PB_ENV_FILE}" FAN_TEMP_SOURCE)"; FAN_SRC="${FAN_SRC:-ds18b20}"
+FAN_EN="$(env_get "${PB_ENV_FILE}" FAN_CONTROL_ENABLED)"; FAN_EN="${FAN_EN:-false}"
+info "FAN_TEMP_SOURCE=${FAN_SRC}  FAN_CONTROL_ENABLED=${FAN_EN}"
+# A cooling problem is a FAIL once fan control is enabled; before commissioning it is a WARN.
+cool_bad() { if [[ "${FAN_EN,,}" =~ ^(1|true|yes|on)$ ]]; then bad "$@"; else wn "$@"; fi; }
+if [[ "${FAN_SRC,,}" == "ds18b20" ]]; then
+    W1_CFG=""
+    for c in /boot/firmware/config.txt /boot/config.txt; do [[ -f "${c}" ]] && { W1_CFG="${c}"; break; }; done
+    if [[ -n "${W1_CFG}" ]] && grep -Eq '^[[:space:]]*dtoverlay=w1-gpio' "${W1_CFG}"; then
+        ok "1-Wire overlay present in ${W1_CFG}"
+    else
+        cool_bad "1-Wire overlay missing: re-run install.sh (or raspi-config -> Interface Options -> 1-Wire), then reboot"
+    fi
+    if [[ -x "${PB_CURRENT}/venv/bin/python" ]]; then
+        W1_OUT="$(PYTHONPATH="${PB_CURRENT}" "${PB_CURRENT}/venv/bin/python" - "$(env_get "${PB_ENV_FILE}" FAN_DS18B20_ID)" <<'PY' 2>&1
+import sys
+from temp_sensors import CabinetSensor, SensorError, discover_ds18b20
+print("probes on bus: " + (", ".join(discover_ds18b20()) or "none"))
+try:
+    s = CabinetSensor(sensor_id=(sys.argv[1].strip().lower() or None))
+    print("OK cabinet %.2f C (probe %s)" % (s.read(), s.last_id))
+except SensorError as e:
+    print("FAULT " + str(e))
+PY
+)"
+        info "$(head -n1 <<<"${W1_OUT}")"
+        if grep -q '^OK ' <<<"${W1_OUT}"; then ok "$(grep '^OK ' <<<"${W1_OUT}" | sed 's/^OK //')"
+        else cool_bad "cabinet sensor: $(tail -n1 <<<"${W1_OUT}" | sed 's/^FAULT //') (fans are forced ON while this persists, once fan control is enabled)"; fi
+    fi
+else
+    wn "FAN_TEMP_SOURCE=${FAN_SRC}: fans follow the Pi CPU temperature, not cabinet air"
+fi
+if [[ -x "${PB_CURRENT}/venv/bin/python" ]]; then
+    "${PB_CURRENT}/venv/bin/python" -c "import lgpio" 2>/dev/null && ok "lgpio importable (fan relay backend)" \
+        || wn "lgpio not importable: sudo apt install python3-lgpio (needed only once FAN_CONTROL_ENABLED=true)"
+fi
+id -nG "${PB_SERVICE_USER}" 2>/dev/null | grep -qw gpio && ok "service user in group gpio" \
+    || wn "service user '${PB_SERVICE_USER}' not in group gpio (fan relay needs it): re-run install.sh"
+if [[ "${FAN_EN,,}" =~ ^(1|true|yes|on)$ ]]; then
+    ok "fan control ENABLED (only correct after commissioning, docs/FAN_CONTROL.md section 5)"
+else
+    info "fan control disabled: relay not driven (expected until commissioning)"
+fi
+
 section "Summary"
 echo "PASS: ${PASS_N}  WARN: ${WARN_N}  FAIL: ${FAIL_N}"
 [[ ${FAIL_N} -eq 0 ]]

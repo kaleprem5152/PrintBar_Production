@@ -54,7 +54,7 @@ class PolicyStaticTests(unittest.TestCase):
         import re
         shipped = set(re.search(r"PY_FILES=\(([^)]*)\)", read("release/build-release.sh")).group(1).split())
         mods = set()
-        for f in ("agent.py", "thermal_controller.py", "gpio_manager.py", "fan_config.py"):
+        for f in ("agent.py", "thermal_controller.py", "gpio_manager.py", "fan_config.py", "temp_sensors.py"):
             for m in re.finditer(r"(?m)^(?:from|import)\s+([a-z_]+)", read(f)):
                 if (AGENT_DIR / f"{m.group(1)}.py").exists():
                     mods.add(f"{m.group(1)}.py")

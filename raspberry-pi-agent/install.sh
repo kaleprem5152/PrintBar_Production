@@ -17,6 +17,7 @@
 #   --skip-pairing          Install without pairing (agent starts DEGRADED until `printbar pair`).
 #   --skip-printers         Do not touch CUPS queues.
 #   --allow-insecure        Allow pairing over plain http (LAN test only).
+#   --skip-onewire          Do not enable the 1-Wire bus for the DS18B20 cabinet sensor in config.txt.
 #   --units-only            Re-render and reload the systemd units only (used by `printbar repair`).
 #   -y, --yes               Never prompt.
 #   -h, --help              This text.
@@ -34,9 +35,10 @@ SERVER_URL="${PRINTBAR_SERVER_URL:-}"
 PAIRING_CODE="${PRINTBAR_PAIRING_CODE:-}"
 KIOSK_USER_ARG="${KIOSK_USER:-}"
 K_IP="${KYOCERA_IP:-}"; C_IP="${CANON_IP:-}"
-SKIP_KIOSK=0; SKIP_PAIRING=0; SKIP_PRINTERS=0; ALLOW_INSECURE=0; UNITS_ONLY=0; ASSUME_YES=0
+SKIP_KIOSK=0; SKIP_PAIRING=0; SKIP_PRINTERS=0; ALLOW_INSECURE=0; UNITS_ONLY=0; ASSUME_YES=0; SKIP_ONEWIRE=0
+ONEWIRE_REBOOT=0
 
-usage() { sed -n '2,29p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -49,6 +51,7 @@ while [[ $# -gt 0 ]]; do
         --skip-pairing)   SKIP_PAIRING=1 ;;
         --skip-printers)  SKIP_PRINTERS=1 ;;
         --allow-insecure) ALLOW_INSECURE=1 ;;
+        --skip-onewire)   SKIP_ONEWIRE=1 ;;
         --units-only)     UNITS_ONLY=1 ;;
         -y|--yes)         ASSUME_YES=1 ;;
         -h|--help)        usage; exit 0 ;;
@@ -124,6 +127,41 @@ install_chromium_policy() {
     rm -f "${tmp}"
     if [[ -r "$(dirname "${src}")/offline.html" ]]; then
         install -m 0644 -o root -g root "$(dirname "${src}")/offline.html" /usr/share/printbar/kiosk/offline.html
+    fi
+}
+
+# Cabinet cooling: the DS18B20 probe (DATA on GPIO4 = physical pin 7, 4.7k pull-up to 3.3V) needs the kernel
+# 1-Wire bus. Idempotent: appends `dtoverlay=w1-gpio,gpiopin=4` under an [all] section only when no w1-gpio
+# overlay is present, after a timestamped backup. Takes effect after a reboot. Never fails the install.
+configure_onewire() {
+    local src cfg="" c
+    src="$(env_get "${PB_ENV_FILE}" FAN_TEMP_SOURCE)"; src="${src:-ds18b20}"
+    if [[ "${src,,}" != "ds18b20" ]]; then
+        info "FAN_TEMP_SOURCE=${src}: not enabling 1-Wire (cabinet DS18B20 not in use)"
+        return 0
+    fi
+    for c in ${PB_BOOT_CONFIG:-} /boot/firmware/config.txt /boot/config.txt; do
+        if [[ -f "${c}" ]]; then cfg="${c}"; break; fi
+    done
+    if [[ -z "${cfg}" ]]; then
+        warn "config.txt not found: enable 1-Wire by hand (sudo raspi-config -> Interface Options -> 1-Wire), then reboot"
+        return 0
+    fi
+    if grep -Eq '^[[:space:]]*dtoverlay=w1-gpio' "${cfg}"; then
+        local line; line="$(grep -E '^[[:space:]]*dtoverlay=w1-gpio' "${cfg}" | head -n1 | tr -d '[:space:]')"
+        if [[ "${line}" == "dtoverlay=w1-gpio" || "${line}" == *"gpiopin=4"* ]]; then
+            pass "1-Wire already enabled in ${cfg} (${line})"
+        else
+            warn "1-Wire is enabled on a different pin in ${cfg} (${line}); the PrintBar wiring uses GPIO4 (physical pin 7)"
+        fi
+        return 0
+    fi
+    cp -a "${cfg}" "${cfg}.printbar-bak.$(date +%Y%m%d%H%M%S)" || { warn "could not back up ${cfg}; 1-Wire NOT enabled"; return 0; }
+    if printf '\n[all]\n# PrintBar: DS18B20 cabinet temperature probe, DATA on GPIO4 (physical pin 7)\ndtoverlay=w1-gpio,gpiopin=4\n' >> "${cfg}"; then
+        ONEWIRE_REBOOT=1
+        pass "1-Wire enabled in ${cfg} (dtoverlay=w1-gpio,gpiopin=4): REBOOT REQUIRED before the cabinet sensor appears"
+    else
+        warn "could not write ${cfg}; enable 1-Wire by hand (sudo raspi-config -> Interface Options -> 1-Wire)"
     fi
 }
 
@@ -205,6 +243,10 @@ PKGS=(python3 python3-venv python3-pip python3-cups cups cups-client cups-ipp-ut
 if ! apt-cache show polkitd >/dev/null 2>&1; then
     PKGS=("${PKGS[@]/polkitd/policykit-1}")
 fi
+# Cooling hardware: lgpio drives the fan relay on the Pi 5; gpiod provides `gpiodetect` for commissioning.
+for p in python3-lgpio gpiod; do
+    if apt-cache show "${p}" >/dev/null 2>&1; then PKGS+=("${p}"); else warn "apt package ${p} not available (fan relay control needs python3-lgpio on a Pi 5)"; fi
+done
 if [[ ${SKIP_KIOSK} -eq 0 ]]; then
     PKGS+=(unclutter)
     if apt-cache show chromium >/dev/null 2>&1; then PKGS+=(chromium); else PKGS+=(chromium-browser); fi
@@ -385,6 +427,13 @@ install -d -m 0755 /etc/systemd/journald.conf.d
 install -m 0644 -o root -g root "${PB_CURRENT}/packaging/journald-printbar.conf" /etc/systemd/journald.conf.d/printbar.conf
 systemctl restart systemd-journald >/dev/null 2>&1 || true
 
+# --- 8b. cooling: 1-Wire bus for the DS18B20 cabinet sensor ---------------------------------------
+if [[ ${SKIP_ONEWIRE} -eq 0 ]]; then
+    configure_onewire
+else
+    info "Skipping 1-Wire configuration (--skip-onewire)"
+fi
+
 # --- 9. systemd units, start agent -----------------------------------------------------------------------
 # Fan relay GPIO (Pi 5, lgpio): the agent user needs the 'gpio' group. Only when the group exists (Pi OS);
 # a missing group must never break the install. Takes effect when the agent restarts just below.
@@ -436,3 +485,7 @@ echo
 pass "PrintBar ${VERSION_STR} installation finished"
 info "Check:  printbar status      Detail: printbar diagnose      Logs: printbar logs"
 info "Printers missing? Connect/power them, then: sudo printbar repair"
+info "Cooling: 'sudo printbar diagnose' (section Cooling) shows the cabinet sensor. Fan relay control stays disabled until commissioning (FAN_CONTROL_ENABLED=false)."
+if [[ ${ONEWIRE_REBOOT} -eq 1 ]]; then
+    warn "1-Wire was just enabled: run 'sudo reboot' so the DS18B20 cabinet sensor appears."
+fi
