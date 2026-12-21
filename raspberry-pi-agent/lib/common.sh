@@ -146,12 +146,14 @@ pb_python_user() {
     local kq cq kip cip
     kq=$(env_get "${PB_ENV_FILE}" KYOCERA_QUEUE); cq=$(env_get "${PB_ENV_FILE}" CANON_QUEUE)
     kip=$(env_get "${PB_ENV_FILE}" KYOCERA_IP);   cip=$(env_get "${PB_ENV_FILE}" CANON_IP)
-    runuser -u "${PB_SERVICE_USER}" -- env \
+    # Run from / : the caller's working directory (e.g. a 0700 home directory on Raspberry Pi OS Trixie)
+    # may be unreadable for the service user, and python-dotenv's find_dotenv() then fails at import.
+    ( cd / && runuser -u "${PB_SERVICE_USER}" -- env \
         PYTHONPATH="${PB_CURRENT}" \
         LOCAL_DATA_DIR="${PB_DATA_DIR}" DOCUMENT_STORAGE_DIR="${PB_DATA_DIR}/jobs" \
         KYOCERA_QUEUE="${kq:-${PB_KYOCERA_QUEUE_DEFAULT}}" CANON_QUEUE="${cq:-${PB_CANON_QUEUE_DEFAULT}}" \
         KYOCERA_IP="${kip}" CANON_IP="${cip}" \
-        "${py}" "$@"
+        "${py}" "$@" )
 }
 
 # Atomic symlink switch: set_symlink TARGET LINK
