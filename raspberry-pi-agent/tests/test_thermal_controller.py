@@ -87,6 +87,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(c.w1_devices_dir, "/sys/bus/w1/devices")
         self.assertEqual(c.sensor_path, "/sys/class/thermal/thermal_zone0/temp")
         self.assertEqual(c.wiring, "nc")
+        self.assertTrue(c.active_low, "the chosen 4-channel Songle board is low-level trigger")
         self.assertEqual(c.warnings, [])
 
     def test_valid_values_are_applied(self):

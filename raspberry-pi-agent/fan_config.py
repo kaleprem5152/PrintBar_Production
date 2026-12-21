@@ -25,7 +25,10 @@ DEFAULT_ENABLED = False                 # off until the relay is commissioned (d
 DEFAULT_BACKEND = "lgpio"               # lgpio | fake
 DEFAULT_GPIO_CHIP = 0                   # UNVERIFIED: some Pi 5 kernels expose the 40-pin header as gpiochip4
 DEFAULT_GPIO_PIN = 17                   # BCM numbering (physical pin 11)
-DEFAULT_ACTIVE_LOW = False              # True: GPIO LOW energises the relay coil (many opto relay boards)
+# True: GPIO LOW energises the relay coil. The kiosk's chosen board (generic 4-channel 5V module with Songle
+# SRD-05VDC-SL-C relays, header Vcc/In1-In4/Gnd) is a low-level-trigger type, so True is the default.
+# UNVERIFIED on the actual board: commissioning measures it (docs/FAN_CONTROL.md section 3a).
+DEFAULT_ACTIVE_LOW = True
 DEFAULT_WIRING = "nc"                   # nc: fan ON when relay de-energised (fail-safe); no: fan ON when energised
 DEFAULT_TEMP_SOURCE = "ds18b20"        # ds18b20 (cabinet air, intended) | cpu (Pi CPU thermal zone)
 # PROVISIONAL cabinet-air thresholds: conservative because the printers' own ambient limits are low (check each

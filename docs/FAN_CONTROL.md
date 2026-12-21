@@ -127,6 +127,53 @@ diagram and does not make that work safe.
 7. Relay polarity: set `FAN_RELAY_ACTIVE_LOW=true` for boards that energise on a LOW input. Wrong polarity inverts the
    fans, which is why the commissioning test below is mandatory.
 
+## 3a. The relay board in use
+
+Identified from the owner's photo (2026-12-21): a generic **4-channel 5V relay module** with four Songle
+`SRD-05VDC-SL-C` relays (contacts marked 10A 250VAC / 10A 125VAC / 10A 30VDC / 10A 28VDC), a 6-pin header
+`Vcc In1 In2 In3 In4 Gnd`, one red LED per channel and a green power LED. The board maker is not printed. **No JD-VCC
+jumper is visible**, so the input side and the relay coils share the one `Vcc` supply.
+
+**Only channel 1 is used.** One relay switches both fans together. Leave `In2`-`In4` unconnected; their LEDs must stay dark.
+
+### Low-voltage connections (Pi side only)
+
+| Relay board pin | Raspberry Pi 5 header |
+|---|---|
+| `Vcc` | 5V, physical pin 2 (the relay coils need 5V; never 3.3V) |
+| `Gnd` | GND, physical pin 6 (pin 9 is the DS18B20's ground) |
+| `In1` | GPIO17, physical pin 11 |
+
+The DS18B20 uses pins 1, 7 and 9 (section 0). Nothing else is needed on the Pi side.
+
+### Settings for this board
+`FAN_RELAY_ACTIVE_LOW=true` (default) and `FAN_RELAY_WIRING=nc` (default), so:
+
+| Fans should be | GPIO17 | Relay coil / red LED | COM-NC contact |
+|---|---|---|---|
+| ON (also: Pi off, agent stopped, startup) | HIGH 3.3V | de-energised / off | closed, fans run |
+| OFF (cool, no job, cooldown done) | LOW 0V | energised / on | open, fans stop |
+
+The coil is energised only while the fans are meant to be OFF. The Songle datasheet gives about 0.36 W coil power,
+roughly 70 mA at 5V for one channel, which the Pi 5's 5V header pin normally supplies with the official PSU
+(**unverified on this kiosk**).
+
+### Points to check on the real board (not verifiable from a photo)
+1. **Trigger level.** These boards are usually low-level trigger. Check it with mains disconnected and the board
+   powered from the Pi: briefly touch `In1` to GND. The relay must click and the red LED must light. If it only reacts
+   to 3.3V instead, set `FAN_RELAY_ACTIVE_LOW=false`.
+2. **3.3V release.** The Pi drives `In1` with 3.3V, not 5V. With GPIO17 HIGH, the relay must be fully released, with the
+   red LED completely dark and COM-NC closed. If the LED glows or the relay stays pulled in at 3.3V, **do not enable
+   fan control**. The board then needs a small hardware change, such as a transistor driver or a board with a JD-VCC
+   jumper, decided with the mentor or electrician. Never pull `In1` up to 5V or connect 5V to any GPIO.
+3. **Terminals.** Each relay has three screw terminals, NO, COM and NC. The order is printed on the PCB. Confirm it with
+   a continuity meter, board unpowered: COM-NC is closed and COM-NO is open. The fans' switched line goes through **COM
+   and NC** of relay 1.
+4. **Rating.** The two fans draw 0.36 A together while running, which is small against the 10A marking. However, the
+   10A figure is a general/resistive rating, the fans' starting current is unknown, and cheap boards have little
+   spacing between the mains terminals and the low-voltage side. The electrician confirms that the relay and board are
+   suitable for this motor load and installs them in an insulated enclosure (section 3).
+
 ## 4. Software setup (Pi 5)
 1. `sudo apt install python3-lgpio` (apt, not pip; the agent venv uses system site packages).
 2. The installer adds the agent user to group `gpio` when that group exists (Pi OS). Verify: `id printbar` (or the
@@ -146,9 +193,9 @@ Do these in order; stop at the first failure. Record results in `HARDWARE_COMMIS
    within seconds. Unplug its DATA lead: the heartbeat fault becomes `cabinet_sensor_missing` or
    `cabinet_sensor_disconnected`. Plug it back: the fault clears.
 
-1. **Dead test, mains OFF:** with `FAN_CONTROL_ENABLED=true`, start the agent. Listen for relay click; measure the
-   relay contacts with a continuity meter: with the agent just started (fan ON requested) the fan contact must be
-   **closed**. Stop the agent: the contact state after release is written down (this is the fail-safe result).
+1. **Dead test, mains OFF:** first do the four board checks in section 3a. Then, with `FAN_CONTROL_ENABLED=true`,
+   start the agent. Listen for the relay click and measure the relay contacts with a continuity meter. With the agent
+   just started (fan ON requested), relay 1's red LED must be off and COM-NC must be **closed**. Stop the agent: the contact state after release is written down (this is the fail-safe result).
 2. Run `sudo systemctl restart printbar-agent` and confirm the journal shows `transition ... startup_safe_default` and the
    heartbeat shows `fanState: "on"`.
 3. `fan_override off 120`: contact opens, `controlMode: override`. After 120 s it returns to `auto` and the contact closes
