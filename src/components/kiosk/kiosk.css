@@ -28,16 +28,22 @@ body:has(.kiosk-stage) {
   display: none;
 }
 
-/* Visible focus on a keyboard-only device: thick two-tone ring that works on light and dark buttons. */
+/* Focus ring for keyboard use. KioskApp sets data-input="touch" while the customer uses touch. */
 .kiosk-stage :focus {
   outline: none;
 }
 
-.kiosk-stage :focus-visible,
-.kiosk-stage [data-focus-ring="true"] {
-  outline: 6px solid #1d4ed8;
-  outline-offset: 4px;
-  box-shadow: 0 0 0 4px #ffffff;
+.kiosk-stage :focus-visible {
+  outline: 5px solid #f2542d;
+  outline-offset: 5px;
+}
+
+.kiosk-stage [data-input="touch"] :focus-visible {
+  outline: none;
+}
+
+.kiosk-stage [data-input="touch"] .kiosk-keycap {
+  display: none;
 }
 
 @media (prefers-reduced-motion: reduce) {

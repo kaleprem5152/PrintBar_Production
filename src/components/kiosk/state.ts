@@ -422,7 +422,7 @@ export function reduce(s: KioskState, e: KioskEvent): KioskState {
   }
 }
 
-/* ---------- Action bar ---------- */
+/* ---------- Actions ---------- */
 
 export type ActionId = "back" | "continue" | "confirm" | "cancel" | "home" | "retry" | "scan";
 export type ActionSpec = {
@@ -435,7 +435,7 @@ export type ActionSpec = {
   event: KioskEvent;
 };
 
-/** Buttons for the bottom bar (or the leave-confirmation modal). Every enabled action has a real event. */
+/** Buttons of the current screen (or the leave-confirmation modal). Every enabled action has a real event. */
 export function actionsFor(s: KioskState): ActionSpec[] {
   if (s.modal === "leave") {
     return [
@@ -448,7 +448,7 @@ export function actionsFor(s: KioskState): ActionSpec[] {
     case "welcome":
       return [
         { id: "scan", label: "I need to upload a file", disabled: false, variant: "secondary", event: { type: "SHOW_SCAN" } },
-        { id: "continue", label: "Start", disabled: false, hint: "Enter", variant: "primary", event: { type: "START" } },
+        { id: "continue", label: "Start Printing", disabled: false, hint: "Enter", variant: "primary", event: { type: "START" } },
       ];
     case "scan":
       return [
@@ -459,7 +459,7 @@ export function actionsFor(s: KioskState): ActionSpec[] {
       const ready = s.pin.length === PIN_LENGTH && s.pinNotice !== "locked" && s.online && !s.pending;
       return [
         { id: "back", label: "Back", disabled: false, hint: "Esc", variant: "secondary", event: { type: "BACK" } },
-        { id: "continue", label: "Continue", disabled: !ready, hint: "Enter", variant: "primary", event: { type: "SUBMIT_PIN" } },
+        { id: "continue", label: "Confirm", disabled: !ready, hint: "Enter", variant: "primary", event: { type: "SUBMIT_PIN" } },
       ];
     }
     case "verifying":

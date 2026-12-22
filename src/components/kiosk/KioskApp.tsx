@@ -5,7 +5,6 @@ import { pollJobRequest, pricingRequest, startJobRequest, statusRequest, verifyP
 import { COMPLETED_RETURN_S, idleDecision, secondsUntilReset } from "./idle";
 import { KIOSK_KEY_EVENT, keyEventToInput, parseExternalKeyName, shouldPreventDefaultForInput, type KioskInput } from "./input";
 import {
-  ActionBar,
   CompletedScreen,
   ConfirmScreen,
   IdleWarning,
@@ -16,7 +15,6 @@ import {
   ProblemScreen,
   ScanScreen,
   SummaryScreen,
-  VerifyingScreen,
   WelcomeScreen,
 } from "./screens";
 import {
@@ -47,6 +45,10 @@ function safeSession(op: "get" | "set" | "remove", value?: string): string | nul
   return null;
 }
 
+function setInputMode(root: HTMLElement | null, mode: "touch" | "keys") {
+  if (root) root.dataset.input = mode;
+}
+
 export function KioskApp() {
   const [state, dispatch] = useReducer(reduce, undefined, initialState);
   // Only used to build the QR code in a client effect, never rendered as markup (no hydration mismatch).
@@ -64,6 +66,8 @@ export function KioskApp() {
   });
   useEffect(() => {
     lastActivity.current = Date.now();
+    // kiosk.css shows key names and the focus ring only while keys are in use.
+    setInputMode(rootRef.current, window.matchMedia("(any-pointer: coarse)").matches ? "touch" : "keys");
   }, []);
 
   /* ---------- printer + network heartbeat ---------- */
@@ -225,7 +229,7 @@ export function KioskApp() {
       }
       case "nav": {
         const scope = s.modal ? "[data-kiosk-modal]" : "[data-kiosk-actions]";
-        const btns = Array.from(rootRef.current?.querySelectorAll<HTMLButtonElement>(`${scope} button:not(:disabled)`) ?? []);
+        const btns = Array.from(rootRef.current?.querySelectorAll<HTMLButtonElement>(`${scope} [data-kiosk-action]:not(:disabled)`) ?? []);
         if (!btns.length) return;
         const at = btns.indexOf(document.activeElement as HTMLButtonElement);
         const next = i.dir === "next" ? (at + 1) % btns.length : (at - 1 + btns.length) % btns.length;
@@ -238,6 +242,7 @@ export function KioskApp() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       lastActivity.current = Date.now();
+      setInputMode(rootRef.current, "keys");
       const s = stateRef.current;
       if (s.idleWarning) {
         // First key only dismisses the warning.
@@ -265,11 +270,13 @@ export function KioskApp() {
     };
     const onExternal = (e: Event) => {
       lastActivity.current = Date.now();
+      setInputMode(rootRef.current, "keys");
       const input = parseExternalKeyName((e as CustomEvent).detail);
       if (input) handleInput(input, null);
     };
-    const onPointer = () => {
+    const onPointer = (e: PointerEvent) => {
       lastActivity.current = Date.now();
+      if (e.pointerType === "touch") setInputMode(rootRef.current, "touch");
       if (stateRef.current.idleWarning) dispatch({ type: "ACTIVITY" });
     };
     window.addEventListener("keydown", onKey);
@@ -296,8 +303,8 @@ export function KioskApp() {
 
   /* ---------- render ---------- */
   const onAction = (a: ActionSpec) => dispatch(a.event);
-  const bar = <ActionBar actions={actionsFor({ ...state, modal: null })} onAction={onAction} />;
-  const common = { printer: state.printer, online: state.online, bar } as const;
+  const actions = actionsFor({ ...state, modal: null });
+  const common = { printer: state.printer, online: state.online, actions, onAction } as const;
   const order = state.order;
 
   let screen: React.ReactNode;
@@ -309,11 +316,24 @@ export function KioskApp() {
       screen = <ScanScreen {...common} url={`${origin}/print`} />;
       break;
     case "pin":
-      screen = <PinScreen {...common} digits={state.pin} notice={state.pinNotice} attemptsLeft={MAX_PIN_ATTEMPTS_UI - state.attempts} />;
+    case "verifying": {
+      // One component for both, so submitting does not redraw the screen. The typed PIN is already
+      // cleared while it is being checked: only four dots are drawn.
+      const checking = state.screen === "verifying";
+      screen = (
+        <PinScreen
+          {...common}
+          digits={checking ? "****" : state.pin}
+          checking={checking}
+          notice={state.pinNotice}
+          attemptsLeft={MAX_PIN_ATTEMPTS_UI - state.attempts}
+          onKey={(digit) => dispatch({ type: "INPUT_DIGIT", digit })}
+          onBackspace={() => dispatch({ type: "INPUT_BACKSPACE" })}
+          onClear={() => dispatch({ type: "INPUT_CLEAR" })}
+        />
+      );
       break;
-    case "verifying":
-      screen = <VerifyingScreen {...common} />;
-      break;
+    }
     case "summary":
       screen = order ? <SummaryScreen {...common} order={order} /> : <ProblemScreen {...common} kind="order_not_found" />;
       break;
@@ -335,7 +355,7 @@ export function KioskApp() {
 
   return (
     <div ref={rootRef} tabIndex={-1} className="relative h-[800px] w-[1280px] overflow-hidden" style={{ outline: "none" }}>
-      <div key={state.screen} className="h-full w-full" inert={!!state.modal}>
+      <div key={state.screen === "verifying" ? "pin" : state.screen} className="animate-fade-in h-full w-full" inert={!!state.modal}>
         {screen}
       </div>
       {state.idleWarning && <IdleWarning seconds={idleLeft} />}
