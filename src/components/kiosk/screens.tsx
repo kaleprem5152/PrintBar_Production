@@ -30,13 +30,14 @@ type Common = {
 
 /* ---------- Shell ---------- */
 
-const PRINTER_CHIP: Record<PrinterState | "printing", { text: string; dot: string; bg: string }> = {
-  ready: { text: "Printer ready", dot: "#14925f", bg: "#e8f6ef" },
-  printing: { text: "Printing", dot: "#f2542d", bg: "#fff0ea" },
-  paper_out: { text: "Out of paper", dot: "#d98a00", bg: "#fff4dc" },
-  paper_jam: { text: "Paper jam", dot: "#d6342c", bg: "#fdecea" },
-  offline: { text: "Printer offline", dot: "#d6342c", bg: "#fdecea" },
-  error: { text: "Printer error", dot: "#d6342c", bg: "#fdecea" },
+/** Header status: plain text, coloured only when something needs attention. */
+const PRINTER_STATUS: Record<PrinterState | "printing", { text: string; tone: string }> = {
+  ready: { text: "Printer ready", tone: MUTED },
+  printing: { text: "Printing", tone: INK },
+  paper_out: { text: "Out of paper", tone: "#8a5300" },
+  paper_jam: { text: "Paper jam", tone: "#c22d25" },
+  offline: { text: "Printer offline", tone: "#c22d25" },
+  error: { text: "Printer error", tone: "#c22d25" },
 };
 
 const STEPS = ["PIN", "Review", "Print", "Collect"];
@@ -84,7 +85,7 @@ export function Shell({
     const id = setInterval(on, 15000);
     return () => clearInterval(id);
   }, []);
-  const chip = online ? PRINTER_CHIP[printing && printer === "ready" ? "printing" : printer] : { text: "Reconnecting", dot: "#b26f00", bg: "#fff4dc" };
+  const status = online ? PRINTER_STATUS[printing && printer === "ready" ? "printing" : printer] : { text: "Reconnecting", tone: "#8a5300" };
   return (
     <div
       className="flex h-[800px] w-[1280px] flex-col overflow-hidden text-[#0f1217]"
@@ -102,14 +103,13 @@ export function Shell({
           <span className="text-[30px] font-semibold tracking-tight">PrintBar</span>
         </div>
         {step != null && <Stepper step={step} />}
-        <div className="flex items-center gap-4">
-          <span className="flex items-center gap-3 rounded-full px-5 py-2.5 text-[22px] font-semibold" style={{ background: chip.bg }} role="status">
-            <span className="h-3 w-3 rounded-full" style={{ background: chip.dot, animation: chip.text === "Printing" ? "blink 1s infinite" : undefined }} />
-            {chip.text}
+        <div className="flex items-center text-[22px] font-medium">
+          <span className="flex items-center gap-2.5" style={{ color: status.tone }} role="status">
+            <Icon name={online ? "printer" : "wifi"} size={26} strokeWidth={2} />
+            {status.text}
           </span>
-          <span className="w-[68px] text-right text-[22px] font-medium tabular-nums" style={{ color: MUTED }}>
-            {time}
-          </span>
+          <span className="mx-5 h-6 w-[2px] bg-[#d4d7dc]" aria-hidden="true" />
+          <span className="font-semibold tabular-nums">{time}</span>
         </div>
       </header>
       <div data-kiosk-actions className="relative min-h-0 flex-1 overflow-hidden">
@@ -400,7 +400,7 @@ export function SummaryScreen({ order, printer, online, actions, onAction }: Com
     <Shell printer={printer} online={online} step={1}>
       <div className="grid h-full grid-cols-[1fr_420px] gap-10 pb-10 pl-12 pr-10">
         <div className="flex min-w-0 flex-col justify-center">
-          <p className="flex w-fit items-center gap-2.5 rounded-full bg-[#e8f6ef] px-5 py-2 text-[22px] font-semibold text-[#0b6b45]">
+          <p className="flex w-fit items-center gap-2.5 text-[24px] font-semibold text-[#0b6b45]">
             <Icon name="check" size={24} strokeWidth={3} /> PIN verified
           </p>
           <h1 className="mt-4 text-[60px] font-semibold leading-none tracking-tight">We found your print job</h1>
