@@ -30,6 +30,24 @@ DS18B20 cabinet-air probe --1-Wire (GPIO4)--> Raspberry Pi 5 agent --GPIO17--> i
 | GND | GND, physical pin 9 |
 | 4.7 kOhm resistor | between DATA and 3.3V |
 
+### Using a DHT11 instead (`FAN_TEMP_SOURCE=dht11`)
+
+Same three connections and the same 4.7 kOhm pull-up: VCC to pin 1 (3.3V, **never 5V**: DATA would then rise to 5V on
+a 3.3V GPIO), DATA to pin 7, GND to pin 9. Pin order differs between DHT11 modules, so follow the printed labels.
+Select it with `sudo bash install.sh --cabinet-sensor dht11`, then reboot. The installer switches the GPIO4 overlay from
+`w1-gpio` to `dht11` (only one can own the pin); `--cabinet-sensor ds18b20` switches back.
+
+| | DS18B20 | DHT11 |
+|---|---|---|
+| Accuracy | about +/-0.5 C | about +/-2 C |
+| Default thresholds ON / OFF | 35 / 30 C | 33 / 28 C (2 C lower, so the fans still start by a true 35 C) |
+| Range trusted by the agent | -10..80 C | 0..60 C (the part is specified for 0..50 C) |
+| Failed reads | rare, each one is a fault | normal now and then: the last good value is reused for at most 30 s, then it is a fault and the fans run |
+
+Keep the DHT11 cable short; its signal has no error correction. If `sudo printbar diagnose` reports only 1 or 2 good
+reads out of 5, shorten the cable or use the DS18B20. An unplugged DHT11 is noticed after up to 30 s, not 5 s.
+**The DHT11 path is unit-tested only; it has not been run on the kiosk's Pi 5.**
+
 Mount the probe in the warm internal air, away from printer surfaces, fan exhaust and the cold intake stream. Never
 connect mains to the probe or to any GPIO.
 
@@ -137,6 +155,11 @@ jumper is visible**, so the input side and the relay coils share the one `Vcc` s
 **Only channel 1 is used.** One relay switches both fans together. Leave `In2`-`In4` unconnected; their LEDs must stay dark.
 
 ### Low-voltage connections (Pi side only)
+
+**Do not connect `In1` to GPIO17 until it has been tested.** The photo shows no optocouplers, so `In1` may sit near 5V (a Pi
+GPIO allows 3.3V only) and the relay may not release at 3.3V. With `Vcc` and `Gnd` connected, and the Pi off and unplugged
+between wire moves, note relay 1's LED and click with `In1` (a) free, (b) on GND pin 14, (c) on 3.3V pin 17. If it is
+low-trigger, put an NPN transistor between GPIO17 and `In1` and set `FAN_RELAY_ACTIVE_LOW=false`.
 
 | Relay board pin | Raspberry Pi 5 header |
 |---|---|

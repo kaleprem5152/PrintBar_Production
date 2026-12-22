@@ -4,6 +4,7 @@ Fan-control configuration (environment driven, validated, safe defaults).
 Hardware context: two AC fans (Ceyone FM12038A2HSL) switched TOGETHER by ONE isolated relay that is
 driven from ONE Raspberry Pi 5 GPIO pin. Mains never touches the GPIO (see docs/FAN_CONTROL.md).
 The control temperature is CABINET AIR from one DS18B20 probe on GPIO4 (FAN_TEMP_SOURCE=ds18b20, default).
+FAN_TEMP_SOURCE=dht11 reads the same cabinet air from a DHT11 on the same GPIO4 wiring instead.
 FAN_TEMP_SOURCE=cpu keeps the older behaviour (Pi CPU thermal zone as the control input).
 
 Rules of this module:
@@ -30,17 +31,21 @@ DEFAULT_GPIO_PIN = 17                   # BCM numbering (physical pin 11)
 # UNVERIFIED on the actual board: commissioning measures it (docs/FAN_CONTROL.md section 3a).
 DEFAULT_ACTIVE_LOW = True
 DEFAULT_WIRING = "nc"                   # nc: fan ON when relay de-energised (fail-safe); no: fan ON when energised
-DEFAULT_TEMP_SOURCE = "ds18b20"        # ds18b20 (cabinet air, intended) | cpu (Pi CPU thermal zone)
+DEFAULT_TEMP_SOURCE = "ds18b20"        # ds18b20 | dht11 (cabinet air) | cpu (Pi CPU thermal zone)
 # PROVISIONAL cabinet-air thresholds: conservative because the printers' own ambient limits are low (check each
 # printer's manual). They are NOT validated limits: tune them after the sustained-printing heat test.
 DEFAULT_CABINET_ON_TEMP_C = 35.0
 DEFAULT_CABINET_OFF_TEMP_C = 30.0
+# DHT11: accuracy is about +/-2 C, so both thresholds sit 2 C lower to still switch on by a true 35 C.
+DEFAULT_DHT11_ON_TEMP_C = 33.0
+DEFAULT_DHT11_OFF_TEMP_C = 28.0
 # Inherited CPU-thermal-zone thresholds (used only with FAN_TEMP_SOURCE=cpu).
 DEFAULT_ON_TEMP_C = 65.0
 DEFAULT_OFF_TEMP_C = 55.0
 # With the cabinet probe as control input the CPU is still watched: at/above this the fans run anyway.
 DEFAULT_CPU_ON_TEMP_C = 70.0
 DEFAULT_W1_DEVICES_DIR = "/sys/bus/w1/devices"
+DEFAULT_IIO_DEVICES_DIR = "/sys/bus/iio/devices"
 DEFAULT_COOLDOWN_S = 120
 DEFAULT_INTERVAL_S = 5
 DEFAULT_OVERRIDE_MAX_S = 1800
@@ -57,7 +62,8 @@ OVERRIDE_MIN_S = 30
 GPIO_PIN_MIN, GPIO_PIN_MAX = 2, 27      # usable BCM GPIOs on the 40-pin header (0/1 are the ID EEPROM)
 VALID_BACKENDS = ("lgpio", "fake")
 VALID_WIRING = ("nc", "no")
-VALID_TEMP_SOURCES = ("ds18b20", "cpu")
+CABINET_TEMP_SOURCES = ("ds18b20", "dht11")
+VALID_TEMP_SOURCES = CABINET_TEMP_SOURCES + ("cpu",)
 DS18B20_ID_RE = re.compile(r"^28-[0-9a-f]{12}$")
 
 
@@ -80,6 +86,7 @@ class FanConfig:
     temp_source: str = "cpu"
     ds18b20_id: Optional[str] = None
     w1_devices_dir: str = DEFAULT_W1_DEVICES_DIR
+    iio_devices_dir: str = DEFAULT_IIO_DEVICES_DIR
     cpu_on_temp_c: float = DEFAULT_CPU_ON_TEMP_C
     production: bool = False
     warnings: List[str] = field(default_factory=list, compare=False)
@@ -142,6 +149,8 @@ def load_fan_config(env: Optional[Mapping[str, str]] = None) -> FanConfig:
     source = _choice(e, "FAN_TEMP_SOURCE", DEFAULT_TEMP_SOURCE, VALID_TEMP_SOURCES, w)
     if source == "ds18b20":
         d_on, d_off = DEFAULT_CABINET_ON_TEMP_C, DEFAULT_CABINET_OFF_TEMP_C
+    elif source == "dht11":
+        d_on, d_off = DEFAULT_DHT11_ON_TEMP_C, DEFAULT_DHT11_OFF_TEMP_C
     else:
         d_on, d_off = DEFAULT_ON_TEMP_C, DEFAULT_OFF_TEMP_C
 
@@ -163,6 +172,7 @@ def load_fan_config(env: Optional[Mapping[str, str]] = None) -> FanConfig:
         else:
             w.append(f"FAN_DS18B20_ID={ds_id_raw!r} is not a DS18B20 id (28-xxxxxxxxxxxx); auto-detecting instead")
     w1_dir = (e.get("FAN_W1_DEVICES_DIR") or "").strip() or DEFAULT_W1_DEVICES_DIR
+    iio_dir = (e.get("FAN_IIO_DEVICES_DIR") or "").strip() or DEFAULT_IIO_DEVICES_DIR
 
     cooldown = _num(e, "FAN_COOLDOWN_SECONDS", DEFAULT_COOLDOWN_S, 0, COOLDOWN_MAX_S, w, True)
     interval = _num(e, "FAN_CONTROL_INTERVAL_SECONDS", DEFAULT_INTERVAL_S, INTERVAL_MIN_S, INTERVAL_MAX_S, w, True)
@@ -187,6 +197,7 @@ def load_fan_config(env: Optional[Mapping[str, str]] = None) -> FanConfig:
         temp_source=source,
         ds18b20_id=ds_id,
         w1_devices_dir=w1_dir,
+        iio_devices_dir=iio_dir,
         cpu_on_temp_c=float(cpu_on),
         production=production,
         warnings=w,

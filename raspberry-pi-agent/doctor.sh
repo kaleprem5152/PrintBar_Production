@@ -86,7 +86,7 @@ fi
 [[ -e /etc/sudoers.d/printbar ]] && wn "old /etc/sudoers.d/printbar still present: run install.sh to replace it with the polkit rule"
 [[ -f /etc/polkit-1/rules.d/50-printbar-cups.rules ]] && ok "polkit rule for cups restart present" || wn "polkit rule missing (cups restart command will fail)"
 
-section "Cooling (cabinet DS18B20 + fan relay)"
+section "Cooling (cabinet sensor + fan relay)"
 FAN_SRC="$(env_get "${PB_ENV_FILE}" FAN_TEMP_SOURCE)"; FAN_SRC="${FAN_SRC:-ds18b20}"
 FAN_EN="$(env_get "${PB_ENV_FILE}" FAN_CONTROL_ENABLED)"; FAN_EN="${FAN_EN:-false}"
 info "FAN_TEMP_SOURCE=${FAN_SRC}  FAN_CONTROL_ENABLED=${FAN_EN}"
@@ -115,6 +115,41 @@ PY
         info "$(head -n1 <<<"${W1_OUT}")"
         if grep -q '^OK ' <<<"${W1_OUT}"; then ok "$(grep '^OK ' <<<"${W1_OUT}" | sed 's/^OK //')"
         else cool_bad "cabinet sensor: $(tail -n1 <<<"${W1_OUT}" | sed 's/^FAULT //') (fans are forced ON while this persists, once fan control is enabled)"; fi
+    fi
+elif [[ "${FAN_SRC,,}" == "dht11" ]]; then
+    DHT_CFG=""
+    for c in /boot/firmware/config.txt /boot/config.txt; do [[ -f "${c}" ]] && { DHT_CFG="${c}"; break; }; done
+    if [[ -n "${DHT_CFG}" ]] && grep -Eq '^[[:space:]]*dtoverlay=dht11' "${DHT_CFG}"; then
+        ok "DHT11 overlay present in ${DHT_CFG}"
+    else
+        cool_bad "DHT11 overlay missing: re-run install.sh, then reboot"
+    fi
+    if [[ -x "${PB_CURRENT}/venv/bin/python" ]]; then
+        DHT_OUT="$(PYTHONPATH="${PB_CURRENT}" "${PB_CURRENT}/venv/bin/python" - <<'PY' 2>&1
+import time
+from temp_sensors import Dht11Sensor, SensorError, discover_dht11
+print("DHT11 devices: " + (", ".join(discover_dht11()) or "none"))
+s, good, err = Dht11Sensor(), [], None
+for i in range(5):                      # single DHT11 reads fail now and then: judge five
+    if i:
+        time.sleep(2.5)
+    try:
+        good.append(s.read_once())
+    except SensorError as e:
+        err = e
+        if e.code in ("cabinet_sensor_missing", "cabinet_sensor_ambiguous"):
+            break
+if good:
+    print("OK cabinet %.1f C (DHT11, %d of 5 reads good)" % (good[-1], len(good)))
+else:
+    print("FAULT " + str(err))
+PY
+)"
+        info "$(head -n1 <<<"${DHT_OUT}")"
+        if grep -q '^OK ' <<<"${DHT_OUT}"; then
+            ok "$(grep '^OK ' <<<"${DHT_OUT}" | sed 's/^OK //')"
+            grep -qE '\b[12] of 5' <<<"${DHT_OUT}" && wn "most DHT11 reads fail: shorten the cable, check the 4.7k pull-up and 3.3V"
+        else cool_bad "cabinet sensor: $(tail -n1 <<<"${DHT_OUT}" | sed 's/^FAULT //') (fans are forced ON while this persists, once fan control is enabled)"; fi
     fi
 else
     wn "FAN_TEMP_SOURCE=${FAN_SRC}: fans follow the Pi CPU temperature, not cabinet air"

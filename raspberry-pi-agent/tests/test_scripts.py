@@ -284,6 +284,27 @@ class TestOneWireSetup(unittest.TestCase):
         self.assertEqual(out_cfg, "x=1\n")
         self.assertIn("REBOOT=0", log)
 
+    @unittest.skipUnless(BASH, "bash not available")
+    def test_switching_sensors_swaps_the_gpio4_overlay_and_back(self):
+        w1_cfg, _, _ = self._run("[pi5]\nfoo=1\n")
+        dht_cfg, log, files = self._run(w1_cfg, "FAN_TEMP_SOURCE=dht11\n")
+        active = [ln for ln in dht_cfg.splitlines() if ln.startswith("dtoverlay=")]
+        self.assertEqual(active, ["dtoverlay=dht11,gpiopin=4"])
+        self.assertIn("REBOOT=1", log)
+        self.assertTrue(any(f.startswith("config.txt.printbar-bak.") for f in files))
+        again, log2, _ = self._run(dht_cfg, "FAN_TEMP_SOURCE=dht11\n")
+        self.assertEqual(again, dht_cfg)
+        self.assertIn("REBOOT=0", log2)
+        back, _, _ = self._run(dht_cfg, "FAN_TEMP_SOURCE=ds18b20\n")
+        self.assertEqual([ln for ln in back.splitlines() if ln.startswith("dtoverlay=")], ["dtoverlay=w1-gpio,gpiopin=4"])
+
+    @unittest.skipUnless(BASH, "bash not available")
+    def test_other_overlays_and_pins_are_left_alone(self):
+        src = "dtoverlay=vc4-kms-v3d\ndtoverlay=w1-gpio,gpiopin=22\ndtoverlay=w1-gpio-pullup,gpiopin=4\n"
+        out_cfg, _, _ = self._run(src, "FAN_TEMP_SOURCE=dht11\n")
+        self.assertTrue(out_cfg.startswith(src))
+        self.assertTrue(out_cfg.rstrip().endswith("dtoverlay=dht11,gpiopin=4"))
+
 
 if __name__ == "__main__":
     unittest.main()

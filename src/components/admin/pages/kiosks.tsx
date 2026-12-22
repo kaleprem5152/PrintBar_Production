@@ -171,7 +171,7 @@ function KioskDetail({ id, listRow, onClose, onChanged }: { id: string | null; l
                     <dl className="grid grid-cols-2 gap-x-4 gap-y-3 rounded-lg border border-slate-200 p-3 md:grid-cols-3">
                       <KV label="Cabinet temperature">{thermal.cabinetTempC != null ? `${thermal.cabinetTempC}°C` : UNAVAILABLE}</KV>
                       <KV label="CPU temperature">{thermal.cpuTempC != null ? `${thermal.cpuTempC}°C` : UNAVAILABLE}</KV>
-                      <KV label="Fan follows">{thermal.tempSource === "cabinet_ds18b20" ? "Cabinet sensor (DS18B20)" : thermal.tempSource === "cpu" ? "CPU temperature" : UNAVAILABLE}</KV>
+                      <KV label="Fan follows">{thermal.tempSource === "cabinet_ds18b20" ? "Cabinet sensor (DS18B20)" : thermal.tempSource === "cabinet_dht11" ? "Cabinet sensor (DHT11)" : thermal.tempSource === "cpu" ? "CPU temperature" : UNAVAILABLE}</KV>
                       <KV label="Fan state">{thermal.fanState ?? UNAVAILABLE}</KV>
                       <KV label="Control mode">{thermal.controlMode === "override" ? <Badge tone="warn">Override (manual)</Badge> : thermal.controlMode ?? UNAVAILABLE}</KV>
                       <KV label="Last transition">{thermal.lastTransitionAt ? `${dateTime(thermal.lastTransitionAt)}${thermal.lastTransitionReason ? `: ${thermal.lastTransitionReason}` : ""}` : UNAVAILABLE}</KV>

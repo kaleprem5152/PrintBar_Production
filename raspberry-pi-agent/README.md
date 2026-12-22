@@ -79,10 +79,10 @@ Invalid values never stop the agent: the default is used and a `config_warning` 
 | `FAN_GPIO_PIN` | BCM pin of the relay input | `17` | 2-27 |
 | `FAN_RELAY_ACTIVE_LOW` | relay board energises on a LOW input (the kiosk's 4-channel Songle board is low-level trigger; verify in commissioning) | `true` | true/false |
 | `FAN_RELAY_WIRING` | `nc` = fans run when relay de-energised (fail-safe), `no` = fans run when energised | `nc` | nc, no |
-| `FAN_TEMP_SOURCE` | control input: `ds18b20` = cabinet-air probe on GPIO4 (install.sh enables 1-Wire), `cpu` = Pi CPU thermal zone (old behaviour) | `ds18b20` | ds18b20, cpu |
+| `FAN_TEMP_SOURCE` | control input: `ds18b20` = cabinet-air probe on GPIO4 (install.sh enables 1-Wire), `dht11` = DHT11 on the same GPIO4 wiring (install.sh enables the kernel driver), `cpu` = Pi CPU thermal zone (old behaviour). Switch with `install.sh --cabinet-sensor dht11` or `ds18b20`, then reboot | `ds18b20` | ds18b20, dht11, cpu |
 | `FAN_DS18B20_ID` | id of the cabinet probe (`ls /sys/bus/w1/devices`); empty = auto-detect, which requires exactly one probe | empty | `28-` + 12 hex |
-| `FAN_ON_TEMP_C` / `FAN_OFF_TEMP_C` | ON at/above, OFF only below; ON must exceed OFF by 2 C or both reset. Cabinet defaults are PROVISIONAL, tune after the heat test | `35` / `30` (ds18b20), `65` / `55` (cpu) | 20-85 |
-| `FAN_CPU_ON_TEMP_C` | ds18b20 mode only: fans also run at/above this CPU temperature (backup demand) | `70` | 50-85 |
+| `FAN_ON_TEMP_C` / `FAN_OFF_TEMP_C` | ON at/above, OFF only below; ON must exceed OFF by 2 C or both reset. Cabinet defaults are PROVISIONAL, tune after the heat test | `35` / `30` (ds18b20), `33` / `28` (dht11), `65` / `55` (cpu) | 20-85 |
+| `FAN_CPU_ON_TEMP_C` | ds18b20 and dht11 modes: fans also run at/above this CPU temperature (backup demand) | `70` | 50-85 |
 | `FAN_COOLDOWN_SECONDS` | minimum time with no ON-demand before the fan may stop | `120` | 0-3600 |
 | `FAN_CONTROL_INTERVAL_SECONDS` | control loop period | `5` | 1-60 |
 | `FAN_OVERRIDE_MAX_SECONDS` | cap for a manual override (it always expires) | `1800` | 30-3600 |
@@ -90,7 +90,7 @@ Invalid values never stop the agent: the default is used and a `config_warning` 
 
 Remote commands (admin command channel): `fan_override` with payload `{"state":"on"|"off","seconds":N}` (or `"minutes"`),
 and `fan_auto`. An OFF override is cancelled at once by an active print job, a control temperature at or above
-`FAN_ON_TEMP_C`, a CPU at or above `FAN_CPU_ON_TEMP_C` (ds18b20 mode) or a failed/untrusted temperature read.
+`FAN_ON_TEMP_C`, a CPU at or above `FAN_CPU_ON_TEMP_C` (cabinet modes) or a failed/untrusted temperature read.
 
 #### Heartbeat `thermal` object
 
@@ -100,8 +100,8 @@ Sent as a top-level `thermal` key in both `POST /api/device/heartbeat` and `POST
 ```json
 "thermal": {
   "cpuTempC": 48.3,               // number | null: ALWAYS the Pi CPU (null when unreadable)
-  "cabinetTempC": 29.4,           // number | null: ALWAYS the DS18B20 cabinet probe (null in cpu mode or on a probe fault)
-  "tempSource": "cabinet_ds18b20",// "cabinet_ds18b20" | "cpu": which input the fans follow
+  "cabinetTempC": 29.4,           // number | null: ALWAYS the cabinet sensor (null in cpu mode or on a probe fault)
+  "tempSource": "cabinet_ds18b20",// "cabinet_ds18b20" | "cabinet_dht11" | "cpu": which input the fans follow
   "fanState": "on",               // "on" | "off" | "unknown" (unknown: relay unreachable, disabled, or released)
   "controlMode": "auto",          // "auto" | "override"
   "lastTransitionAt": "2026-01-01T00:03:20.000Z",  // ISO UTC | null
@@ -114,9 +114,9 @@ Sent as a top-level `thermal` key in both `POST /api/device/heartbeat` and `POST
 
 Fault codes: `temp_read_failed` (cpu mode, fan forced ON); cabinet probe faults, each forcing the fan ON:
 `cabinet_sensor_missing` (no probe / 1-Wire off / configured id absent), `cabinet_sensor_ambiguous` (several probes and no
-`FAN_DS18B20_ID`), `cabinet_sensor_crc`, `cabinet_sensor_malformed`, `cabinet_sensor_disconnected` (all-zero scratchpad),
-`cabinet_sensor_power_on_value` (85.000 C reset value), `cabinet_sensor_out_of_range` (outside -10..80 C),
-`cabinet_sensor_timeout` (no answer in 3 s), `cabinet_sensor_read_error`; `cpu_temp_read_failed` (ds18b20 mode, reported
+`FAN_DS18B20_ID`), `cabinet_sensor_crc`, `cabinet_sensor_malformed`, `cabinet_sensor_disconnected` (all-zero scratchpad, or a DHT11 that does not answer),
+`cabinet_sensor_power_on_value` (85.000 C reset value), `cabinet_sensor_out_of_range` (outside -10..80 C, DHT11 0..60 C),
+`cabinet_sensor_timeout` (no answer in 3 s), `cabinet_sensor_read_error`; `cpu_temp_read_failed` (cabinet modes, reported
 only); `gpio_unavailable`, `gpio_write_failed` (relay unreachable or read-back
 mismatch; print path unaffected), `fan_control_disabled`, `fake_backend_in_production`, `controller_stalled`,
 `controller_error`, `telemetry_error`. Transition reasons: `startup_safe_default`, `print_job_active`, `temp_high`,

@@ -17,7 +17,8 @@
 #   --skip-pairing          Install without pairing (agent starts DEGRADED until `printbar pair`).
 #   --skip-printers         Do not touch CUPS queues.
 #   --allow-insecure        Allow pairing over plain http (LAN test only).
-#   --skip-onewire          Do not enable the 1-Wire bus for the DS18B20 cabinet sensor in config.txt.
+#   --cabinet-sensor TYPE   Cabinet temperature sensor: ds18b20 (default) or dht11. Saved as FAN_TEMP_SOURCE.
+#   --skip-onewire          Do not touch the cabinet sensor overlay (1-Wire / DHT11) in config.txt.
 #   --units-only            Re-render and reload the systemd units only (used by `printbar repair`).
 #   -y, --yes               Never prompt.
 #   -h, --help              This text.
@@ -37,8 +38,9 @@ KIOSK_USER_ARG="${KIOSK_USER:-}"
 K_IP="${KYOCERA_IP:-}"; C_IP="${CANON_IP:-}"
 SKIP_KIOSK=0; SKIP_PAIRING=0; SKIP_PRINTERS=0; ALLOW_INSECURE=0; UNITS_ONLY=0; ASSUME_YES=0; SKIP_ONEWIRE=0
 ONEWIRE_REBOOT=0
+CABINET_SENSOR=""
 
-usage() { sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,31p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -51,6 +53,7 @@ while [[ $# -gt 0 ]]; do
         --skip-pairing)   SKIP_PAIRING=1 ;;
         --skip-printers)  SKIP_PRINTERS=1 ;;
         --allow-insecure) ALLOW_INSECURE=1 ;;
+        --cabinet-sensor) shift; CABINET_SENSOR="${1:-}" ;;
         --skip-onewire)   SKIP_ONEWIRE=1 ;;
         --units-only)     UNITS_ONLY=1 ;;
         -y|--yes)         ASSUME_YES=1 ;;
@@ -59,6 +62,8 @@ while [[ $# -gt 0 ]]; do
     esac
     shift
 done
+
+case "${CABINET_SENSOR}" in ""|ds18b20|dht11) ;; *) die "--cabinet-sensor must be ds18b20 or dht11" ;; esac
 
 VERSION_STR="$(release_version "${SELF_DIR}")"
 valid_version "${VERSION_STR}" || die "VERSION file missing or malformed in ${SELF_DIR} (expected X.Y.Z): incomplete release"
@@ -130,38 +135,50 @@ install_chromium_policy() {
     fi
 }
 
-# Cabinet cooling: the DS18B20 probe (DATA on GPIO4 = physical pin 7, 4.7k pull-up to 3.3V) needs the kernel
-# 1-Wire bus. Idempotent: appends `dtoverlay=w1-gpio,gpiopin=4` under an [all] section only when no w1-gpio
-# overlay is present, after a timestamped backup. Takes effect after a reboot. Never fails the install.
+# Cabinet cooling: the sensor's DATA line is GPIO4 (physical pin 7, 4.7k pull-up to 3.3V) for both supported
+# sensors, and each needs its own kernel overlay: ds18b20 -> w1-gpio, dht11 -> dht11. Two overlays cannot share
+# the pin, so an overlay of the OTHER sensor on GPIO4 is commented out. Idempotent, after a timestamped backup.
+# Takes effect after a reboot. Never fails the install.
 configure_onewire() {
-    local src cfg="" c
-    src="$(env_get "${PB_ENV_FILE}" FAN_TEMP_SOURCE)"; src="${src:-ds18b20}"
-    if [[ "${src,,}" != "ds18b20" ]]; then
-        info "FAN_TEMP_SOURCE=${src}: not enabling 1-Wire (cabinet DS18B20 not in use)"
-        return 0
-    fi
+    local src cfg="" c want other label line conflict have
+    src="$(env_get "${PB_ENV_FILE}" FAN_TEMP_SOURCE)"; src="${src:-ds18b20}"; src="${src,,}"
+    case "${src}" in
+        ds18b20) want="w1-gpio"; other="dht11";   label="1-Wire" ;;
+        dht11)   want="dht11";   other="w1-gpio"; label="DHT11 driver" ;;
+        *) info "FAN_TEMP_SOURCE=${src}: no cabinet sensor overlay needed (not enabling 1-Wire)"; return 0 ;;
+    esac
     for c in ${PB_BOOT_CONFIG:-} /boot/firmware/config.txt /boot/config.txt; do
         if [[ -f "${c}" ]]; then cfg="${c}"; break; fi
     done
     if [[ -z "${cfg}" ]]; then
-        warn "config.txt not found: enable 1-Wire by hand (sudo raspi-config -> Interface Options -> 1-Wire), then reboot"
+        warn "config.txt not found: add 'dtoverlay=${want},gpiopin=4' to it by hand, then reboot"
         return 0
     fi
-    if grep -Eq '^[[:space:]]*dtoverlay=w1-gpio' "${cfg}"; then
-        local line; line="$(grep -E '^[[:space:]]*dtoverlay=w1-gpio' "${cfg}" | head -n1 | tr -d '[:space:]')"
-        if [[ "${line}" == "dtoverlay=w1-gpio" || "${line}" == *"gpiopin=4"* ]]; then
-            pass "1-Wire already enabled in ${cfg} (${line})"
+    # Both overlays default to GPIO4 when no gpiopin is given.
+    conflict="^[[:space:]]*dtoverlay=${other}([[:space:]]*|,gpiopin=4([^0-9].*)?)\$"
+    have="$(grep -E "^[[:space:]]*dtoverlay=${want}(,|[[:space:]]|\$)" "${cfg}" | head -n1 | tr -d '[:space:]' || true)"
+    if [[ -n "${have}" ]] && ! grep -Eq "${conflict}" "${cfg}"; then
+        if [[ "${have}" == "dtoverlay=${want}" || "${have}" =~ gpiopin=4(,|$) ]]; then
+            pass "${label} already enabled in ${cfg} (${have})"
         else
-            warn "1-Wire is enabled on a different pin in ${cfg} (${line}); the PrintBar wiring uses GPIO4 (physical pin 7)"
+            warn "${label} is enabled on a different pin in ${cfg} (${have}); the PrintBar wiring uses GPIO4 (physical pin 7)"
         fi
         return 0
     fi
-    cp -a "${cfg}" "${cfg}.printbar-bak.$(date +%Y%m%d%H%M%S)" || { warn "could not back up ${cfg}; 1-Wire NOT enabled"; return 0; }
-    if printf '\n[all]\n# PrintBar: DS18B20 cabinet temperature probe, DATA on GPIO4 (physical pin 7)\ndtoverlay=w1-gpio,gpiopin=4\n' >> "${cfg}"; then
+    cp -a "${cfg}" "${cfg}.printbar-bak.$(date +%Y%m%d%H%M%S)" || { warn "could not back up ${cfg}; ${label} NOT enabled"; return 0; }
+    if grep -Eq "${conflict}" "${cfg}"; then
+        sed -i -E "s/${conflict}/# disabled by PrintBar (GPIO4 is used by ${src}): &/" "${cfg}" \
+            || { warn "could not edit ${cfg}; ${label} NOT enabled"; return 0; }
         ONEWIRE_REBOOT=1
-        pass "1-Wire enabled in ${cfg} (dtoverlay=w1-gpio,gpiopin=4): REBOOT REQUIRED before the cabinet sensor appears"
+        info "disabled the ${other} overlay on GPIO4 in ${cfg}"
+    fi
+    [[ -z "${have}" ]] || { pass "${label} already enabled in ${cfg} (${have})"; return 0; }
+    line="dtoverlay=${want},gpiopin=4"
+    if printf '\n[all]\n# PrintBar: %s cabinet temperature sensor, DATA on GPIO4 (physical pin 7)\n%s\n' "${src^^}" "${line}" >> "${cfg}"; then
+        ONEWIRE_REBOOT=1
+        pass "${label} enabled in ${cfg} (${line}): REBOOT REQUIRED before the cabinet sensor appears"
     else
-        warn "could not write ${cfg}; enable 1-Wire by hand (sudo raspi-config -> Interface Options -> 1-Wire)"
+        warn "could not write ${cfg}; add '${line}' to it by hand"
     fi
 }
 
@@ -343,6 +360,7 @@ env_set_default "${PB_ENV_FILE}" PRODUCTION_MODE "true"
 [[ -n "${SERVER_URL}" ]] && env_set "${PB_ENV_FILE}" CLOUD_API_URL "${SERVER_URL%/}"
 [[ -n "${K_IP}" ]] && env_set "${PB_ENV_FILE}" KYOCERA_IP "${K_IP}"
 [[ -n "${C_IP}" ]] && env_set "${PB_ENV_FILE}" CANON_IP "${C_IP}"
+[[ -n "${CABINET_SENSOR}" ]] && env_set "${PB_ENV_FILE}" FAN_TEMP_SOURCE "${CABINET_SENSOR}"
 
 # kiosk.env is readable by the kiosk user and holds NO secret.
 [[ -e "${PB_KIOSK_ENV_FILE}" ]] || install -m 0644 -o root -g root /dev/null "${PB_KIOSK_ENV_FILE}"
@@ -428,11 +446,11 @@ install -d -m 0755 /etc/systemd/journald.conf.d
 install -m 0644 -o root -g root "${PB_CURRENT}/packaging/journald-printbar.conf" /etc/systemd/journald.conf.d/printbar.conf
 systemctl restart systemd-journald >/dev/null 2>&1 || true
 
-# --- 8b. cooling: 1-Wire bus for the DS18B20 cabinet sensor ---------------------------------------
+# --- 8b. cooling: kernel overlay for the cabinet sensor (DS18B20 or DHT11) ------------------------
 if [[ ${SKIP_ONEWIRE} -eq 0 ]]; then
     configure_onewire
 else
-    info "Skipping 1-Wire configuration (--skip-onewire)"
+    info "Skipping cabinet sensor overlay (--skip-onewire)"
 fi
 
 # --- 9. systemd units, start agent -----------------------------------------------------------------------
@@ -488,5 +506,5 @@ info "Check:  printbar status      Detail: printbar diagnose      Logs: printbar
 info "Printers missing? Connect/power them, then: sudo printbar repair"
 info "Cooling: 'sudo printbar diagnose' (section Cooling) shows the cabinet sensor. Fan relay control stays disabled until commissioning (FAN_CONTROL_ENABLED=false)."
 if [[ ${ONEWIRE_REBOOT} -eq 1 ]]; then
-    warn "1-Wire was just enabled: run 'sudo reboot' so the DS18B20 cabinet sensor appears."
+    warn "The cabinet sensor setup changed: run 'sudo reboot' so the sensor appears."
 fi

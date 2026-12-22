@@ -283,6 +283,7 @@ test("thermal: DS18B20 cabinet fields are optional, validated and alerted on", (
   assert.equal(cab.cabinetTempC, 31.3);
   assert.equal(cab.tempSource, "cabinet_ds18b20");
   assert.equal(cab.cpuTempC, 52, "CPU and cabinet are never merged");
+  assert.equal(parseThermal({ ...good, cabinetTempC: 31, tempSource: "cabinet_dht11" }).tempSource, "cabinet_dht11");
   for (const bad of [{ ...good, cabinetTempC: "30" }, { ...good, cabinetTempC: 999 }, { ...good, tempSource: "thermocouple" }]) {
     assert.equal(parseThermal(bad), null);
   }

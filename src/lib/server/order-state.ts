@@ -606,10 +606,10 @@ async function sweepOne<O extends SweepCandidate>(store: SweepStore<O>, orderId:
 export type ThermalReport = {
   /** Always the Raspberry Pi CPU temperature. */
   cpuTempC: number | null;
-  /** Always the DS18B20 cabinet-air probe; null when absent/faulty or the agent controls on CPU (older agents omit it). */
+  /** Always the cabinet-air sensor (DS18B20 or DHT11); null when absent/faulty or the agent controls on CPU (older agents omit it). */
   cabinetTempC: number | null;
-  /** Which input the fan control follows: "cabinet_ds18b20" | "cpu"; null for older agents. */
-  tempSource: "cabinet_ds18b20" | "cpu" | null;
+  /** Which input the fan control follows: "cabinet_ds18b20" | "cabinet_dht11" | "cpu"; null for older agents. */
+  tempSource: "cabinet_ds18b20" | "cabinet_dht11" | "cpu" | null;
   fanState: "on" | "off" | "unknown";
   controlMode: "auto" | "override";
   lastTransitionAt: string | null;
@@ -634,7 +634,7 @@ export function parseThermal(raw: unknown): ThermalReport | null {
   const cab = t.cabinetTempC;
   if (!(cab === undefined || cab === null || (typeof cab === "number" && Number.isFinite(cab) && cab >= -40 && cab <= 150))) return null;
   const src = t.tempSource;
-  if (!(src === undefined || src === null || src === "cabinet_ds18b20" || src === "cpu")) return null;
+  if (!(src === undefined || src === null || src === "cabinet_ds18b20" || src === "cabinet_dht11" || src === "cpu")) return null;
   if (t.fanState !== "on" && t.fanState !== "off" && t.fanState !== "unknown") return null;
   if (t.controlMode !== "auto" && t.controlMode !== "override") return null;
   if (!(t.lastTransitionAt === null || isIso(t.lastTransitionAt))) return null;
@@ -645,7 +645,7 @@ export function parseThermal(raw: unknown): ThermalReport | null {
   return {
     cpuTempC: temp === null ? null : Math.round((temp as number) * 10) / 10,
     cabinetTempC: typeof cab === "number" ? Math.round(cab * 10) / 10 : null,
-    tempSource: src === "cabinet_ds18b20" || src === "cpu" ? src : null,
+    tempSource: src === "cabinet_ds18b20" || src === "cabinet_dht11" || src === "cpu" ? src : null,
     fanState: t.fanState,
     controlMode: t.controlMode,
     lastTransitionAt: t.lastTransitionAt as string | null,

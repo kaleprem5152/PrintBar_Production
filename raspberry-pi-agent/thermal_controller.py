@@ -5,10 +5,11 @@ Control temperature ("temp" below):
   FAN_TEMP_SOURCE=ds18b20 (default): CABINET AIR from the DS18B20 probe (temp_sensors.CabinetSensor).
       The Pi CPU temperature is still read and reported separately (cpuTempC) and is a second ON demand
       at/above FAN_CPU_ON_TEMP_C (70 C). It is never used in place of the cabinet value.
+  FAN_TEMP_SOURCE=dht11: CABINET AIR from a DHT11 (temp_sensors.Dht11Sensor), otherwise identical to ds18b20.
   FAN_TEMP_SOURCE=cpu: the Pi CPU thermal zone (older behaviour, thresholds 65/55 C).
 
 Policy (fail-safe towards ventilation):
-  ON   when a print job is active  OR  temp >= FAN_ON_TEMP_C  OR  (ds18b20 mode) CPU >= FAN_CPU_ON_TEMP_C
+  ON   when a print job is active  OR  temp >= FAN_ON_TEMP_C  OR  (cabinet modes) CPU >= FAN_CPU_ON_TEMP_C
   ON   when the control temperature cannot be trusted (missing/CRC/malformed/out-of-range/timeout probe, or an
        unreadable CPU zone in cpu mode); the specific fault code is recorded
   OFF  only when NO job is active AND temp < FAN_OFF_TEMP_C AND the cooldown
@@ -36,11 +37,11 @@ import math
 import threading
 import time
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Union
 
-from fan_config import FanConfig
+from fan_config import CABINET_TEMP_SOURCES, FanConfig
 from gpio_manager import GpioError, GpioVerifyError, RelayDriver, create_backend
-from temp_sensors import CabinetSensor, SensorError
+from temp_sensors import CabinetSensor, Dht11Sensor, SensorError
 
 logger = logging.getLogger("printbar.thermal")
 
@@ -48,7 +49,7 @@ TEMP_PLAUSIBLE_MIN_C = -20.0
 TEMP_PLAUSIBLE_MAX_C = 125.0
 GPIO_REOPEN_INTERVAL_S = 30.0
 STALL_MIN_S = 30.0
-CPU_BLOCK_MARGIN_C = 5.0   # ds18b20 mode: CPU within this of FAN_CPU_ON_TEMP_C still holds the cooldown
+CPU_BLOCK_MARGIN_C = 5.0   # cabinet modes: CPU within this of FAN_CPU_ON_TEMP_C still holds the cooldown
 
 
 def read_cpu_temp_c(path: str) -> float:
@@ -83,11 +84,15 @@ class ThermalController:
     ):
         self.cfg = config
         self._driver = driver
-        self.cabinet_mode = config.temp_source == "ds18b20"
-        self.sensor: Optional[CabinetSensor] = None
+        self.cabinet_mode = config.temp_source in CABINET_TEMP_SOURCES
+        self.source_label = f"cabinet_{config.temp_source}" if self.cabinet_mode else "cpu"
+        self.sensor: Optional[Union[CabinetSensor, Dht11Sensor]] = None
         if temp_reader is None:
             if self.cabinet_mode:
-                self.sensor = CabinetSensor(config.w1_devices_dir, config.ds18b20_id)
+                if config.temp_source == "dht11":
+                    self.sensor = Dht11Sensor(config.iio_devices_dir, clock=clock)
+                else:
+                    self.sensor = CabinetSensor(config.w1_devices_dir, config.ds18b20_id)
                 temp_reader = self.sensor.read
             else:
                 temp_reader = lambda: read_cpu_temp_c(config.sensor_path)  # noqa: E731
@@ -110,7 +115,7 @@ class ThermalController:
         self._last_cpu: Optional[float] = None
         self._last_job_active = False
         self._temp_fault: Optional[str] = None       # fault code of the control temperature, None = good
-        self._cpu_fault: Optional[str] = None        # ds18b20 mode only: 'cpu_temp_read_failed'
+        self._cpu_fault: Optional[str] = None        # cabinet modes only: 'cpu_temp_read_failed'
         self._gpio_fault: Optional[str] = None       # 'gpio_unavailable' | 'gpio_write_failed'
         self._config_fault: Optional[str] = None     # 'fake_backend_in_production'
         self._next_reopen_mono = 0.0
@@ -228,7 +233,7 @@ class ThermalController:
                 code = "cabinet_sensor_read_error" if self.cabinet_mode else "temp_read_failed"
             if self._temp_fault != code:
                 self._log("temp_read_failed", logging.ERROR, fault=code, error=str(exc),
-                          source="cabinet_ds18b20" if self.cabinet_mode else "cpu")
+                          source=self.source_label)
             self._temp_fault = code
             return None
 
@@ -408,10 +413,10 @@ class ThermalController:
                 return None if v is None else round(v, 1)
 
             return {
-                # cpuTempC is ALWAYS the Pi CPU; cabinetTempC is ALWAYS the DS18B20 (null in cpu mode).
+                # cpuTempC is ALWAYS the Pi CPU; cabinetTempC is ALWAYS the cabinet sensor (null in cpu mode).
                 "cpuTempC": r1(self._last_cpu) if self.cabinet_mode else r1(self._last_temp),
                 "cabinetTempC": r1(self._last_temp) if self.cabinet_mode else None,
-                "tempSource": "cabinet_ds18b20" if self.cabinet_mode else "cpu",
+                "tempSource": self.source_label,
                 "fanState": fan_state,
                 "controlMode": "override" if self._override_active(now) else "auto",
                 "lastTransitionAt": _iso(self._last_transition_wall),
