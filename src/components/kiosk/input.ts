@@ -1,7 +1,7 @@
 /**
- * Input abstraction for the kiosk. The terminal has NO touch screen: the only inputs are a
- * keyboard and possibly a physical keypad (USB/GPIO bridged to key events). Everything the UI
- * reacts to is a `KioskInput`; any device is supported by mapping it to one of these.
+ * Key input abstraction for the kiosk. Customers can use the on-screen keypad and buttons (touch or
+ * mouse, handled by the screens themselves), a keyboard, or a physical keypad (USB/GPIO bridged to
+ * key events). Every key the UI reacts to is a `KioskInput`; any device is supported by mapping it to one of these.
  *
  * A GPIO/keypad bridge that cannot emit real keyboard events can dispatch
  *   window.dispatchEvent(new CustomEvent("pb-kiosk-key", { detail: "5" }))

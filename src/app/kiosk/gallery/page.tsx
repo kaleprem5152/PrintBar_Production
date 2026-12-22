@@ -66,7 +66,7 @@ export default async function Gallery() {
       </header>
       <main className="mx-auto max-w-7xl px-5 py-10">
         <h1 className="text-4xl font-semibold tracking-tight">Kiosk screens</h1>
-        <p className="mt-2 max-w-xl text-mute">Every state of the 10-inch (1280x800) landscape terminal, keyboard only, using the sample job PB-2026-00142.</p>
+        <p className="mt-2 max-w-xl text-mute">Every state of the 10-inch (1280x800) landscape terminal, using the sample job PB-2026-00142.</p>
         <div className="mt-10 grid gap-x-8 gap-y-10 md:grid-cols-2">
           <Card n="01" title="Welcome">
             <WelcomeScreen url={URL} bar={bar({ screen: "welcome" })} />

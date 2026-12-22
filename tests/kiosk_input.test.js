@@ -178,3 +178,11 @@ test("welcome prices come from /api/public/pricing; failures show no price; noth
   assert.doesNotMatch(screens, /₹\s?\d|Rs\s?\d/, "no literal prices in kiosk screens");
   assert.match(screens, /\{prices && \(/, "price line is rendered only when prices loaded");
 });
+
+test("PIN screen has an on-screen keypad wired to the state machine", () => {
+  const screens = readFileSync(new URL("../src/components/kiosk/screens.tsx", import.meta.url), "utf8");
+  const app = readFileSync(new URL("../src/components/kiosk/KioskApp.tsx", import.meta.url), "utf8");
+  assert.match(screens, /\["1", "2", "3", "4", "5", "6", "7", "8", "9"\]\.map\(digitKey\)/);
+  assert.match(screens, /digitKey\("0"\)/);
+  for (const e of ["onKey=.*INPUT_DIGIT", "onBackspace=.*INPUT_BACKSPACE", "onClear=.*INPUT_CLEAR", "onConfirm=.*SUBMIT_PIN"]) assert.match(app, new RegExp(e));
+});

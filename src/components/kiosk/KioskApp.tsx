@@ -303,13 +303,24 @@ export function KioskApp() {
   let screen: React.ReactNode;
   switch (state.screen) {
     case "welcome":
-      screen = <WelcomeScreen {...common} url={`${origin}/print`} prices={prices} />;
+      screen = <WelcomeScreen {...common} url={`${origin}/print`} prices={prices} onStart={() => dispatch({ type: "START" })} />;
       break;
     case "scan":
       screen = <ScanScreen {...common} url={`${origin}/print`} />;
       break;
     case "pin":
-      screen = <PinScreen {...common} digits={state.pin} notice={state.pinNotice} attemptsLeft={MAX_PIN_ATTEMPTS_UI - state.attempts} />;
+      screen = (
+        <PinScreen
+          {...common}
+          digits={state.pin}
+          notice={state.pinNotice}
+          attemptsLeft={MAX_PIN_ATTEMPTS_UI - state.attempts}
+          onKey={(digit) => dispatch({ type: "INPUT_DIGIT", digit })}
+          onBackspace={() => dispatch({ type: "INPUT_BACKSPACE" })}
+          onClear={() => dispatch({ type: "INPUT_CLEAR" })}
+          onConfirm={() => dispatch({ type: "SUBMIT_PIN" })}
+        />
+      );
       break;
     case "verifying":
       screen = <VerifyingScreen {...common} />;

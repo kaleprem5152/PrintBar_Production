@@ -1,6 +1,6 @@
 # Kiosk operations: lock-down, maintenance, recovery, upgrade
 
-Target: 10" non-touch 1280x800 panel, keyboard as the only input, Raspberry Pi OS desktop with autologin, Chromium in
+Target: 10" 1280x800 panel, keyboard input (the on-screen PIN keypad also works with a touchscreen or mouse), Raspberry Pi OS desktop with autologin, Chromium in
 kiosk mode managed by `printbar-kiosk.service`. Chromium and systemd behaviour below is **unverified on a real unit**;
 unit tests only cover the scripts and the policy file.
 
