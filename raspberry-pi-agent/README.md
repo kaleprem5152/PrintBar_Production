@@ -77,7 +77,7 @@ Invalid values never stop the agent: the default is used and a `config_warning` 
 | `FAN_GPIO_BACKEND` | `lgpio` (Pi 5) or `fake` (tests; refused in `PRODUCTION_MODE`) | `lgpio` | lgpio, fake |
 | `FAN_GPIO_CHIP` | gpiochip of the 40-pin header (UNVERIFIED: `0` on current kernels, `4` on some Pi 5 kernels) | `0` | 0-15 |
 | `FAN_GPIO_PIN` | BCM pin of the relay input | `17` | 2-27 |
-| `FAN_RELAY_ACTIVE_LOW` | relay board energises on a LOW input (the kiosk's 4-channel Songle board is low-level trigger; verify in commissioning) | `true` | true/false |
+| `FAN_RELAY_ACTIVE_LOW` | relay board energises on a LOW input (this kiosk needs `false`: its 4-channel Songle board is driven through an NPN transistor, see docs/FAN_CONTROL.md 3a) | `true` | true/false |
 | `FAN_RELAY_WIRING` | `nc` = fans run when relay de-energised (fail-safe), `no` = fans run when energised | `nc` | nc, no |
 | `FAN_TEMP_SOURCE` | control input: `ds18b20` = cabinet-air probe on GPIO4 (install.sh enables 1-Wire), `dht11` = DHT11 on the same GPIO4 wiring (install.sh enables the kernel driver), `cpu` = Pi CPU thermal zone (old behaviour). Switch with `install.sh --cabinet-sensor dht11` or `ds18b20`, then reboot | `ds18b20` | ds18b20, dht11, cpu |
 | `FAN_DS18B20_ID` | id of the cabinet probe (`ls /sys/bus/w1/devices`); empty = auto-detect, which requires exactly one probe | empty | `28-` + 12 hex |

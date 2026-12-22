@@ -25,9 +25,9 @@ Kiosk: ______  Device id: ______  Date: ______  Commissioned by: ______  Electri
 | B1e | Final cabinet `FAN_ON_TEMP_C` / `FAN_OFF_TEMP_C` chosen from the printers' operating ranges and the heat test (defaults 35/30 are provisional) | |
 | B2 | `python3-lgpio` installed; service user is in group `gpio`; `gpiodetect` shows the header chip; `FAN_GPIO_CHIP` set accordingly | |
 | B3 | Relay board polarity determined; `FAN_RELAY_ACTIVE_LOW` set; wiring `FAN_RELAY_WIRING` set | |
-| B3a | 4-channel Songle board wired Vcc to pin 2 (5V), Gnd to pin 6, In1 to pin 11 (GPIO17); In2-In4 unconnected and dark | |
-| B3b | In1 touched to GND clicks relay 1 (low-level trigger confirmed, `FAN_RELAY_ACTIVE_LOW=true`) | |
-| B3c | GPIO17 HIGH (3.3V) fully releases relay 1: red LED dark, COM-NC closed. If not, STOP and change the driver hardware | |
+| B3a | 4-channel Songle board wired Vcc to pin 2 (5V), Gnd to pin 6, In1 to the NPN transistor's collector (base from GPIO17, pin 11, through 1k; never In1 straight to the GPIO); In2-In4 unconnected and dark | |
+| B3b | GPIO17 HIGH clicks relay 1 on and LOW releases it fully (red LED dark), through the NPN transistor, `FAN_RELAY_ACTIVE_LOW=false` | |
+| B3c | With relay 1 released (GPIO17 LOW), COM-NC is closed. If not, STOP and change the driver hardware | |
 | B3d | NO/COM/NC terminal order confirmed with a meter; fans wired on COM + NC of relay 1 | |
 | B4 | Fan commissioning steps 1-8 of `FAN_CONTROL.md` completed and recorded | |
 | B5 | Heartbeat shows `thermal` in the dashboard/backend (once the backend stores it) | |

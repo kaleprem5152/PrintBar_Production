@@ -156,39 +156,40 @@ jumper is visible**, so the input side and the relay coils share the one `Vcc` s
 
 ### Low-voltage connections (Pi side only)
 
-**Do not connect `In1` to GPIO17 until it has been tested.** The photo shows no optocouplers, so `In1` may sit near 5V (a Pi
-GPIO allows 3.3V only) and the relay may not release at 3.3V. With `Vcc` and `Gnd` connected, and the Pi off and unplugged
-between wire moves, note relay 1's LED and click with `In1` (a) free, (b) on GND pin 14, (c) on 3.3V pin 17. If it is
-low-trigger, put an NPN transistor between GPIO17 and `In1` and set `FAN_RELAY_ACTIVE_LOW=false`.
+**Never connect `In1` straight to GPIO17.** Owner's bench test on this board, 2026-12-22 (relay 1's red LED): `In1` free = off,
+on GND = on, on 3.3V = **still on**. The board is low-trigger and does not release at 3.3V, so it needs an NPN transistor
+(BC547, 2N2222, BC337, 2N3904 or S8050; leg order differs):
+
+- GPIO17 (pin 11) -> 1k -> base; 10k from base to GND
+- emitter -> GND; collector -> `In1`
+
+GPIO17 HIGH then energises the relay and LOW releases it. The transistor circuit itself is not yet tested.
 
 | Relay board pin | Raspberry Pi 5 header |
 |---|---|
 | `Vcc` | 5V, physical pin 2 (the relay coils need 5V; never 3.3V) |
 | `Gnd` | GND, physical pin 6 (pin 9 is the DS18B20's ground) |
-| `In1` | GPIO17, physical pin 11 |
+| `In1` | the transistor's collector (its base is driven by GPIO17, physical pin 11, through 1k) |
 
-The DS18B20 uses pins 1, 7 and 9 (section 0). Nothing else is needed on the Pi side.
+The DS18B20 uses pins 1, 7 and 9 (section 0).
 
 ### Settings for this board
-`FAN_RELAY_ACTIVE_LOW=true` (default) and `FAN_RELAY_WIRING=nc` (default), so:
+`FAN_RELAY_ACTIVE_LOW=false` (**not** the default; the transistor inverts the signal) and `FAN_RELAY_WIRING=nc` (default), so:
 
 | Fans should be | GPIO17 | Relay coil / red LED | COM-NC contact |
 |---|---|---|---|
-| ON (also: Pi off, agent stopped, startup) | HIGH 3.3V | de-energised / off | closed, fans run |
-| OFF (cool, no job, cooldown done) | LOW 0V | energised / on | open, fans stop |
+| ON (also: Pi off, agent stopped, startup) | LOW 0V | de-energised / off | closed, fans run |
+| OFF (cool, no job, cooldown done) | HIGH 3.3V | energised / on | open, fans stop |
 
 The coil is energised only while the fans are meant to be OFF. The Songle datasheet gives about 0.36 W coil power,
 roughly 70 mA at 5V for one channel, which the Pi 5's 5V header pin normally supplies with the official PSU
 (**unverified on this kiosk**).
 
 ### Points to check on the real board (not verifiable from a photo)
-1. **Trigger level.** These boards are usually low-level trigger. Check it with mains disconnected and the board
-   powered from the Pi: briefly touch `In1` to GND. The relay must click and the red LED must light. If it only reacts
-   to 3.3V instead, set `FAN_RELAY_ACTIVE_LOW=false`.
-2. **3.3V release.** The Pi drives `In1` with 3.3V, not 5V. With GPIO17 HIGH, the relay must be fully released, with the
-   red LED completely dark and COM-NC closed. If the LED glows or the relay stays pulled in at 3.3V, **do not enable
-   fan control**. The board then needs a small hardware change, such as a transistor driver or a board with a JD-VCC
-   jumper, decided with the mentor or electrician. Never pull `In1` up to 5V or connect 5V to any GPIO.
+1. **Trigger level.** Done 2026-12-22: low-trigger (see above).
+2. **Release through the transistor.** With GPIO17 LOW, the relay must be fully released, with the red LED completely dark
+   and COM-NC closed. If the LED glows or the relay stays pulled in, **do not enable fan control**. Never pull `In1` up to
+   5V or connect 5V to any GPIO.
 3. **Terminals.** Each relay has three screw terminals, NO, COM and NC. The order is printed on the PCB. Confirm it with
    a continuity meter, board unpowered: COM-NC is closed and COM-NO is open. The fans' switched line goes through **COM
    and NC** of relay 1.
