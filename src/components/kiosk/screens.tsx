@@ -6,18 +6,27 @@ import { Icon, type IconName } from "@/components/ui/Icon";
 import { rupees } from "@/lib/config";
 import { formatPaise, type PriceCard } from "./api";
 import { MachineSVG } from "./Machine";
-import type { ActionSpec } from "./state";
+import type { ActionId, ActionSpec } from "./state";
 import type { ErrorKind, KOrder, PrinterState } from "./types";
 
 /*
  * Kiosk screens: a 1280x800 landscape terminal, used by touch, mouse, keyboard or keypad.
- * Layout budget: header 84px + content 604px + action bar 112px = 800px.
- * Smallest text is 22px; secondary text is #6b717c or darker (>= 4.5:1 on white).
+ * Layout budget: header 96px + content 704px = 800px. There is no separate button strip: every
+ * action from state.ts `actionsFor` is placed inside the layout of its own screen.
+ * Smallest text is 22px; secondary text is #5b616b or darker.
  */
 
 const INK = "#0f1217";
 const MUTED = "#5b616b";
-const LABEL = "#6b717c";
+const CARD = "rounded-[36px] border border-[#e4e7eb] bg-white shadow-[0_20px_50px_-24px_rgba(15,18,23,0.22)]";
+
+type Common = {
+  printer?: PrinterState;
+  online?: boolean;
+  /** Buttons for the current state, from `actionsFor`. */
+  actions?: ActionSpec[];
+  onAction?: (a: ActionSpec) => void;
+};
 
 /* ---------- Shell ---------- */
 
@@ -30,17 +39,42 @@ const PRINTER_CHIP: Record<PrinterState | "printing", { text: string; dot: strin
   error: { text: "Printer error", dot: "#d6342c", bg: "#fdecea" },
 };
 
+const STEPS = ["PIN", "Review", "Print", "Collect"];
+
+/** Where the customer is in the four-step visit. */
+function Stepper({ step }: { step: number }) {
+  return (
+    <ol className="absolute left-[46%] top-1/2 flex -translate-x-1/2 -translate-y-1/2 items-center gap-3" aria-label="Progress">
+      {STEPS.map((label, i) => {
+        const done = i < step;
+        const now = i === step;
+        return (
+          <li key={label} className="flex items-center gap-3" aria-current={now ? "step" : undefined}>
+            {i > 0 && <span className={`h-[3px] w-6 rounded-full ${done || now ? "bg-[#0f1217]" : "bg-[#d4d7dc]"}`} />}
+            <span
+              className={`flex h-9 w-9 items-center justify-center rounded-full text-[22px] font-semibold tabular-nums ${now ? "bg-[#f2542d] text-white" : done ? "bg-[#0f1217] text-white" : "bg-[#e4e7eb] text-[#5b616b]"}`}
+            >
+              {done ? <Icon name="check" size={20} strokeWidth={3.2} /> : i + 1}
+            </span>
+            <span className={`text-[22px] ${now ? "font-semibold text-[#0f1217]" : "font-medium text-[#5b616b]"}`}>{label}</span>
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
 export function Shell({
   printer = "ready",
   printing,
   online = true,
-  bar,
+  step,
   children,
 }: {
   printer?: PrinterState;
   printing?: boolean;
   online?: boolean;
-  bar?: React.ReactNode;
+  step?: number;
   children: React.ReactNode;
 }) {
   const [time, setTime] = useState("");
@@ -52,10 +86,13 @@ export function Shell({
   }, []);
   const chip = online ? PRINTER_CHIP[printing && printer === "ready" ? "printing" : printer] : { text: "Reconnecting", dot: "#b26f00", bg: "#fff4dc" };
   return (
-    <div className="flex h-[800px] w-[1280px] flex-col overflow-hidden bg-white text-[#0f1217]" style={{ fontFamily: "var(--font-sans)", touchAction: "manipulation" }}>
-      <header className="flex h-[84px] shrink-0 items-center justify-between border-b border-[#e3e5e9] px-12">
+    <div
+      className="flex h-[800px] w-[1280px] flex-col overflow-hidden text-[#0f1217]"
+      style={{ fontFamily: "var(--font-sans)", touchAction: "manipulation", background: "linear-gradient(180deg, #ffffff 0%, #f1f3f6 100%)" }}
+    >
+      <header className="relative flex h-[96px] shrink-0 items-center justify-between px-12">
         <div className="flex items-center gap-4">
-          <svg width="42" height="42" viewBox="0 0 32 32" aria-hidden="true">
+          <svg width="44" height="44" viewBox="0 0 32 32" aria-hidden="true">
             <rect width="32" height="32" rx="9" fill="#101216" />
             <rect x="8" y="9" width="11" height="3" rx="1.5" fill="#fff" />
             <rect x="8" y="15" width="16" height="3" rx="1.5" fill="#fff" />
@@ -64,125 +101,121 @@ export function Shell({
           </svg>
           <span className="text-[30px] font-semibold tracking-tight">PrintBar</span>
         </div>
-        <div className="flex items-center gap-5">
+        {step != null && <Stepper step={step} />}
+        <div className="flex items-center gap-4">
           <span className="flex items-center gap-3 rounded-full px-5 py-2.5 text-[22px] font-semibold" style={{ background: chip.bg }} role="status">
             <span className="h-3 w-3 rounded-full" style={{ background: chip.dot, animation: chip.text === "Printing" ? "blink 1s infinite" : undefined }} />
             {chip.text}
           </span>
-          <span className="w-[72px] text-right text-[22px] font-medium tabular-nums" style={{ color: LABEL }}>
+          <span className="w-[68px] text-right text-[22px] font-medium tabular-nums" style={{ color: MUTED }}>
             {time}
           </span>
         </div>
       </header>
-      <div className="relative min-h-0 flex-1 overflow-hidden">{children}</div>
-      <footer className="flex h-[112px] shrink-0 items-center border-t-2 border-[#e3e5e9] bg-[#f6f7f9] px-12">{bar}</footer>
+      <div data-kiosk-actions className="relative min-h-0 flex-1 overflow-hidden">
+        {children}
+      </div>
     </div>
   );
 }
 
-/* ---------- Action bar ---------- */
+/* ---------- Actions ---------- */
 
-export function Keycap({ children, dark }: { children: React.ReactNode; dark?: boolean }) {
+/** Key name inside a button. kiosk.css hides it while the customer is using touch. */
+function Keycap({ children }: { children: React.ReactNode }) {
+  return <span className="kiosk-keycap inline-flex items-center rounded-lg border-2 border-current px-2.5 py-1 text-[22px] font-medium leading-none opacity-60">{children}</span>;
+}
+
+type Look = "accent" | "ink" | "ghost" | "light";
+const LOOKS: Record<Look, string> = {
+  accent: "bg-[#f2542d] text-white shadow-[0_18px_36px_-14px_rgba(242,84,45,0.65)] active:bg-[#d84420]",
+  ink: "bg-[#0f1217] text-white shadow-[0_18px_36px_-16px_rgba(15,18,23,0.6)] active:bg-[#2a2e36]",
+  ghost: "border-2 border-[#d4d7dc] bg-white text-[#0f1217] active:bg-[#f1f2f4]",
+  light: "bg-white text-[#0f1217] active:bg-[#e4e7eb]",
+};
+
+/** One action from `actionsFor`, drawn where the screen's layout wants it. Renders nothing if the state has no such action. */
+function Act({
+  id,
+  actions = [],
+  onAction,
+  look,
+  icon,
+  lead,
+  className = "h-[104px] px-12 text-[34px]",
+}: Pick<Common, "actions" | "onAction"> & { id: ActionId; look: Look; icon?: IconName; lead?: IconName; className?: string }) {
+  const a = actions.find((x) => x.id === id);
+  if (!a) return null;
   return (
-    <span className={`inline-flex min-w-[44px] items-center justify-center rounded-lg border-2 px-2.5 py-0.5 text-[22px] font-semibold leading-none ${dark ? "border-white/50 text-white" : "border-[#9aa0a9] text-[#2a2e36]"}`}>
-      {children}
-    </span>
-  );
-}
-
-function barButtonClass(a: ActionSpec): string {
-  const base = "flex h-[76px] min-w-[240px] items-center justify-center gap-4 whitespace-nowrap rounded-[20px] px-9 text-[30px] font-semibold";
-  if (a.variant === "primary") return `${base} bg-[#0f1217] text-white ${a.disabled ? "opacity-40" : ""}`;
-  return `${base} border-[3px] border-[#9aa0a9] bg-white text-[#0f1217] ${a.disabled ? "opacity-40" : ""}`;
-}
-
-/** Bottom action bar: secondary actions on the left, the primary (Enter) action on the right. */
-export function ActionBar({ actions, onAction }: { actions: ActionSpec[]; onAction?: (a: ActionSpec) => void }) {
-  const left = actions.filter((a) => a.variant !== "primary");
-  const right = actions.filter((a) => a.variant === "primary");
-  const render = (a: ActionSpec) => (
     <button
-      key={a.id + a.label}
       type="button"
       disabled={a.disabled}
       data-kiosk-action={a.id}
       data-kiosk-primary={a.variant === "primary" ? "true" : undefined}
       onClick={() => onAction?.(a)}
-      className={barButtonClass(a)}
+      className={`flex shrink-0 items-center justify-center gap-4 whitespace-nowrap rounded-[26px] font-semibold transition-transform active:scale-[0.98] disabled:opacity-35 disabled:shadow-none ${LOOKS[look]} ${className}`}
     >
+      {lead && <Icon name={lead} size={28} strokeWidth={2.4} />}
       {a.label}
-      {a.hint && !a.disabled && <Keycap dark={a.variant === "primary"}>{a.hint}</Keycap>}
+      {icon && <Icon name={icon} size={32} strokeWidth={2.4} />}
+      {a.hint && !a.disabled && <Keycap>{a.hint}</Keycap>}
     </button>
-  );
-  return (
-    <div data-kiosk-actions className="flex w-full items-center justify-between" role="toolbar" aria-label="Actions">
-      <div className="flex gap-5">{left.map(render)}</div>
-      <div className="flex gap-5">{right.map(render)}</div>
-    </div>
   );
 }
 
-/* ---------- Large in-content buttons (the action bar below repeats the same action) ---------- */
+function BackPill(p: Pick<Common, "actions" | "onAction">) {
+  return <Act {...p} id="back" look="ghost" lead="chevL" className="h-[68px] w-fit px-7 text-[26px]" />;
+}
 
-/** Keeps focus where it is, so Enter on a physical keyboard never re-presses the last touched button. */
-const keepFocus = (e: React.MouseEvent) => e.preventDefault();
-
-function Btn({ children, onClick, variant, disabled, className, icon }: { children: React.ReactNode; onClick?: () => void; variant: "primary" | "accent"; disabled?: boolean; className: string; icon: IconName }) {
-  const v = variant === "primary" ? "bg-[#0f1217] text-white active:bg-[#2a2e36]" : "bg-[#f2542d] text-white active:bg-[#d84420]";
+/** Every action of the state, centred under a message. */
+function ActionRow({ actions = [], onAction, className = "mt-10" }: Pick<Common, "actions" | "onAction"> & { className?: string }) {
+  if (!actions.length) return null;
+  const order = [...actions.filter((a) => a.variant !== "primary"), ...actions.filter((a) => a.variant === "primary")];
   return (
-    <button
-      type="button"
-      tabIndex={-1}
-      onMouseDown={keepFocus}
-      onClick={onClick}
-      disabled={disabled}
-      className={`flex items-center justify-center gap-4 rounded-[24px] px-10 font-semibold transition-transform active:scale-[0.98] disabled:opacity-30 ${v} ${className}`}
-    >
-      {children}
-      <Icon name={icon} size={32} strokeWidth={2.2} />
-    </button>
+    <div className={`flex justify-center gap-5 ${className}`}>
+      {order.map((a) => (
+        <Act key={a.id} id={a.id} actions={actions} onAction={onAction} look={a.variant === "primary" ? "ink" : "ghost"} icon={a.id === "retry" ? "refresh" : undefined} className="h-[100px] min-w-[280px] px-10 text-[32px]" />
+      ))}
+    </div>
   );
 }
 
 /* ---------- 01 Welcome ---------- */
 
 /** `prices` comes from /api/public/pricing; null/undefined (not loaded or fetch failed) shows no price at all. */
-export function WelcomeScreen({ printer = "ready", online = true, url, prices, onStart, bar }: { printer?: PrinterState; online?: boolean; url: string; prices?: PriceCard | null; onStart?: () => void; bar?: React.ReactNode }) {
+export function WelcomeScreen({ printer, online, url, prices, actions, onAction }: Common & { url: string; prices?: PriceCard | null }) {
   const svg = useQrSvg(url);
   return (
-    <Shell printer={printer} online={online} bar={bar}>
-      <div className="grid h-full grid-cols-[1.15fr_0.85fr] gap-14 px-12 py-4">
+    <Shell printer={printer} online={online}>
+      <div className="grid h-full grid-cols-[1fr_470px] gap-14 pb-10 pl-12 pr-10">
         <div className="flex flex-col justify-center">
-          <p className="text-[22px] font-semibold uppercase tracking-[0.18em] text-[#f2542d]">Self-service printing</p>
-          <h1 className="mt-4 text-[96px] font-semibold leading-[0.98] tracking-tight">Welcome to PrintBar</h1>
-          <p className="mt-5 max-w-[600px] text-[32px] leading-snug" style={{ color: MUTED }}>
+          <p className="text-[24px] font-semibold uppercase tracking-[0.18em] text-[#d9441c]">Self-service printing</p>
+          <h1 className="mt-5 text-[104px] font-semibold leading-[0.96] tracking-tight">Welcome to PrintBar</h1>
+          <p className="mt-7 max-w-[600px] text-[32px] leading-snug" style={{ color: MUTED }}>
             Already paid online? Enter your collection PIN.
           </p>
-          <div className="mt-8 flex items-center gap-6">
-            <Btn onClick={onStart} variant="primary" className="animate-breathe h-[112px] min-w-[420px] text-[38px]" icon="arrow">
-              Start Printing
-            </Btn>
-          </div>
+          <Act id="continue" actions={actions} onAction={onAction} look="accent" icon="arrow" className="mt-10 h-[120px] w-fit min-w-[440px] px-12 text-[40px]" />
           {prices && (
-            <p className="mt-6 flex items-center gap-3 text-[22px]" style={{ color: LABEL }}>
-              <span className="font-semibold text-[#0f1217]">{formatPaise(prices.bwPaise)}</span> black &amp; white <span className="mx-1 text-[#c7cad0]">|</span>
-              <span className="font-semibold text-[#0f1217]">{formatPaise(prices.colorPaise)}</span> colour <span>per page</span>
-            </p>
+            <div className="mt-10 flex items-center gap-8 text-[24px]" style={{ color: MUTED }}>
+              <p>
+                <span className="mr-2 text-[34px] font-semibold tabular-nums text-[#0f1217]">{formatPaise(prices.bwPaise)}</span> black &amp; white
+              </p>
+              <span className="h-9 w-[2px] bg-[#d4d7dc]" />
+              <p>
+                <span className="mr-2 text-[34px] font-semibold tabular-nums text-[#0f1217]">{formatPaise(prices.colorPaise)}</span> colour
+              </p>
+              <span>per page</span>
+            </div>
           )}
         </div>
-        <div className="flex flex-col items-center justify-center">
-          <div className="w-full rounded-[36px] border-2 border-[#e3e5e9] bg-[#f6f7f9] p-9 text-center">
-            <p className="text-[22px] font-semibold uppercase tracking-[0.14em]" style={{ color: LABEL }}>
-              No file yet?
-            </p>
-            <div className="mx-auto mt-6 h-[250px] w-[250px] rounded-[24px] bg-white p-5 shadow-sm">
-              <div className="h-full w-full" dangerouslySetInnerHTML={{ __html: svg }} aria-label="QR code to the PrintBar website" role="img" />
-            </div>
-            <p className="mt-6 text-[30px] font-semibold leading-tight">Scan to upload &amp; pay</p>
-            <p className="mt-2 text-[22px]" style={{ color: LABEL }}>
-              Then come back with your 4-digit PIN
-            </p>
+        <div className="flex flex-col items-center justify-center rounded-[40px] bg-[#0f1217] px-10 py-9 text-center text-white">
+          <p className="text-[22px] font-semibold uppercase tracking-[0.16em] text-white/70">No file yet?</p>
+          <p className="mt-3 text-[38px] font-semibold leading-tight tracking-tight">Scan to upload &amp; pay</p>
+          <div className="mt-6 h-[284px] w-[284px] rounded-[30px] bg-white p-7">
+            <div className="h-full w-full" dangerouslySetInnerHTML={{ __html: svg }} aria-label="QR code to the PrintBar website" role="img" />
           </div>
+          <p className="mt-6 text-[22px] text-white/75">Then come back with your 4-digit PIN</p>
+          <Act id="scan" actions={actions} onAction={onAction} look="light" className="mt-6 h-[84px] w-full px-6 text-[28px]" />
         </div>
       </div>
     </Shell>
@@ -205,120 +238,128 @@ function useQrSvg(url: string): string {
 
 /* ---------- 02 Scan QR ---------- */
 
-export function ScanScreen({ printer = "ready", online = true, url, bar }: { printer?: PrinterState; online?: boolean; url: string; bar?: React.ReactNode }) {
+export function ScanScreen({ printer, online, url, actions, onAction }: Common & { url: string }) {
   const svg = useQrSvg(url);
   const steps = ["Scan the code with your phone", "Upload your file and pay online", "Come back here with your 4-digit PIN"];
   return (
-    <Shell printer={printer} online={online} bar={bar}>
-      <div className="grid h-full grid-cols-[1fr_420px] items-center gap-14 px-12 py-8">
-        <div>
-          <h1 className="text-[60px] font-semibold leading-[1.05] tracking-tight">Upload from your phone</h1>
-          <ol className="mt-8 space-y-5">
-            {steps.map((t, i) => (
-              <li key={t} className="flex items-center gap-5 text-[32px] font-medium">
-                <span className="flex h-[56px] w-[56px] shrink-0 items-center justify-center rounded-full bg-[#0f1217] text-[30px] font-semibold text-white">{i + 1}</span>
-                {t}
-              </li>
-            ))}
-          </ol>
+    <Shell printer={printer} online={online}>
+      <div className="grid h-full grid-cols-[1fr_500px] gap-14 pb-10 pl-12 pr-10">
+        <div className="flex flex-col">
+          <BackPill actions={actions} onAction={onAction} />
+          <div className="flex flex-1 flex-col justify-center">
+            <h1 className="text-[64px] font-semibold leading-[1.02] tracking-tight">Upload from your phone</h1>
+            <ol className="mt-9 space-y-6">
+              {steps.map((t, i) => (
+                <li key={t} className="flex items-center gap-6 text-[30px] font-medium">
+                  <span className="flex h-[60px] w-[60px] shrink-0 items-center justify-center rounded-full border-2 border-[#d4d7dc] bg-white text-[28px] font-semibold tabular-nums">{i + 1}</span>
+                  {t}
+                </li>
+              ))}
+            </ol>
+            <Act id="continue" actions={actions} onAction={onAction} look="accent" icon="arrow" className="mt-11 h-[108px] w-fit min-w-[400px] px-12 text-[36px]" />
+          </div>
         </div>
-        <div className="rounded-[32px] border-2 border-[#d4d7dc] bg-[#f6f7f9] p-8">
-          <div className="mx-auto h-[330px] w-[330px] rounded-[20px] bg-white p-5">
+        <div className="flex flex-col items-center justify-center rounded-[40px] bg-[#0f1217] p-10 text-center text-white">
+          <div className="h-[390px] w-[390px] rounded-[36px] bg-white p-9">
             <div className="h-full w-full" dangerouslySetInnerHTML={{ __html: svg }} aria-label="QR code to the PrintBar website" role="img" />
           </div>
+          <p className="mt-8 text-[30px] font-semibold">Point your camera here</p>
+          <p className="mt-2 text-[24px] text-white/75">No app needed</p>
         </div>
       </div>
     </Shell>
   );
 }
 
-/* ---------- 03 PIN entry ---------- */
+/* ---------- 03 PIN entry and check ---------- */
 
 export type PinUiNotice = null | "invalid" | "locked" | "unavailable";
+
+/** Keeps focus where it is, so Enter on a physical keyboard never re-presses the last touched digit. */
+const keepFocus = (e: React.MouseEvent) => e.preventDefault();
 
 export function PinScreen({
   digits,
   notice = null,
   checking,
   attemptsLeft,
-  printer = "ready",
-  online = true,
+  printer,
+  online,
   onKey,
   onBackspace,
   onClear,
-  onConfirm,
-  bar,
-}: {
+  actions,
+  onAction,
+}: Common & {
   digits: string;
   notice?: PinUiNotice;
   /** The PIN was submitted and is being checked: the keypad is disabled. */
   checking?: boolean;
   attemptsLeft?: number;
-  printer?: PrinterState;
-  online?: boolean;
   onKey?: (d: string) => void;
   onBackspace?: () => void;
   onClear?: () => void;
-  onConfirm?: () => void;
-  bar?: React.ReactNode;
 }) {
   const bad = notice === "invalid";
   const locked = checking || notice === "locked";
   const keyCls =
-    "flex h-[100px] items-center justify-center rounded-[24px] bg-[#f1f2f5] font-semibold transition active:scale-[0.96] active:bg-[#dfe2e7] disabled:opacity-40";
+    "flex h-[108px] items-center justify-center rounded-[24px] bg-[#f1f3f6] font-semibold transition active:scale-[0.96] active:bg-[#dfe2e7] disabled:opacity-40";
   const digitKey = (d: string) => (
-    <button key={d} type="button" tabIndex={-1} disabled={locked} onMouseDown={keepFocus} onClick={() => onKey?.(d)} className={`${keyCls} text-[48px]`}>
+    <button key={d} type="button" tabIndex={-1} disabled={locked} onMouseDown={keepFocus} onClick={() => onKey?.(d)} className={`${keyCls} text-[48px] tabular-nums`}>
       {d}
     </button>
   );
   return (
-    <Shell printer={printer} online={online} bar={bar}>
-      <div className="grid h-full grid-cols-[1fr_540px] gap-14 px-12 py-4">
-        <div className="flex flex-col justify-center">
-          <h1 className="text-[64px] font-semibold leading-[1.02] tracking-tight">Enter Your Collection PIN</h1>
-          <p className="mt-4 text-[26px]" style={{ color: MUTED }}>
-            Use the 4-digit PIN shown on your phone after payment.
-          </p>
-          <div className={`mt-10 flex gap-5 ${bad ? "animate-shake" : ""}`} key={bad ? "bad" : "ok"} role="group" aria-label="PIN, 4 digits">
-            {[0, 1, 2, 3].map((i) => {
-              const filled = i < digits.length;
-              const current = i === digits.length && !locked;
-              return (
-                <div
-                  key={i}
-                  className="relative flex h-[148px] w-[118px] items-center justify-center rounded-[26px] border-[3px] transition-colors"
-                  style={{ borderColor: bad ? "#d6342c" : current ? "#f2542d" : filled ? INK : "#dfe2e7", background: bad ? "#fdf1f0" : "#f6f7f9" }}
-                >
-                  {filled && <span className="animate-pop block h-[30px] w-[30px] rounded-full" style={{ background: INK }} />}
-                  {current && <span className="absolute bottom-7 h-[4px] w-9 rounded bg-[#f2542d]" style={{ animation: "blink 1s infinite" }} />}
-                </div>
-              );
-            })}
-          </div>
-          <div className="mt-8 h-[84px] text-[28px] font-medium" role="status" aria-live="polite">
-            {checking && (
-              <p className="flex items-center gap-3" style={{ color: MUTED }}>
-                <span className="h-7 w-7 animate-spin-slow rounded-full border-[3px] border-[#d4d7dc] border-t-[#0f1217]" /> Checking your PIN...
-              </p>
-            )}
-            {bad && (
-              <p className="flex items-center gap-3 text-[#d6342c]">
-                <Icon name="alert" size={32} className="shrink-0" /> PIN not recognised.{attemptsLeft != null && attemptsLeft > 0 ? ` ${attemptsLeft} ${attemptsLeft === 1 ? "try" : "tries"} left.` : ""}
-              </p>
-            )}
-            {notice === "locked" && (
-              <p className="flex items-center gap-3 text-[#d6342c]">
-                <Icon name="lock" size={30} className="shrink-0" /> Too many attempts. Please wait a few minutes.
-              </p>
-            )}
-            {notice === "unavailable" && (
-              <p className="flex items-center gap-3 text-[#8a5300]">
-                <Icon name="alert" size={32} className="shrink-0" /> We could not check your PIN. Please try again.
-              </p>
-            )}
+    <Shell printer={printer} online={online} step={0}>
+      <div className="grid h-full grid-cols-[1fr_560px] gap-14 pb-10 pl-12 pr-10">
+        <div className="flex flex-col">
+          <BackPill actions={actions} onAction={onAction} />
+          <div className="flex flex-1 flex-col justify-center">
+            <h1 className="text-[64px] font-semibold leading-[1.02] tracking-tight">Enter Your Collection PIN</h1>
+            <p className="mt-4 text-[26px]" style={{ color: MUTED }}>
+              Use the 4-digit PIN shown on your phone after payment.
+            </p>
+            <div className={`mt-10 flex gap-5 ${bad ? "animate-shake" : ""}`} key={bad ? "bad" : "ok"} role="group" aria-label="PIN, 4 digits">
+              {[0, 1, 2, 3].map((i) => {
+                const filled = i < digits.length;
+                const current = i === digits.length && !locked;
+                return (
+                  <div
+                    key={i}
+                    className="relative flex h-[148px] w-[118px] items-center justify-center rounded-[26px] border-[3px] transition-colors"
+                    style={{ borderColor: bad ? "#d6342c" : current ? "#f2542d" : filled ? INK : "#d4d7dc", background: bad ? "#fdf1f0" : "#ffffff" }}
+                  >
+                    {filled && <span className="animate-pop block h-[30px] w-[30px] rounded-full" style={{ background: INK }} />}
+                    {current && <span className="absolute bottom-7 h-[4px] w-9 rounded bg-[#f2542d]" style={{ animation: "blink 1s infinite" }} />}
+                  </div>
+                );
+              })}
+            </div>
+            <div className="mt-8 h-[84px] text-[28px] font-medium" role="status" aria-live="polite">
+              {checking && (
+                <p className="flex items-center gap-3" style={{ color: MUTED }}>
+                  <span className="h-7 w-7 animate-spin-slow rounded-full border-[3px] border-[#d4d7dc] border-t-[#0f1217]" /> Checking your PIN...
+                </p>
+              )}
+              {bad && (
+                <p className="flex items-center gap-3 text-[#c22d25]">
+                  <Icon name="alert" size={32} className="shrink-0" /> PIN not recognised.{attemptsLeft != null && attemptsLeft > 0 ? ` ${attemptsLeft} ${attemptsLeft === 1 ? "try" : "tries"} left.` : ""}
+                </p>
+              )}
+              {notice === "locked" && (
+                <p className="flex items-center gap-3 text-[#c22d25]">
+                  <Icon name="lock" size={30} className="shrink-0" /> Too many attempts. Please wait a few minutes.
+                </p>
+              )}
+              {notice === "unavailable" && (
+                <p className="flex items-center gap-3 text-[#8a5300]">
+                  <Icon name="alert" size={32} className="shrink-0" /> We could not check your PIN. Please try again.
+                </p>
+              )}
+            </div>
           </div>
         </div>
-        <div className="flex flex-col justify-center">
+        <div className={`flex flex-col justify-center self-center p-7 ${CARD}`}>
           <div className="grid grid-cols-3 gap-3.5" role="group" aria-label="Keypad">
             {["1", "2", "3", "4", "5", "6", "7", "8", "9"].map(digitKey)}
             <button type="button" tabIndex={-1} disabled={locked || !digits} onMouseDown={keepFocus} onClick={onClear} className={`${keyCls} text-[28px]`}>
@@ -329,25 +370,16 @@ export function PinScreen({
               <Icon name="backspace" size={44} strokeWidth={2} />
             </button>
           </div>
-          <Btn variant="accent" disabled={locked || !online || digits.length !== 4} onClick={onConfirm} className="mt-4 h-[100px] w-full text-[36px]" icon="check">
-            Confirm
-          </Btn>
+          <Act id="continue" actions={actions} onAction={onAction} look="accent" icon={checking ? undefined : "check"} className="mt-4 h-[108px] w-full text-[36px]" />
         </div>
       </div>
     </Shell>
   );
 }
 
-/* ---------- 04 Verifying ---------- */
-
-/** The PIN screen with its keypad disabled. The typed PIN is already cleared, so only four dots are drawn. */
-export function VerifyingScreen({ printer, online, bar }: { printer?: PrinterState; online?: boolean; bar?: React.ReactNode }) {
-  return <PinScreen digits="****" checking printer={printer} online={online} bar={bar} />;
-}
-
 /* ---------- 05 Order summary ---------- */
 
-export function SummaryScreen({ order, printer = "ready", online = true, bar }: { order: KOrder; printer?: PrinterState; online?: boolean; bar?: React.ReactNode }) {
+export function SummaryScreen({ order, printer, online, actions, onAction }: Common & { order: KOrder }) {
   const docs = order.docs.slice(0, 3);
   const more = order.docs.length - docs.length;
   const rows: [string, React.ReactNode][] = [
@@ -365,70 +397,74 @@ export function SummaryScreen({ order, printer = "ready", online = true, bar }: 
     ["Printing sides", order.sides === "single" ? "Single-sided" : "Double-sided"],
   ];
   return (
-    <Shell printer={printer} online={online} bar={bar}>
-      <div className="grid h-full grid-cols-[1fr_440px] gap-12 px-12 py-4">
+    <Shell printer={printer} online={online} step={1}>
+      <div className="grid h-full grid-cols-[1fr_420px] gap-10 pb-10 pl-12 pr-10">
         <div className="flex min-w-0 flex-col justify-center">
-          <p className="mb-3 flex w-fit items-center gap-2.5 rounded-full bg-[#e8f6ef] px-5 py-2 text-[22px] font-semibold text-[#0b6b45]">
+          <p className="flex w-fit items-center gap-2.5 rounded-full bg-[#e8f6ef] px-5 py-2 text-[22px] font-semibold text-[#0b6b45]">
             <Icon name="check" size={24} strokeWidth={3} /> PIN verified
           </p>
-          <h1 className="text-[60px] font-semibold leading-none tracking-tight">We found your print job</h1>
-          <div className="mt-5 rounded-[28px] border-2 border-[#e3e5e9] bg-[#f8f9fa]">
-            <div className="border-b-2 border-[#e3e5e9] px-8 py-3">
-              <p className="text-[22px] font-semibold uppercase leading-tight tracking-[0.12em]" style={{ color: LABEL }}>
-                {order.docs.length === 1 ? "Document" : `Documents (${order.docs.length})`}
+          <h1 className="mt-4 text-[60px] font-semibold leading-none tracking-tight">We found your print job</h1>
+          <div className={`mt-8 ${CARD}`}>
+            <div className="border-b border-[#e4e7eb] px-9 py-6">
+              <p className="text-[22px] font-semibold" style={{ color: MUTED }}>
+                {order.docs.length === 1 ? "Document" : `${order.docs.length} documents`}
               </p>
               {docs.map((d) => (
-                <div key={d.name} className="flex items-center mt-1 justify-between gap-6 text-[28px] font-semibold leading-tight">
+                <div key={d.name} className="mt-2.5 flex items-center justify-between gap-6 text-[28px] font-semibold leading-tight">
                   <span className="flex min-w-0 items-center gap-3">
                     <Icon name="file" size={30} className="shrink-0" />
                     <span className="truncate">{d.name}</span>
                   </span>
-                  <span className="shrink-0 text-[24px] font-medium" style={{ color: LABEL }}>
+                  <span className="shrink-0 text-[24px] font-medium" style={{ color: MUTED }}>
                     {d.selected} pages
                   </span>
                 </div>
               ))}
               {more > 0 && (
-                <p className="text-[24px] font-medium" style={{ color: MUTED }}>
+                <p className="mt-2 text-[24px] font-medium" style={{ color: MUTED }}>
                   and {more} more {more === 1 ? "document" : "documents"}
                 </p>
               )}
             </div>
-            <dl className="grid grid-cols-[auto_auto_auto] justify-between gap-x-6 gap-y-3 px-8 py-4">
+            <dl className="grid grid-cols-[auto_auto_auto] justify-between gap-x-6 gap-y-5 px-9 py-6">
               {rows.map(([k, v]) => (
                 <div key={k} className="min-w-0">
-                  <dt className="text-[22px] leading-tight" style={{ color: LABEL }}>
+                  <dt className="text-[22px] leading-tight" style={{ color: MUTED }}>
                     {k}
                   </dt>
-                  <dd className="mt-0.5 whitespace-nowrap text-[27px] font-semibold">{v}</dd>
+                  <dd className="mt-1 whitespace-nowrap text-[27px] font-semibold">{v}</dd>
                 </div>
               ))}
             </dl>
           </div>
         </div>
         <div className="flex flex-col justify-center gap-5">
-          <div className="rounded-[28px] bg-[#0f1217] p-9 text-white">
-            <p className="text-[22px] font-semibold uppercase tracking-[0.14em] text-white/70">Price paid</p>
-            <p className="mt-2 text-[88px] font-semibold leading-none tabular-nums tracking-tight">{rupees(order.amount)}</p>
-            <p className="mt-3 text-[22px] text-white/70">Paid online, nothing more to pay</p>
+          <div className="rounded-[36px] bg-[#0f1217] p-9 text-white">
+            <p className="text-[24px] font-medium text-white/75">Price paid</p>
+            <p className="mt-3 text-[92px] font-semibold leading-none tabular-nums tracking-tight">{rupees(order.amount)}</p>
+            <p className="mt-5 flex items-center gap-2.5 text-[22px] text-white/75">
+              <Icon name="check" size={24} strokeWidth={3} /> Nothing more to pay
+            </p>
           </div>
-          <p className="text-[26px] leading-snug" style={{ color: MUTED }}>
-            Your job is with this kiosk&apos;s printer. Press <span className="font-semibold text-[#0f1217]">Continue</span> to follow it.
+          <p className="px-2 py-1 text-[24px] leading-snug" style={{ color: MUTED }}>
+            Your job is already with this kiosk&apos;s printer. Continue to follow it.
           </p>
+          <Act id="continue" actions={actions} onAction={onAction} look="accent" icon="arrow" className="h-[112px] w-full text-[36px]" />
+          <Act id="home" actions={actions} onAction={onAction} look="ghost" className="h-[84px] w-full text-[28px]" />
         </div>
       </div>
     </Shell>
   );
 }
 
-/* ---------- 06 Print confirmation (checking the printer) ---------- */
+/* ---------- 06 Print confirmation (checking the printer; nothing can be pressed) ---------- */
 
-export function ConfirmScreen({ order, printer = "ready", online = true, bar }: { order: KOrder; printer?: PrinterState; online?: boolean; bar?: React.ReactNode }) {
+export function ConfirmScreen({ order, printer, online }: Common & { order: KOrder }) {
   return (
-    <Shell printer={printer} online={online} bar={bar}>
+    <Shell printer={printer} online={online} step={2}>
       <Centered>
         <Spinner />
-        <h1 className="mt-8 text-[60px] font-semibold tracking-tight">Sending to the printer</h1>
+        <h1 className="mt-9 text-[64px] font-semibold tracking-tight">Sending to the printer</h1>
         <p className="mt-4 text-[30px]" style={{ color: MUTED }}>
           Checking the printer is ready for order <span className="font-semibold tabular-nums text-[#0f1217]">{order.orderId}</span>.
         </p>
@@ -447,17 +483,18 @@ const PREP_TEXT: Record<string, string> = {
   fallback_pending: "Switching to a backup printer",
 };
 
-export function PreparingScreen({ order, printer = "ready", online = true, bar }: { order: KOrder; printer?: PrinterState; online?: boolean; bar?: React.ReactNode }) {
+export function PreparingScreen({ order, printer, online = true, actions, onAction }: Common & { order: KOrder }) {
   return (
-    <Shell printer={printer} online={online} bar={bar}>
+    <Shell printer={printer} online={online} step={2}>
       <Centered>
         <Spinner />
-        <h1 className="mt-8 text-[64px] font-semibold tracking-tight">Preparing your print</h1>
+        <h1 className="mt-9 text-[64px] font-semibold tracking-tight">Preparing your print</h1>
         <p className="mt-4 text-[32px] font-medium">{PREP_TEXT[order.status] ?? "Getting your job ready"}</p>
         <p className="mt-3 text-[26px]" style={{ color: MUTED }}>
           Order <span className="font-semibold tabular-nums text-[#0f1217]">{order.orderId}</span>
         </p>
         {!online && <OfflineNote />}
+        <ActionRow actions={actions} onAction={onAction} />
       </Centered>
     </Shell>
   );
@@ -465,47 +502,52 @@ export function PreparingScreen({ order, printer = "ready", online = true, bar }
 
 /* ---------- 08 Printing progress (values straight from the job API) ---------- */
 
-export function PrintingScreen({ order, printer = "ready", online = true, bar }: { order: KOrder; printer?: PrinterState; online?: boolean; bar?: React.ReactNode }) {
+export function PrintingScreen({ order, printer = "ready", online = true, actions, onAction }: Common & { order: KOrder }) {
   const segs = 25;
   const progress = Math.max(0, Math.min(100, order.progress));
   const on = Math.round((progress / 100) * segs);
   return (
-    <Shell printer={printer} printing online={online} bar={bar}>
-      <div className="grid h-full grid-cols-[1fr_380px] gap-8 px-12 py-4">
+    <Shell printer={printer} printing online={online} step={2}>
+      <div className="grid h-full grid-cols-[1fr_380px] gap-12 pb-10 pl-12 pr-10">
         <div className="flex min-w-0 flex-col justify-center">
-          <p className="text-[22px] font-semibold uppercase tracking-[0.14em]" style={{ color: LABEL }}>
-            Order <span className="tabular-nums text-[#0f1217]">{order.orderId}</span>
+          <p className="text-[24px] font-medium" style={{ color: MUTED }}>
+            Order <span className="font-semibold tabular-nums text-[#0f1217]">{order.orderId}</span>
           </p>
-          <h1 className="mt-2 flex items-center gap-4 text-[44px] font-semibold tracking-tight">
+          <h1 className="mt-3 flex items-center gap-4 text-[44px] font-semibold tracking-tight">
             <Icon name="file" size={42} className="shrink-0" />
             <span className="truncate">{order.currentDocument ?? order.docs[0]?.name}</span>
           </h1>
-          <div className="mt-4 flex items-end gap-3">
-            <span className="text-[170px] font-semibold leading-[0.85] tabular-nums tracking-tighter">{progress}</span>
+          <div className="mt-8 flex items-end gap-3">
+            <span className="text-[190px] font-semibold leading-[0.85] tabular-nums tracking-tighter">{progress}</span>
             <span className="pb-2 text-[72px] font-semibold text-[#9aa0a9]">%</span>
-            <span className="mb-3 ml-4 text-[28px] font-medium" style={{ color: LABEL }}>completed</span>
+            <span className="mb-4 ml-4 text-[28px] font-medium" style={{ color: MUTED }}>completed</span>
           </div>
-          <div className="mt-6 flex gap-[5px]" role="progressbar" aria-label="Print progress" aria-valuenow={progress} aria-valuemin={0} aria-valuemax={100}>
+          <div className="mt-9 flex gap-[5px]" role="progressbar" aria-label="Print progress" aria-valuenow={progress} aria-valuemin={0} aria-valuemax={100}>
             {Array.from({ length: segs }).map((_, i) => (
-              <span key={i} className="h-[34px] flex-1 rounded-[5px] transition-colors duration-500" style={{ background: i < on ? "#f2542d" : "#e8eaee" }} />
+              <span key={i} className="h-[36px] flex-1 rounded-[6px] transition-colors duration-500" style={{ background: i < on ? "#f2542d" : "#dfe2e7" }} />
             ))}
           </div>
-          <p className="mt-6 text-[40px] font-semibold tabular-nums">
-            {order.pagesPrinted} / {order.totalPages} <span className="text-[30px] font-medium" style={{ color: MUTED }}>pages printed</span>
-          </p>
-          <p className="mt-1 text-[32px] leading-tight tabular-nums" style={{ color: LABEL }}>
-            {order.pagesRemaining} pages remaining
-          </p>
+          <div className="mt-8 flex items-baseline justify-between">
+            <p className="text-[40px] font-semibold tabular-nums">
+              {order.pagesPrinted} / {order.totalPages} <span className="text-[30px] font-medium" style={{ color: MUTED }}>pages printed</span>
+            </p>
+            <p className="text-[28px] tabular-nums" style={{ color: MUTED }}>
+              {order.pagesRemaining} pages remaining
+            </p>
+          </div>
           {online ? (
-            <p className="mt-4 flex items-center gap-3 text-[24px]" style={{ color: MUTED }}>
+            <p className="mt-6 flex items-center gap-3 text-[24px]" style={{ color: MUTED }}>
               <span className="h-3.5 w-3.5 rounded-full bg-[#f2542d]" style={{ animation: "blink 1s infinite" }} /> Please wait. Do not touch the paper while printing.
             </p>
           ) : (
             <OfflineNote />
           )}
         </div>
-        <div className="flex items-center justify-center rounded-[36px] bg-gradient-to-b from-[#f6f7f9] to-[#e9ebee]">
-          <MachineSVG progress={progress / 100} printing state={printer} height={520} />
+        <div className="flex min-h-0 flex-col gap-5">
+          <div className={`flex min-h-0 flex-1 items-center justify-center ${CARD}`}>
+            <MachineSVG progress={progress / 100} printing state={printer} height={520} />
+          </div>
+          <Act id="home" actions={actions} onAction={onAction} look="ghost" className="h-[84px] w-full text-[28px]" />
         </div>
       </div>
     </Shell>
@@ -514,41 +556,42 @@ export function PrintingScreen({ order, printer = "ready", online = true, bar }:
 
 function OfflineNote() {
   return (
-    <p className="mt-4 flex items-center gap-3 text-[26px] font-semibold text-[#8a5300]" role="status">
-      <Icon name="wifi" size={30} /> Connection lost. Your print continues; progress returns when we reconnect.
+    <p className="mt-5 flex items-center gap-3 text-[26px] font-semibold text-[#8a5300]" role="status">
+      <Icon name="wifi" size={30} className="shrink-0" /> Connection lost. Your print continues; progress returns when we reconnect.
     </p>
   );
 }
 
 /* ---------- 09 Completed ---------- */
 
-export function CompletedScreen({ order, secondsLeft, printer = "ready", online = true, bar }: { order: KOrder; secondsLeft?: number; printer?: PrinterState; online?: boolean; bar?: React.ReactNode }) {
+export function CompletedScreen({ order, secondsLeft, printer, online, actions, onAction }: Common & { order: KOrder; secondsLeft?: number }) {
   return (
-    <Shell printer={printer} online={online} bar={bar}>
+    <Shell printer={printer} online={online} step={3}>
       <Centered>
-        <div className="flex h-[116px] w-[116px] items-center justify-center rounded-full bg-[#14925f] text-white" style={{ animation: "pop .5s cubic-bezier(.2,1.4,.4,1) both, pulse-ring 1.6s ease-out 2" }}>
+        <div className="flex h-[116px] w-[116px] shrink-0 items-center justify-center rounded-full bg-[#14925f] text-white" style={{ animation: "pop .5s cubic-bezier(.2,1.4,.4,1) both, pulse-ring 1.6s ease-out 2" }}>
           <Icon name="check" size={66} strokeWidth={2.8} />
         </div>
-        <h1 className="mt-7 text-[76px] font-semibold leading-none tracking-tight">Your documents are ready!</h1>
-        <p className="mt-4 text-[32px]" style={{ color: MUTED }}>
+        <h1 className="mt-7 text-[80px] font-semibold leading-none tracking-tight">Your documents are ready!</h1>
+        <p className="mt-5 text-[32px]" style={{ color: MUTED }}>
           Please collect your prints from the output tray.
         </p>
-        <div className="mt-7 flex gap-5">
+        <dl className={`mt-9 flex divide-x divide-[#e4e7eb] py-6 text-left ${CARD}`}>
           {[
             ["Total pages", String(order.totalPages)],
             ["Copies", String(order.copies)],
             ["Order", order.orderId],
           ].map(([k, v]) => (
-            <div key={k} className="min-w-[200px] rounded-[22px] border-2 border-[#e3e5e9] bg-[#f8f9fa] px-8 py-4 text-left">
-              <p className="text-[22px] font-semibold uppercase tracking-[0.1em]" style={{ color: LABEL }}>
+            <div key={k} className="min-w-[190px] px-10">
+              <dt className="text-[22px]" style={{ color: MUTED }}>
                 {k}
-              </p>
-              <p className="mt-0.5 text-[34px] font-semibold tabular-nums">{v}</p>
+              </dt>
+              <dd className="mt-1 text-[34px] font-semibold leading-tight tabular-nums">{v}</dd>
             </div>
           ))}
-        </div>
+        </dl>
+        <ActionRow actions={actions} onAction={onAction} className="mt-9" />
         {secondsLeft != null && (
-          <p className="mt-6 text-[22px]" style={{ color: LABEL }}>
+          <p className="mt-5 text-[22px] tabular-nums" style={{ color: MUTED }}>
             Returning to start in {secondsLeft}s
           </p>
         )}
@@ -581,26 +624,24 @@ export function ProblemScreen({
   printer,
   online = true,
   busy,
-  bar,
-}: {
+  actions,
+  onAction,
+}: Common & {
   kind: ErrorKind;
   order?: KOrder | null;
   message?: string | null;
-  printer?: PrinterState;
-  online?: boolean;
   busy?: boolean;
-  bar?: React.ReactNode;
 }) {
   const e = PROBLEMS[kind];
   const showJob = order && (kind === "paper_out" || kind === "paper_jam" || kind === "printer_offline" || kind === "printer_error" || kind === "print_failed");
   return (
-    <Shell printer={printer ?? e.printer ?? "ready"} online={kind === "network" ? false : online} bar={bar}>
+    <Shell printer={printer ?? e.printer ?? "ready"} online={kind === "network" ? false : online}>
       <Centered>
-        <div className="flex h-[150px] w-[150px] items-center justify-center rounded-full" style={{ background: e.soft, color: e.tone }}>
-          {kind === "network" || busy ? <Spinner small /> : <Icon name={e.icon} size={76} strokeWidth={2.2} />}
+        <div className="flex h-[136px] w-[136px] shrink-0 items-center justify-center rounded-full" style={{ background: e.soft, color: e.tone }}>
+          {kind === "network" || busy ? <Spinner small /> : <Icon name={e.icon} size={70} strokeWidth={2.2} />}
         </div>
-        <h1 className="mt-7 text-[76px] font-semibold leading-none tracking-tight">{e.title}</h1>
-        <p className="mt-5 max-w-[900px] text-[32px] leading-snug" style={{ color: MUTED }}>
+        <h1 className="mt-8 text-[76px] font-semibold leading-none tracking-tight">{e.title}</h1>
+        <p className="mt-6 max-w-[900px] text-[30px] leading-snug" style={{ color: MUTED }}>
           {message ?? e.msg}
         </p>
         {order && kind === "needs_staff" && <Pill>Order {order.orderId}</Pill>}
@@ -609,7 +650,8 @@ export function ProblemScreen({
             Job {order.orderId} saved, {order.pagesPrinted} of {order.totalPages} pages printed
           </Pill>
         )}
-        <p className="mt-6 text-[22px]" style={{ color: LABEL }}>
+        <ActionRow actions={actions} onAction={onAction} />
+        <p className="mt-7 text-[22px]" style={{ color: MUTED }}>
           Need help? Please ask a member of staff.
         </p>
       </Centered>
@@ -619,17 +661,18 @@ export function ProblemScreen({
 
 /* ---------- shared bits ---------- */
 
+/** Message screens: optically centred, a little above the middle. */
 function Centered({ children }: { children: React.ReactNode }) {
-  return <div className="flex h-full flex-col items-center justify-center px-20 text-center">{children}</div>;
+  return <div className="flex h-full flex-col items-center justify-center px-20 pb-9 text-center">{children}</div>;
 }
 
 function Pill({ children }: { children: React.ReactNode }) {
-  return <p className="mt-5 rounded-full bg-[#eef0f3] px-7 py-3 text-[26px] font-medium tabular-nums text-[#2a2e36]">{children}</p>;
+  return <p className="mt-6 rounded-full bg-[#e4e7eb] px-7 py-3 text-[26px] font-medium tabular-nums text-[#2a2e36]">{children}</p>;
 }
 
 function Spinner({ small }: { small?: boolean }) {
-  const d = small ? 64 : 96;
-  return <span className="block animate-spin-slow rounded-full border-[8px] border-[#d4d7dc] border-t-[#0f1217]" style={{ width: d, height: d }} role="img" aria-label="Please wait" />;
+  const d = small ? 64 : 104;
+  return <span className="block animate-spin-slow rounded-full border-[8px] border-[#d4d7dc] border-t-[#f2542d]" style={{ width: d, height: d }} role="img" aria-label="Please wait" />;
 }
 
 /* ---------- modal + idle warning (rendered by KioskApp inside the stage) ---------- */
@@ -637,27 +680,16 @@ function Spinner({ small }: { small?: boolean }) {
 export function LeaveModal({ orderId, actions, onAction }: { orderId?: string; actions: ActionSpec[]; onAction: (a: ActionSpec) => void }) {
   return (
     <div className="absolute inset-0 z-50 flex items-center justify-center bg-[#0f1217]/70" role="dialog" aria-modal="true" aria-labelledby="leave-title">
-      <div data-kiosk-modal className="w-[980px] rounded-[32px] bg-white p-12 shadow-2xl">
+      <div data-kiosk-modal className="w-[860px] rounded-[40px] bg-white p-12 shadow-2xl">
         <h2 id="leave-title" className="text-[52px] font-semibold leading-tight tracking-tight">
           Leave this screen?
         </h2>
         <p className="mt-5 text-[30px] leading-snug" style={{ color: MUTED }}>
           Leaving does not cancel your paid job. It stays with the printer{orderId ? <> (order <span className="font-semibold tabular-nums text-[#0f1217]">{orderId}</span>)</> : null}. Ask a member of staff if you need it changed.
         </p>
-        <div className="mt-10 flex justify-end gap-5">
-          {actions.map((a) => (
-            <button
-              key={a.id}
-              type="button"
-              disabled={a.disabled}
-              data-kiosk-primary={a.variant === "primary" ? "true" : undefined}
-              onClick={() => onAction(a)}
-              className={barButtonClass(a)}
-            >
-              {a.label}
-              {a.hint && <Keycap dark={a.variant === "primary"}>{a.hint}</Keycap>}
-            </button>
-          ))}
+        <div className="mt-10 flex flex-col gap-4">
+          <Act id="cancel" actions={actions} onAction={onAction} look="ink" className="h-[100px] w-full text-[32px]" />
+          <Act id="confirm" actions={actions} onAction={onAction} look="ghost" className="h-[92px] w-full text-[30px]" />
         </div>
       </div>
     </div>

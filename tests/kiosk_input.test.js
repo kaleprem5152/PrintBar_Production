@@ -184,5 +184,21 @@ test("PIN screen has an on-screen keypad wired to the state machine", () => {
   const app = readFileSync(new URL("../src/components/kiosk/KioskApp.tsx", import.meta.url), "utf8");
   assert.match(screens, /\["1", "2", "3", "4", "5", "6", "7", "8", "9"\]\.map\(digitKey\)/);
   assert.match(screens, /digitKey\("0"\)/);
-  for (const e of ["onKey=.*INPUT_DIGIT", "onBackspace=.*INPUT_BACKSPACE", "onClear=.*INPUT_CLEAR", "onConfirm=.*SUBMIT_PIN"]) assert.match(app, new RegExp(e));
+  for (const e of ["onKey=.*INPUT_DIGIT", "onBackspace=.*INPUT_BACKSPACE", "onClear=.*INPUT_CLEAR"]) assert.match(app, new RegExp(e));
+});
+
+test("every action of every state is placed on its screen", () => {
+  const screens = readFileSync(new URL("../src/components/kiosk/screens.tsx", import.meta.url), "utf8");
+  const part = (name) => screens.slice(screens.indexOf(`export function ${name}(`)).split("\nexport function ")[0];
+  for (const [name, needles] of [
+    ["WelcomeScreen", ['id="continue"', 'id="scan"']],
+    ["ScanScreen", ["<BackPill", 'id="continue"']],
+    ["PinScreen", ["<BackPill", 'id="continue"']],
+    ["SummaryScreen", ['id="continue"', 'id="home"']],
+    ["PreparingScreen", ["<ActionRow"]],
+    ["PrintingScreen", ['id="home"']],
+    ["CompletedScreen", ["<ActionRow"]],
+    ["ProblemScreen", ["<ActionRow"]],
+    ["LeaveModal", ['id="cancel"', 'id="confirm"']],
+  ]) for (const n of needles) assert.ok(part(name).includes(n), `${name} must render ${n}`);
 });
