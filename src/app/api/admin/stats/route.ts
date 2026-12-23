@@ -25,15 +25,15 @@ export async function GET() {
     const agg = await db.execute(sql`
       SELECT
         count(*)                                                                        AS total_jobs,
-        coalesce(sum(amount)  FILTER (WHERE status::text = ANY(${PAID_STATUSES})), 0)    AS total_revenue,
-        coalesce(sum(amount)  FILTER (WHERE status::text = ANY(${PAID_STATUSES}) AND paid_at >= ${startOfToday}::timestamptz), 0) AS today_revenue,
+        coalesce(sum(amount)  FILTER (WHERE status::text = ANY(${sql.param(PAID_STATUSES)}::text[])), 0)    AS total_revenue,
+        coalesce(sum(amount)  FILTER (WHERE status::text = ANY(${sql.param(PAID_STATUSES)}::text[]) AND paid_at >= ${startOfToday}::timestamptz), 0) AS today_revenue,
         coalesce(sum(CASE WHEN pages_printed <> 0 THEN pages_printed ELSE pages_to_print END)
-                 FILTER (WHERE status::text = ANY(${PAID_STATUSES}) AND color_mode::text = 'color'), 0) AS color_pages,
+                 FILTER (WHERE status::text = ANY(${sql.param(PAID_STATUSES)}::text[]) AND color_mode::text = 'color'), 0) AS color_pages,
         coalesce(sum(CASE WHEN pages_printed <> 0 THEN pages_printed ELSE pages_to_print END)
-                 FILTER (WHERE status::text = ANY(${PAID_STATUSES}) AND color_mode::text <> 'color'), 0) AS bw_pages,
+                 FILTER (WHERE status::text = ANY(${sql.param(PAID_STATUSES)}::text[]) AND color_mode::text <> 'color'), 0) AS bw_pages,
         count(*) FILTER (WHERE status::text = 'completed')                              AS completed_jobs,
         count(*) FILTER (WHERE status::text = 'failed')                                 AS failed_jobs,
-        count(*) FILTER (WHERE status::text = ANY(${ACTIVE_STATUSES}))                  AS active_jobs
+        count(*) FILTER (WHERE status::text = ANY(${sql.param(ACTIVE_STATUSES)}::text[]))                  AS active_jobs
       FROM orders`);
     const a = (agg.rows?.[0] ?? {}) as Record<string, string | number | null>;
     const n = (k: string) => Number(a[k] ?? 0);

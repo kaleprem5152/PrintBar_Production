@@ -79,7 +79,9 @@ async function tick(state: NonNullable<G["__printbarCleanupScheduler"]>, cfg: Sc
     await recordResult({ startedAt, finishedAt: new Date().toISOString(), ok: true, deleted: metrics.deleted, failed: metrics.failed });
   } catch (err) {
     const msg = (err as Error).message.slice(0, 200);
-    console.error(JSON.stringify({ svc: "cleanup", evt: "scheduler.error", error: msg }));
+    // Drizzle wraps DB errors as "Failed query: ..."; the real Postgres reason is only on err.cause.
+    const cause = ((err as Error).cause as Error | undefined)?.message?.slice(0, 200);
+    console.error(JSON.stringify({ svc: "cleanup", evt: "scheduler.error", ...(cause ? { cause } : {}), error: msg }));
     await recordResult({ startedAt, finishedAt: new Date().toISOString(), ok: false, error: msg }).catch(() => {});
   } finally {
     state.running = false;
