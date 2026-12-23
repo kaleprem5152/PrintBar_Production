@@ -183,7 +183,9 @@ export async function POST(req: Request) {
       copies:        claimed.copies,
       paperSize:     claimed.paperSize,
       sides:         claimed.sides,
-      orientation:   claimed.orientation,
+      // The served PDF is always upright A4 with landscape already applied (imposition.ts). Passing "landscape" on
+      // makes CUPS rotate it a second time and crop it.
+      orientation:   "portrait",
       pagesPerSheet: claimed.pagesPerSheet,
     },
     pagesToPrint: claimed.pagesToPrint,

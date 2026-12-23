@@ -212,7 +212,8 @@ fail handler already refunds this case; the extra fields are optional.
    (needs desktop autologin: `raspi-config` B4).
 10. `sudo -u printbar systemctl restart cups` works (polkit rule); dashboard "restart print service" works.
 11. `sudo printbar update` to a newer test release; then a deliberately broken release must roll back.
-12. Check the double N-up question: print a 2-up job and compare page count and orientation.
+12. Print a 2-up job and a portrait file set to Landscape: both must come out whole (nothing cut off). The server sends
+    finished upright A4 sheets, so the agent always prints "portrait" (see `src/lib/server/imposition.ts`).
 13. `systemctl show printbar-agent -p WatchdogUSec`; freeze the main loop in a test and confirm restart.
 14. Cooling: after the reboot that follows install, `sudo printbar diagnose` section "Cooling" shows one DS18B20 and a
     plausible cabinet temperature. Then follow `docs/FAN_CONTROL.md` section 5 before setting `FAN_CONTROL_ENABLED=true`.

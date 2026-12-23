@@ -145,7 +145,9 @@ export async function getStoredFile(
       ? ["jpg", "jpeg"]
       : meta.kind === "jpeg"
         ? ["jpeg", "jpg"]
-        : [meta.kind];
+        : meta.kind === "doc" || meta.kind === "docx"
+          ? ["pdf", meta.kind] // the PDF made at upload (word-convert.ts) is what gets printed
+          : [meta.kind];
 
   for (const ext of extensions) {
     const buffer = await readObject(id, `.${ext}`);

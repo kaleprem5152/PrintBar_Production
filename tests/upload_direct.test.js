@@ -51,11 +51,13 @@ function fakes(opts = {}) {
       return { status: "ok", buffer: b };
     },
     async writeMeta(id) { objects.set(`${id}.meta`, Buffer.from("{}")); },
+    async writePdf(id, pdf) { objects.set(`${id}.pdf`, Buffer.from(pdf)); },
     async remove(paths) { calls.remove.push(...paths); for (const p of paths) objects.delete(p); },
   };
   const svc = createUploadService({
     store, storage, now: () => clock,
     rateLimit: opts.rateLimit,
+    wordToPdf: opts.wordToPdf ?? (async () => pdfBytes(6)),
     maxConcurrentFinalizes: opts.maxConcurrentFinalizes,
     finalizeQueueTimeoutMs: opts.finalizeQueueTimeoutMs,
   });
@@ -106,9 +108,8 @@ test("finalize accepts valid PDF/PNG/JPG/DOCX/DOC and counts pages on the server
     ["a.pdf", await pdfBytes(7), 7, false, "pdf"],
     ["b.png", PNG, 1, false, "png"],
     ["c.JPEG", JPG, 1, false, "jpg"],
-    ["d.docx", await docxBytes({ pages: 4 }), 4, false, "docx"],
-    // .doc page count is an estimate; policy (P2-10) is to round UP so it never under-bills: ceil(60008/28000) = 3
-    ["e.doc", DOC, 3, true, "doc"],
+    ["d.docx", await docxBytes({ pages: 4 }), 6, false, "docx"], // counted from the converted PDF, not the file's own claim of 4
+    ["e.doc", DOC, 6, false, "doc"],
   ];
   for (const [name, bytes, pages, estimated, kind] of cases) {
     const a = await upload(f, name, bytes, { token });
@@ -351,4 +352,39 @@ test("no buffered upload path remains and the service key never reaches client c
 
 test("hashToken is stable sha256", () => {
   assert.equal(hashToken("a"), "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb");
+});
+
+test("protected PDFs: counted when they can be unlocked, refused before payment when they cannot", async () => {
+  const d = await PDFDocument.create();
+  d.addPage(); d.addPage();
+  const plain = await d.save({ useObjectStreams: false });
+  // Only the /Encrypt entry matters here; decrypting itself is qpdf's job.
+  const locked = Buffer.from(Buffer.from(plain).toString("latin1").replace(/trailer\s*<</, "trailer\n<< /Encrypt << /Filter /Standard >>"), "latin1");
+  await assert.rejects(verifyAndCount("pdf", locked), (e) => e instanceof UploadError && e.status === 422 && /password/.test(e.message));
+  await assert.rejects(verifyAndCount("pdf", locked, { unlockPdf: async () => { throw new Error("needs password"); } }), /password/);
+  assert.deepEqual(await verifyAndCount("pdf", locked, { unlockPdf: async () => plain }), { pages: 2, estimated: false });
+});
+
+test("Word files: the converted PDF is stored for printing and deleted with the document", async () => {
+  const f = fakes();
+  const token = "d".repeat(64);
+  const a = await upload(f, "letter.docx", await docxBytes({ pages: 1 }), { token });
+  await f.svc.finalize({ id: a.id, draftToken: token });
+  assert.ok(f.objects.has(`${a.id}.pdf`));
+  await f.svc.remove({ id: a.id, draftToken: token });
+  assert.equal(f.objects.size, 0);
+});
+
+test("Word files that cannot be converted are refused before payment; a busy converter can be retried", async () => {
+  const token = "e".repeat(64);
+  const bad = fakes({ wordToPdf: async () => { throw new Error("locked"); } });
+  const a = await upload(bad, "x.docx", await docxBytes(), { token });
+  await rejects(bad.svc.finalize({ id: a.id, draftToken: token }), 422, /save it as a PDF/);
+  assert.equal(bad.objects.size, 0);
+
+  let calls = 0;
+  const busy = fakes({ wordToPdf: async () => { if (calls++ === 0) throw new UploadError(503, "busy"); return pdfBytes(2); } });
+  const b = await upload(busy, "y.doc", DOC, { token });
+  await rejects(busy.svc.finalize({ id: b.id, draftToken: token }), 503, /busy/);
+  assert.equal((await busy.svc.finalize({ id: b.id, draftToken: token })).pages, 2);
 });

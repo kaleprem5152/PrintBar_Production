@@ -4,7 +4,7 @@
  * Holds no secrets: the signed URL comes from our server and expires.
  */
 
-export type UploadResult = { id: string; name: string; size: number; pages: number; estimated: boolean; kind: string };
+export type UploadResult = { id: string; name: string; size: number; pages: number; estimated: boolean; kind: string; landscape?: boolean };
 
 export class UploadFailure extends Error {
   retryable: boolean;

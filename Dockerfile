@@ -28,6 +28,11 @@ ENV NEXT_TELEMETRY_DISABLED=1
 ENV PORT=3000
 ENV HOSTNAME="0.0.0.0"
 
+# qpdf opens protected PDFs before printing (src/lib/server/pdf-unlock.ts)
+# LibreOffice turns Word files into PDF at upload (src/lib/server/word-convert.ts). The fonts stand in for
+# Arial/Times/Courier and Calibri, and cover Marathi/Hindi text.
+RUN apk add --no-cache qpdf libreoffice-writer font-liberation font-carlito font-noto font-noto-devanagari
+
 RUN addgroup --system --gid 1001 nodejs
 RUN adduser --system --uid 1001 nextjs
 

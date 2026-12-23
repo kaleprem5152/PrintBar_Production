@@ -15,6 +15,8 @@ export type UDoc = {
   estimated: boolean;
   range: string;
   useRange: boolean;
+  /** The file's own pages are landscape. Undefined until the preview has read it. */
+  landscape?: boolean;
 };
 
 export type Settings = {

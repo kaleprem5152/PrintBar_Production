@@ -45,7 +45,7 @@ const ACCEPTED_DECLARED: Record<Kind, string[]> = {
   png: ["image/png", "image/x-png"],
 };
 
-export type FileMeta = { name: string; size: number; pages: number; estimated: boolean; kind: string };
+export type FileMeta = { name: string; size: number; pages: number; estimated: boolean; kind: string; landscape?: boolean };
 
 export type UploadRow = {
   id: string;
@@ -90,6 +90,8 @@ export interface StorageClient {
   /** Streams the object into a buffer, aborting once it exceeds maxBytes. */
   download(path: string, maxBytes: number): Promise<DownloadResult>;
   writeMeta(id: string, meta: FileMeta): Promise<void>;
+  /** Stores the converted PDF of a Word file next to the original. */
+  writePdf(id: string, pdf: Uint8Array): Promise<void>;
   remove(paths: string[]): Promise<void>;
 }
 
@@ -139,6 +141,12 @@ export function extensionOf(name: string): Ext | null {
 
 export const kindOfExt = (ext: Ext): Kind => (ext === "jpeg" ? "jpg" : ext);
 export const objectPath = (id: string, kind: Kind) => `${id}.${kind}`;
+/** Everything stored for one document. A Word file also has its converted PDF. */
+const allPaths = (id: string, kind: Kind) => [
+  objectPath(id, kind),
+  ...(kind === "doc" || kind === "docx" ? [objectPath(id, "pdf")] : []),
+  `${id}.meta`,
+];
 
 const hasPrefix = (b: Buffer, sig: number[]) => b.length >= sig.length && sig.every((v, i) => b[i] === v);
 
@@ -152,39 +160,47 @@ export function sniffKind(b: Buffer): "pdf" | "png" | "jpg" | "zip" | "ole" | nu
   return null;
 }
 
-async function inspectDocx(buf: Buffer): Promise<{ ok: boolean; pages: number }> {
+async function isDocx(buf: Buffer): Promise<boolean> {
   try {
-    const zip = await JSZip.loadAsync(buf);
-    const names = Object.keys(zip.files);
-    if (names.length > 10_000) return { ok: false, pages: 0 };
-    const ok = names.includes("[Content_Types].xml") && names.some((n) => n.startsWith("word/"));
-    if (!ok) return { ok: false, pages: 0 };
-    const app = zip.file("docProps/app.xml");
-    // Skip implausibly large (zip-bomb style) metadata parts.
-    const declared = (app as unknown as { _data?: { uncompressedSize?: number } } | null)?._data?.uncompressedSize;
-    if (!app || (typeof declared === "number" && declared > 1_000_000)) return { ok: true, pages: 0 };
-    const m = (await app.async("string")).match(/<Pages>(\d+)<\/Pages>/);
-    return { ok: true, pages: m ? Math.max(1, parseInt(m[1], 10)) : 0 };
+    const names = Object.keys((await JSZip.loadAsync(buf)).files);
+    return names.length <= 10_000 && names.includes("[Content_Types].xml") && names.some((n) => n.startsWith("word/"));
   } catch {
-    return { ok: false, pages: 0 };
+    return false;
   }
 }
 
-export type Verified = { pages: number; estimated: boolean };
+export type Verified = {
+  pages: number;
+  estimated: boolean;
+  /** Word files only: the PDF that is printed, and the direction of its first page. */
+  pdf?: Uint8Array;
+  landscape?: boolean;
+};
 
-/**
- * .doc (binary) and .docx without a usable <Pages> value have no reliable page count on the server.
- * Decision: keep them printable but ALWAYS flag `estimated: true` and bill CONSERVATIVELY (round UP, never down,
- * minimum 1 page) so an estimate cannot under-bill. The flag travels with the order doc and the order API response
- * (`hasEstimatedPages`) so the UI can warn and an operator can review. Alternative (reject) was not chosen because
- * it would make .doc unusable. Size/28000 is a rough heuristic and is UNMEASURED against real documents.
- */
-export function estimatePages(bytes: number): number {
-  return Math.max(1, Math.ceil(bytes / 28000));
+/** Decrypts a protected PDF, or throws when it needs a password to open. */
+export type UnlockPdf = (bytes: Uint8Array) => Promise<Uint8Array>;
+
+/** Lays a Word file out as PDF, or throws when it cannot be opened. */
+export type WordToPdf = (bytes: Uint8Array, kind: "doc" | "docx") => Promise<Uint8Array>;
+export type Converters = { unlockPdf?: UnlockPdf; wordToPdf?: WordToPdf };
+
+/** The printers only take PDF, so a Word file that cannot be converted is refused here, before payment. */
+async function convertWord(kind: "doc" | "docx", buf: Buffer, wordToPdf?: WordToPdf): Promise<Verified> {
+  try {
+    if (!wordToPdf) throw new Error("no Word converter configured");
+    const pdf = await wordToPdf(buf, kind);
+    const doc = await PDFDocument.load(pdf, { updateMetadata: false });
+    const { width, height } = doc.getPage(0).getSize();
+    return { pages: doc.getPageCount(), estimated: false, pdf, landscape: width > height };
+  } catch (e) {
+    if (e instanceof UploadError) throw e; // e.g. server busy: worth a retry
+    console.error("[upload] Word conversion failed:", (e as Error).message);
+    throw new UploadError(422, "We couldn't open this Word file. Please save it as a PDF and upload that.");
+  }
 }
 
 /** Throws UploadError for anything that does not match the declared extension. */
-export async function verifyAndCount(kind: Kind, buf: Buffer): Promise<Verified> {
+export async function verifyAndCount(kind: Kind, buf: Buffer, { unlockPdf, wordToPdf }: Converters = {}): Promise<Verified> {
   const sniff = sniffKind(buf);
   const mismatch = () => new UploadError(415, "File content does not match its extension.");
   switch (kind) {
@@ -196,8 +212,19 @@ export async function verifyAndCount(kind: Kind, buf: Buffer): Promise<Verified>
       if (sniff !== "pdf") throw mismatch();
       let pages = 0;
       try {
-        pages = (await PDFDocument.load(buf, { ignoreEncryption: true, updateMetadata: false })).getPageCount();
-      } catch {
+        const opts = { ignoreEncryption: true, updateMetadata: false };
+        let doc = await PDFDocument.load(buf, opts);
+        // Refused here, before payment, if it cannot be opened: it could never be printed.
+        if (doc.isEncrypted) {
+          const unlocked = await unlockPdf?.(buf).catch(() => null);
+          if (!unlocked) {
+            throw new UploadError(422, "This PDF is locked with a password. Please save a copy without the password and upload that.");
+          }
+          doc = await PDFDocument.load(unlocked, opts);
+        }
+        pages = doc.getPageCount();
+      } catch (e) {
+        if (e instanceof UploadError) throw e;
         pages = 0;
       }
       if (!pages) {
@@ -210,13 +237,12 @@ export async function verifyAndCount(kind: Kind, buf: Buffer): Promise<Verified>
     }
     case "docx": {
       if (sniff !== "zip") throw mismatch();
-      const d = await inspectDocx(buf);
-      if (!d.ok) throw mismatch();
-      return d.pages ? { pages: d.pages, estimated: false } : { pages: estimatePages(buf.length), estimated: true };
+      if (!(await isDocx(buf))) throw mismatch();
+      return convertWord(kind, buf, wordToPdf);
     }
     case "doc":
       if (sniff !== "ole") throw mismatch();
-      return { pages: estimatePages(buf.length), estimated: true };
+      return convertWord(kind, buf, wordToPdf);
   }
 }
 
@@ -277,6 +303,8 @@ export type ServiceDeps = {
   rateLimit?: (key: string) => boolean;
   /** Optional gate (maintenance / out of paper). Throw UploadError to refuse. */
   precheck?: () => Promise<void>;
+  unlockPdf?: UnlockPdf;
+  wordToPdf?: WordToPdf;
   maxConcurrentFinalizes?: number;
   finalizeQueueTimeoutMs?: number;
 };
@@ -303,7 +331,7 @@ export function createUploadService(deps: ServiceDeps) {
 
   async function discard(row: UploadRow, reason: string) {
     // Delete the object first; only mark rejected when storage is clean, else cleanup can retry.
-    await deps.storage.remove([objectPath(row.id, row.kind ? (row.kind as Kind) : kindOfExt(row.ext as Ext)), `${row.id}.meta`]).catch(() => {});
+    await deps.storage.remove(allPaths(row.id, (row.kind ?? kindOfExt(row.ext as Ext)) as Kind)).catch(() => {});
     await deps.store.update(row.id, { status: "rejected", rejectReason: reason });
   }
 
@@ -403,12 +431,14 @@ export function createUploadService(deps: ServiceDeps) {
       }
       let v: Verified;
       try {
-        v = await verifyAndCount(kind, buf);
+        v = await verifyAndCount(kind, buf, deps);
       } catch (e) {
-        if (e instanceof UploadError) await discard(row, `invalid:${e.status}`);
+        if (e instanceof UploadError && e.status < 500) await discard(row, `invalid:${e.status}`);
         throw e;
       }
       const meta: FileMeta = { name: row.name, size: buf.length, pages: v.pages, estimated: v.estimated, kind };
+      if (v.landscape !== undefined) meta.landscape = v.landscape;
+      if (v.pdf) await deps.storage.writePdf(row.id, v.pdf);
       await deps.storage.writeMeta(row.id, meta);
       await deps.store.update(row.id, {
         status: "ready",
@@ -446,7 +476,7 @@ export function createUploadService(deps: ServiceDeps) {
     if (row.orderId) throw new UploadError(409, "This document is already part of an order.");
     const kind = (row.kind ?? kindOfExt(row.ext as Ext)) as Kind;
     try {
-      await deps.storage.remove([objectPath(row.id, kind), `${row.id}.meta`]);
+      await deps.storage.remove(allPaths(row.id, kind));
     } catch (e) {
       console.error("[upload] delete failed:", e);
       throw new UploadError(502, "Could not delete the file right now. Please try again.");
