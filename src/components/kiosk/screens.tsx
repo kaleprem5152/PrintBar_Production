@@ -589,55 +589,60 @@ export function CompletedScreen({
 }: Common & { order: KOrder; rating?: Rating | null; onRate?: (stars: number) => void; secondsLeft?: number }) {
   return (
     <Shell printer={printer} online={online} step={3}>
-      <div className="flex h-full flex-col gap-5 px-12 pb-8">
-        <section className="shrink-0 rounded-[36px] bg-[#0f1217] px-11 pb-7 pt-8 text-white shadow-[0_24px_50px_-26px_rgba(15,18,23,0.7)]">
-          <div className="flex items-center gap-8">
-            <div className="flex h-[100px] w-[100px] shrink-0 items-center justify-center rounded-full bg-[#14925f]" style={{ animation: "pop .5s cubic-bezier(.2,1.4,.4,1) both, pulse-ring 1.6s ease-out 2" }}>
-              <Icon name="check" size={58} strokeWidth={2.8} />
-            </div>
-            <div>
-              <h1 className="text-[62px] font-semibold leading-none tracking-tight">Your documents are ready!</h1>
-              <p className="mt-3 text-[28px] leading-tight text-white/75">Please collect your prints from the output tray.</p>
-            </div>
-          </div>
-          <dl className="mt-7 flex gap-14 border-t-2 border-white/15 pt-5">
-            {[
-              ["Document", order.docs.length > 1 ? `${order.docs.length} files` : (order.docs[0]?.name ?? "-")],
-              ["Total pages", String(order.totalPages)],
-              ["Copies", String(order.copies)],
-              ["Order", order.orderId],
-            ].map(([k, v], i) => (
-              <div key={k} className={i === 0 ? "min-w-0 flex-1" : "shrink-0"}>
-                <dt className="text-[22px] text-white/65">{k}</dt>
-                <dd className="mt-0.5 truncate text-[30px] font-semibold leading-tight tabular-nums">{v}</dd>
-              </div>
-            ))}
-          </dl>
-        </section>
-        <RatingCard rating={rating ?? null} onRate={onRate} />
-        <div className="relative shrink-0">
-          <Act id="home" actions={actions} onAction={onAction} look="accent" className="h-[88px] w-full text-[32px]" />
-          {secondsLeft != null && (
-            <p className="pointer-events-none absolute inset-y-0 right-10 flex items-center text-[24px] font-medium tabular-nums text-white">
-              Closes in {secondsLeft}s
-            </p>
-          )}
+      <Centered>
+        <div className="flex h-[92px] w-[92px] shrink-0 items-center justify-center rounded-full bg-[#14925f] text-white" style={{ animation: "pop .5s cubic-bezier(.2,1.4,.4,1) both, pulse-ring 1.6s ease-out 2" }}>
+          <Icon name="check" size={52} strokeWidth={2.8} />
         </div>
-      </div>
+        <h1 className="mt-6 text-[64px] font-semibold leading-none tracking-tight">Your documents are ready!</h1>
+        <p className="mt-4 text-[28px] leading-tight" style={{ color: MUTED }}>
+          Please collect your prints from the output tray.
+        </p>
+        <dl className="mt-7 flex gap-12 text-[26px] leading-tight">
+          {[
+            ["Total pages", String(order.totalPages)],
+            ["Copies", String(order.copies)],
+            ["Order", order.orderId],
+          ].map(([k, v]) => (
+            <div key={k} className="flex gap-3">
+              <dt style={{ color: MUTED }}>{k}</dt>
+              <dd className="font-semibold tabular-nums">{v}</dd>
+            </div>
+          ))}
+        </dl>
+        <StarRating rating={rating ?? null} onRate={onRate} />
+        <Act id="home" actions={actions} onAction={onAction} look="accent" className="mt-10 h-[84px] min-w-[340px] px-12 text-[30px]" />
+        {secondsLeft != null && (
+          <p className="mt-4 text-[22px] leading-tight tabular-nums" style={{ color: MUTED }}>
+            Returning to start in {secondsLeft}s
+          </p>
+        )}
+      </Centered>
     </Shell>
   );
 }
 
 /** Five stars, by touch or with the keys 1 to 5. One tap saves; tapping other stars changes it. */
-function RatingCard({ rating, onRate }: { rating: Rating | null; onRate?: (stars: number) => void }) {
+function StarRating({ rating, onRate }: { rating: Rating | null; onRate?: (stars: number) => void }) {
   const stars = rating?.stars ?? 0;
-  const failed = rating?.status === "failed";
   return (
-    <section className={`flex min-h-0 flex-1 flex-col items-center justify-center text-center ${CARD}`} aria-labelledby="rating-title">
-      <h2 id="rating-title" className="text-[36px] font-semibold leading-tight tracking-tight">
-        How was your print?
+    <section className="mt-12 flex flex-col items-center" aria-labelledby="rating-title">
+      <h2 id="rating-title" className="flex h-[40px] items-center gap-4 text-[30px] font-semibold tracking-tight" role="status">
+        {!rating ? (
+          <>
+            How was your print? <Keycap>1 - 5</Keycap>
+          </>
+        ) : rating.status === "failed" ? (
+          <span className="text-[#c22d25]">Not saved. Please choose your stars again.</span>
+        ) : (
+          <>
+            {RATING_LABELS[stars - 1]}
+            <span className="font-medium" style={{ color: MUTED }}>
+              {rating.status === "saved" ? "Thank you for your rating." : "Saving your rating..."}
+            </span>
+          </>
+        )}
       </h2>
-      <div className="mt-2 flex gap-7" role="group" aria-label="Rate from 1 to 5 stars">
+      <div className="mt-3 flex gap-2" role="group" aria-label="Rate from 1 to 5 stars">
         {RATING_LABELS.map((label, i) => {
           const n = i + 1;
           const on = n <= stars;
@@ -649,27 +654,13 @@ function RatingCard({ rating, onRate }: { rating: Rating | null; onRate?: (stars
               aria-label={`${n} ${n === 1 ? "star" : "stars"}, ${label}`}
               aria-pressed={n === stars}
               onClick={() => onRate?.(n)}
-              className={`flex h-[124px] w-[124px] items-center justify-center rounded-[28px] transition-transform active:scale-90 ${on ? "text-[#f5a312]" : "text-[#b3b8c0]"}`}
+              className={`flex h-[92px] w-[92px] items-center justify-center rounded-full transition-transform active:scale-90 ${on ? "text-[#f5a312]" : "text-[#a4aab3]"}`}
             >
-              <Icon name="star" size={118} strokeWidth={1.1} fill={on ? "currentColor" : "#f4f5f7"} />
+              <Icon name="star" size={78} strokeWidth={1.3} fill={on ? "currentColor" : "none"} />
             </button>
           );
         })}
       </div>
-      <p className="mt-2 flex h-[40px] items-center gap-4 text-[26px]" style={{ color: failed ? "#c22d25" : MUTED }} role="status">
-        {!rating ? (
-          <>
-            Choose 1 to 5 stars <Keycap>1 - 5</Keycap>
-          </>
-        ) : failed ? (
-          "Not saved. Please choose your stars again."
-        ) : (
-          <>
-            <span className="font-semibold text-[#0f1217]">{RATING_LABELS[stars - 1]}</span>
-            {rating.status === "saved" ? "Thank you for your rating." : "Saving your rating..."}
-          </>
-        )}
-      </p>
     </section>
   );
 }

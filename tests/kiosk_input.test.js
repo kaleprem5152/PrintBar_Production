@@ -197,7 +197,7 @@ test("every action of every state is placed on its screen", () => {
     ["SummaryScreen", ['id="continue"', 'id="home"']],
     ["PreparingScreen", ["<ActionRow"]],
     ["PrintingScreen", ['id="home"']],
-    ["CompletedScreen", ['id="home"', "<RatingCard"]],
+    ["CompletedScreen", ['id="home"', "<StarRating"]],
     ["ProblemScreen", ["<ActionRow"]],
     ["LeaveModal", ['id="cancel"', 'id="confirm"']],
   ]) for (const n of needles) assert.ok(part(name).includes(n), `${name} must render ${n}`);
