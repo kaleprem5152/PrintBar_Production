@@ -66,8 +66,9 @@ for pair in "Kyocera:${KQ}:${K_IP}" "Canon:${CQ}:${C_IP}"; do
     fi
     if [[ -n "${ip}" ]]; then
         if tcp_ok "${ip}" 631; then ok "${label} ${ip}:631 reachable"
-        elif tcp_ok "${ip}" 9100; then wn "${label} ${ip}: 631 closed, 9100 open"
-        else wn "${label} ${ip}: not reachable on 631/9100"; fi
+        elif tcp_ok "${ip}" 443; then ok "${label} ${ip}:443 reachable (secure IPP)"
+        elif tcp_ok "${ip}" 9100; then wn "${label} ${ip}: 631 and 443 closed, 9100 open"
+        else wn "${label} ${ip}: not reachable on 631/443/9100"; fi
     fi
 done
 
