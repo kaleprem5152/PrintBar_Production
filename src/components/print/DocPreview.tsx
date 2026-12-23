@@ -106,7 +106,7 @@ export function DocPreview({
   onRemove: () => void;
 }) {
   const box = useRef<HTMLDivElement>(null);
-  const [width, setWidth] = useState(320);
+  const [{ width, height }, setBoxSize] = useState({ width: 320, height: 340 });
   const [pdf, setPdf] = useState<PdfDoc | null>(null);
   const [state, setState] = useState<"loading" | "ready" | "error">("loading");
   const [text, setText] = useState<string>("");
@@ -133,12 +133,16 @@ export function DocPreview({
     ? [current]
     : Array.from({ length: pagesPerSheet }, (_, i) => (printed ? printed[first + i] : first + i + 1)).filter((n) => n && n <= total);
   const sheet = sheetSize(orientation);
-  const sheetPx = Math.max(120, width - 32) * zoom;
+  // A picture is always shown whole at one fixed size: no zoom and nothing to scroll.
+  const isImage = doc.kind === "jpg" || doc.kind === "png";
+  const sheetPx = isImage
+    ? Math.max(0, Math.min(width - 32, ((height - 32) * sheet.width) / sheet.height))
+    : Math.max(120, width - 32) * zoom;
   const sheetStyle = { width: sheetPx, height: (sheetPx * sheet.height) / sheet.width };
 
   useEffect(() => {
     if (!box.current) return;
-    const ro = new ResizeObserver(([e]) => setWidth(Math.floor(e.contentRect.width)));
+    const ro = new ResizeObserver(([e]) => setBoxSize({ width: Math.floor(e.contentRect.width), height: Math.floor(e.contentRect.height) }));
     ro.observe(box.current);
     return () => ro.disconnect();
   }, []);
@@ -209,7 +213,7 @@ export function DocPreview({
       <div className="flex items-start justify-between gap-3 p-4 md:p-5">
         <div className="flex min-w-0 items-center gap-3">
           <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-paper-2">
-            <Icon name={doc.kind === "jpg" || doc.kind === "png" ? "image" : "file"} size={20} />
+            <Icon name={isImage ? "image" : "file"} size={20} />
           </span>
           <div className="min-w-0">
             <p className="truncate text-[15.5px] font-semibold">{doc.name}</p>
@@ -229,8 +233,8 @@ export function DocPreview({
         </button>
       </div>
 
-      <div ref={box} className="relative h-[340px] sm:h-[440px] md:h-[560px] overflow-auto border-y border-line bg-[#e9e5db]">
-        <div className="flex min-h-full min-w-full items-start justify-center p-4" style={{ width: "max-content" }}>
+      <div ref={box} className={`relative h-[340px] sm:h-[440px] md:h-[560px] ${isImage ? "overflow-hidden" : "overflow-auto"} border-y border-line bg-[#e9e5db]`}>
+        <div className={`flex min-h-full min-w-full justify-center p-4 ${isImage ? "items-center" : "items-start"}`} style={{ width: "max-content" }}>
           {state === "loading" && (
             <div className="mt-24 flex flex-col items-center gap-3 text-mute">
               <span className="h-7 w-7 animate-spin-slow rounded-full border-2 border-mute/30 border-t-ink" />
@@ -316,17 +320,19 @@ export function DocPreview({
             <Icon name="chevR" size={18} />
           </button>
         </div>
-        <div className="flex items-center gap-1">
-          <button type="button" aria-label="Zoom out" disabled={zoom <= ZOOMS[0]} onClick={() => stepZoom(-1)} className="flex h-10 w-10 items-center justify-center rounded-full border border-line transition enabled:hover:bg-paper-2 disabled:opacity-35">
-            <Icon name="zoomOut" size={18} />
-          </button>
-          <button type="button" onClick={() => setZoom(1)} className="min-w-[58px] text-center text-[13px] font-medium tabular-nums text-mute" aria-label="Reset zoom">
-            {Math.round(zoom * 100)}%
-          </button>
-          <button type="button" aria-label="Zoom in" disabled={zoom >= ZOOMS[ZOOMS.length - 1]} onClick={() => stepZoom(1)} className="flex h-10 w-10 items-center justify-center rounded-full border border-line transition enabled:hover:bg-paper-2 disabled:opacity-35">
-            <Icon name="zoomIn" size={18} />
-          </button>
-        </div>
+        {!isImage && (
+          <div className="flex items-center gap-1">
+            <button type="button" aria-label="Zoom out" disabled={zoom <= ZOOMS[0]} onClick={() => stepZoom(-1)} className="flex h-10 w-10 items-center justify-center rounded-full border border-line transition enabled:hover:bg-paper-2 disabled:opacity-35">
+              <Icon name="zoomOut" size={18} />
+            </button>
+            <button type="button" onClick={() => setZoom(1)} className="min-w-[58px] text-center text-[13px] font-medium tabular-nums text-mute" aria-label="Reset zoom">
+              {Math.round(zoom * 100)}%
+            </button>
+            <button type="button" aria-label="Zoom in" disabled={zoom >= ZOOMS[ZOOMS.length - 1]} onClick={() => stepZoom(1)} className="flex h-10 w-10 items-center justify-center rounded-full border border-line transition enabled:hover:bg-paper-2 disabled:opacity-35">
+              <Icon name="zoomIn" size={18} />
+            </button>
+          </div>
+        )}
       </div>
     </section>
   );
