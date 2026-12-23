@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { Icon, type IconName } from "@/components/ui/Icon";
+import { SelfieBooth } from "./SelfieBooth";
 import { CLEANUP_WORKER_DEPLOYED, SUPPORT } from "./site-config";
 
 /** Per-page prices in rupees, read by the page from the active price card. */
@@ -95,7 +96,7 @@ const POINTS: { icon: IconName; title: string; text: string }[] = [
       ? "Your file is removed from PrintBar storage after successful printing."
       : "Built to remove your file from PrintBar storage after successful printing.",
   },
-  { icon: "database", title: "No permanent storage", text: "Uploads are temporary. We don't keep document files for future use." },
+  { icon: "database", title: "No permanent storage", text: "Document uploads are temporary. We don't keep document files for future use." },
   { icon: "lock", title: "Secure handling", text: "Jobs are released only with your one-time collection PIN." },
   { icon: "shield", title: "Privacy-first printing", text: "Print at your own pace, without leaving files on a shared computer." },
 ];
@@ -215,6 +216,7 @@ const faqFor = (prices: Prices) => [
   { q: "Which files can I print?", a: "PDF, DOC, DOCX, JPG and PNG, up to 25 MB per file. Kiosks print on A4 paper, single- or double-sided." },
   { q: "What is the collection PIN?", a: "A 4-digit code shown after payment. Enter it on the kiosk to release your job. It is a collection code, not a login, and it expires after 24 hours." },
   { q: "Is my document stored?", a: `Your file is held temporarily so the kiosk can print it. ${DELETE_CLAIM} Files you remove before paying are deleted.` },
+  { q: "How is my selfie used?", a: "Only selfies you choose to upload are kept, separately from your documents. PrintBar may use them in advertisements. To have yours deleted, contact us with the selfie code shown after the upload." },
   { q: "What happens if the printer stops?", a: "The kiosk shows what happened, for example paper out or a jam. Contact us from this page if your job does not complete." },
   { q: "How is the price calculated?", a: `Pages × copies × ₹${rupees(prices.bw)} for black & white or ₹${rupees(prices.color)} for colour. The total is shown before you pay.` },
 ];
@@ -241,6 +243,25 @@ export function Faq({ prices }: { prices: Prices }) {
   );
 }
 
+export function SelfieSection() {
+  return (
+    <section id="selfie" className="mx-auto max-w-3xl px-5 py-20 text-center lg:px-8 lg:py-24">
+      <p className="text-[13px] font-semibold uppercase tracking-[0.14em] text-signal">SnapShot</p>
+      <h2 className="mt-3 text-4xl font-semibold tracking-tight md:text-5xl">
+        Snap a selfie <span className="font-display italic font-normal">with PrintBar.</span>
+      </h2>
+      <p className="mx-auto mt-4 max-w-xl text-[16px] leading-relaxed text-mute">
+        At one of our kiosks? Take a photo with it and share it with us.
+      </p>
+      <div className="mt-8">
+        <SelfieBooth />
+      </div>
+      <p className="mx-auto mt-5 max-w-md text-[14px] leading-relaxed text-ink/75">
+        Please note: we may use the selfies you upload in PrintBar advertisements. Nothing is sent until you agree and press Upload.
+      </p>
+    </section>
+  );
+}
 
 export function ContactSection() {
   const { phone, email, hours } = SUPPORT;

@@ -3,7 +3,7 @@ import { HeroScene } from "@/components/site/HeroScene";
 import { KioskFinder } from "@/components/site/KioskFinder";
 import { SiteHeader } from "@/components/site/SiteHeader";
 import { Icon } from "@/components/ui/Icon";
-import { ContactSection, Faq, HowItWorks, PricingSection, PrivacySection, SiteFooter, type Prices } from "@/components/site/Sections";
+import { ContactSection, Faq, HowItWorks, PricingSection, PrivacySection, SelfieSection, SiteFooter, type Prices } from "@/components/site/Sections";
 import { PRICING } from "@/lib/config";
 import { readChargePricing } from "@/lib/server/active-pricing";
 
@@ -84,6 +84,7 @@ export default async function Home() {
         <PrivacySection />
         <HowItWorks />
         <KioskFinder />
+        <SelfieSection />
         <ContactSection />
         <Faq prices={prices} />
       </main>

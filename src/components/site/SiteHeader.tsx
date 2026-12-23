@@ -8,6 +8,7 @@ const LINKS = [
   { href: "/#how", label: "How It Works" },
   { href: "/#privacy", label: "Privacy" },
   { href: "/#kiosks", label: "Find a Kiosk" },
+  { href: "/#selfie", label: "SnapShot" },
   { href: "/#help", label: "Help" },
   { href: "/#contact", label: "Contact" },
 ];
@@ -33,7 +34,7 @@ export function SiteHeader() {
         <Link href="/" aria-label="PrintBar home" onClick={() => setOpen(false)}>
           <Logo />
         </Link>
-        <nav className="hidden items-center gap-8 text-[14.5px] font-medium text-ink/75 md:flex" aria-label="Main">
+        <nav className="hidden items-center gap-8 text-[14.5px] font-medium text-ink/75 lg:flex" aria-label="Main">
           {LINKS.map((l) => (
             <Link key={l.href} href={l.href} className="transition-colors hover:text-ink">
               {l.label}
@@ -49,7 +50,7 @@ export function SiteHeader() {
           </Link>
           <button
             type="button"
-            className="inline-flex h-10 w-10 items-center justify-center rounded-full border border-line bg-white/60 md:hidden"
+            className="inline-flex h-10 w-10 items-center justify-center rounded-full border border-line bg-white/60 lg:hidden"
             aria-label={open ? "Close menu" : "Open menu"}
             aria-expanded={open}
             onClick={() => setOpen((v) => !v)}
@@ -59,7 +60,7 @@ export function SiteHeader() {
         </div>
       </div>
       {open && (
-        <nav className="border-t border-line/70 bg-paper px-5 pb-5 pt-2 md:hidden" aria-label="Mobile">
+        <nav className="border-t border-line/70 bg-paper px-5 pb-5 pt-2 lg:hidden" aria-label="Mobile">
           {LINKS.map((l) => (
             <Link
               key={l.href}
