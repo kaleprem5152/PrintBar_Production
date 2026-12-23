@@ -60,3 +60,15 @@ const CUSTOMER_ERRORS = ["validation_error", "failed_payment_error", "incomplete
 export function customerPayError(error: { type?: string; message?: string }): string | null {
   return error.type && CUSTOMER_ERRORS.includes(error.type) && error.message ? error.message : null;
 }
+
+/**
+ * After a tap Cashfree covers the page with its own "check your UPI app" frame, and only removes it when IT sees a result.
+ * Our server often knows first, so the sheet takes the frame away itself.
+ */
+export function closeCashfreeOverlay(): void {
+  const frames = document.querySelectorAll('iframe[name^="framemodal-"]');
+  if (frames.length === 0) return;
+  frames.forEach((f) => f.remove());
+  document.body.style.removeProperty("overflow");
+  document.documentElement.style.removeProperty("overflow");
+}

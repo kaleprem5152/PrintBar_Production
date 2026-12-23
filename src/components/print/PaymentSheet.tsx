@@ -18,7 +18,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "@/components/ui/Icon";
-import { customerPayError, loadCashfreeSdk, type CashfreeMode } from "@/lib/cashfree-sdk";
+import { closeCashfreeOverlay, customerPayError, loadCashfreeSdk, type CashfreeMode, type CashfreePayResult } from "@/lib/cashfree-sdk";
 import { rupees } from "@/lib/config";
 import { planPoll } from "@/lib/payment-poll";
 import { PaymentSummary, type PaymentQuote } from "./PaymentSummary";
@@ -52,7 +52,7 @@ const SESSION_REFRESH_MS = 60_000;
 const SESSION_RETRY_MS = 6_000;
 /** The tapped UPI app did not open (not installed), or the customer came back without a result: let them choose again. */
 const APP_OPEN_TIMEOUT_MS = 8_000;
-const APP_RETURN_GRACE_MS = 4_000;
+const APP_RETURN_GRACE_MS = 6_000;
 
 const fmt = (s: number) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 
@@ -115,6 +115,7 @@ export function PaymentSheet({
         setStatus(data);
         if (data.state === "success" && !settledRef.current) {
           settledRef.current = true;
+          closeCashfreeOverlay();
           onPaidRef.current();
         }
         return data;
@@ -177,6 +178,7 @@ export function PaymentSheet({
     window.addEventListener("keydown", onKey);
     return () => {
       clearInterval(id);
+      closeCashfreeOverlay();
       document.body.style.overflow = prev;
       window.removeEventListener("keydown", onKey);
       opener?.focus?.();
@@ -325,7 +327,17 @@ export function PaymentSheet({
     }
   }
 
-  function pay({ sdk, component }: Payable, s: Session) {
+  /** Cashfree rejects with the same { error } it sometimes resolves with, so both come back as a result. */
+  function pay({ sdk, component }: Payable, s: Session): Promise<CashfreePayResult> {
+    const failed = (e: unknown): CashfreePayResult => ({ error: (e as { error?: { type?: string; message?: string } } | null)?.error ?? {} });
+    try {
+      return startPay(sdk, component, s).catch(failed);
+    } catch (e) {
+      return Promise.resolve(failed(e));
+    }
+  }
+
+  function startPay(sdk: Payable["sdk"], component: Payable["component"], s: Session) {
     return sdk.pay({
       paymentMethod: component,
       paymentSessionId: s.sessionId,
@@ -342,18 +354,17 @@ export function PaymentSheet({
     setMessage("");
     setAppLabel(label);
     setBusy("app");
-    try {
-      const started = pay(payable, s);
-      markAttempted();
-      const result = await started;
-      if (attempt !== appAttemptRef.current) return; // the customer has moved on; polling decides
-      if (result?.error) setMessage(customerPayError(result.error) ?? `${label} could not be opened. Choose another way to pay.`);
-      setBusy("checking");
-      await verifyOnce();
-    } catch {
-      if (attempt !== appAttemptRef.current) return;
-      setMessage(`${label} could not be opened. Choose another way to pay.`);
+    const started = pay(payable, s);
+    markAttempted();
+    const result = await started;
+    if (attempt !== appAttemptRef.current) return; // the customer has moved on; polling decides
+    if (result?.error) {
+      const told = customerPayError(result.error);
+      setAttempted(false); // hides "do not pay again"; the frequent checks go on in case it was paid after all
+      setMessage(told ? `${told.replace(/[.\s]+$/, "")}. If money was deducted, do not pay again.` : `${label} could not be opened. Choose another way to pay.`);
     }
+    setBusy("checking");
+    await verifyOnce();
     if (attempt === appAttemptRef.current) setBusy(null);
   }
 
@@ -362,6 +373,7 @@ export function PaymentSheet({
     if (busy !== "app") return;
     const release = (note: string) => {
       appAttemptRef.current += 1;
+      closeCashfreeOverlay();
       setBusy(null);
       setMessage(note);
     };
@@ -386,12 +398,8 @@ export function PaymentSheet({
     setQrState("shown");
     qrAtRef.current = Date.now();
     kickRef.current();
-    try {
-      const result = await pay(payable, s);
-      if (result?.error && !customerPayError(result.error)) setUpiDown(true);
-    } catch {
-      setUpiDown(true);
-    }
+    const result = await pay(payable, s);
+    if (result?.error && !customerPayError(result.error)) setUpiDown(true);
     qrAtRef.current = null;
     setQrState("ended");
     await verifyOnce();
@@ -527,7 +535,7 @@ export function PaymentSheet({
                 {message}
               </p>
             )}
-            {busy && (
+            {busy && !terminal && (
               <div className="flex items-center gap-3 rounded-xl border border-line bg-white px-3.5 py-3 text-[13.5px] text-ink">
                 <span className="h-5 w-5 animate-spin-slow rounded-full border-2 border-ink/15 border-t-signal" aria-hidden="true" />
                 {busyText[busy]}

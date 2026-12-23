@@ -22,7 +22,7 @@ const NAMED_APPS: App[] = [
 const ANDROID_APPS: App[] = [...NAMED_APPS, { key: "default", label: "Other apps" }];
 
 /** Nothing ready by then (blocked script, unsupported in-app browser): the sheet offers Cashfree's window instead. */
-const LOAD_TIMEOUT_MS = 8_000;
+const LOAD_TIMEOUT_MS = 14_000;
 
 const unmount = (c: CashfreeComponent) => {
   try {
@@ -100,7 +100,7 @@ export function UpiApps({
             className="flex h-[88px] w-full flex-col items-center justify-center gap-2 rounded-2xl border border-line bg-white text-ink transition active:scale-[0.97] disabled:opacity-45"
           >
             {/* Cashfree draws the app's logo here. Taps go to our button, so one tap is always one attempt. */}
-            <span id={`upi-app-${a.key}`} aria-hidden="true" className="pointer-events-none flex h-9 w-full items-center justify-center overflow-hidden" />
+            <span id={`upi-app-${a.key}`} aria-hidden="true" className="pointer-events-none block h-7 w-7 overflow-hidden" />
             <span className="text-[13px] font-semibold leading-none">{a.label}</span>
           </button>
         </li>
