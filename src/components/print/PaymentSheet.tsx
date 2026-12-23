@@ -36,6 +36,14 @@ type PayStatus = {
   gatewayEnv: CashfreeMode | null;
 };
 
+/** `payment` comes with the new order, so the sheet opens complete instead of waiting for its first status request. */
+export type PayableOrder = {
+  orderId: string;
+  token: string;
+  amount: number;
+  payment?: { quote: PaymentQuote; gatewayEnv: CashfreeMode | null };
+};
+
 type Session = {
   sessionId: string;
   env: CashfreeMode;
@@ -61,7 +69,7 @@ export function PaymentSheet({
   onClose,
   onPaid,
 }: {
-  order: { orderId: string; token: string; amount: number };
+  order: PayableOrder;
   onClose: () => void;
   onPaid: () => void;
 }) {
@@ -425,7 +433,7 @@ export function PaymentSheet({
   const gwPending = status?.gatewayPaymentStatus === "PENDING";
   const checking = state === "pending" && attempted && busy === null;
   const canPay = state === "pending" || state === "failed";
-  const mode = status?.gatewayEnv ?? null;
+  const mode = (status ?? order.payment)?.gatewayEnv ?? null;
   const ownUpi = canPay && mode !== null && !upiDown;
   const closeDisabled = busy === "checkout";
 
@@ -488,7 +496,7 @@ export function PaymentSheet({
             </section>
           )}
 
-          <PaymentSummary orderId={order.orderId} amount={amount} quote={status?.quote ?? null} />
+          <PaymentSummary orderId={order.orderId} amount={amount} quote={(status ?? order.payment)?.quote ?? null} />
 
           {/* Live status region: every state below is real server state. */}
           <div aria-live="polite" className="space-y-3">
@@ -545,11 +553,12 @@ export function PaymentSheet({
 
           {canPay && (
             <div className="space-y-3 empty:hidden">
-              {remaining !== null && state === "pending" && (
-                <p className="flex items-center gap-2 text-[13px] text-ink/80">
+              {/* Holds its place until the time is known, so the sheet does not jump. */}
+              {state === "pending" && (remaining !== null || mode !== null) && (
+                <p className={`flex items-center gap-2 text-[13px] text-ink/80 ${remaining === null ? "invisible" : ""}`}>
                   <Icon name="clock" size={16} className="text-mute" />
                   <span>Session valid for</span>
-                  <span role="timer" className="font-semibold tabular-nums">{fmt(remaining)}</span>
+                  <span role="timer" className="font-semibold tabular-nums">{fmt(remaining ?? 0)}</span>
                 </p>
               )}
 

@@ -14,7 +14,8 @@
  */
 import "server-only";
 import { findByOrderId, toPublic } from "@/lib/server/orders";
-import { cashfreeEnv, findCashfreeOrder, isCashfreeConfigured, isUpiDirectEnabled } from "@/lib/server/cashfree";
+import { findCashfreeOrder, isCashfreeConfigured, isUpiDirectEnabled } from "@/lib/server/cashfree";
+import { paymentView } from "@/lib/server/payment-view";
 import { confirmAndSettleOrder } from "@/lib/server/reconciliation";
 import { isProduction, orderTokenMatches } from "@/lib/server/security";
 import { derivePaymentUiState, expectedPaise, extractOrderToken, type GatewayOrderSnapshot } from "@/lib/server/payments-core";
@@ -77,7 +78,6 @@ export async function GET(req: Request) {
   }
 
   const pub = toPublic(order, false);
-  const colourPages = pub.colorMode === "color" ? pub.totalPages : 0;
   const state = derivePaymentUiState(order.status, gateway?.orderStatus);
 
   return Response.json(
@@ -88,25 +88,11 @@ export async function GET(req: Request) {
       currency: "INR",
       amount: pub.amount,
       amountPaise: expectedPaise(order),
-      quote: {
-        documents: pub.docs.map((d) => ({ name: d.name, pages: d.pages, selected: d.selected, range: d.range })),
-        copies: pub.copies,
-        paperSize: pub.paperSize,
-        sides: pub.sides,
-        pagesPerSheet: pub.pagesPerSheet,
-        physicalSheets: pub.physicalSheets,
-        totalPages: pub.totalPages,
-        // One colour mode per order: the other bucket is genuinely 0, not invented.
-        colorMode: pub.colorMode,
-        bwPages: pub.totalPages - colourPages,
-        colourPages,
-      },
+      ...paymentView(pub),
       session: gateway ? { status: gateway.orderStatus ?? "", expiresAt: gateway.expiresAt ?? null } : null,
       gatewayPaymentStatus,
       gatewayUnreachable,
       throttled,
-      // Which Cashfree mode the browser SDK must use, so the sheet can load its UPI buttons before the session exists.
-      gatewayEnv: isCashfreeConfigured() ? cashfreeEnv() : null,
       // Whether /api/payments/upi-session (Order Pay, needs S2S approval) is on. The sheet does not use it.
       upiDirect: isUpiDirectEnabled() && isCashfreeConfigured(),
     },

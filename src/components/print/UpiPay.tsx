@@ -97,10 +97,10 @@ export function UpiApps({
             type="button"
             disabled={disabled || state[a.key] !== "ready"}
             onClick={() => onPay(payables.current[a.key], a.label)}
-            className="flex h-[88px] w-full flex-col items-center justify-center gap-2 rounded-2xl border border-line bg-white text-ink transition active:scale-[0.97] disabled:opacity-45"
+            className="flex h-[88px] w-full flex-col items-center justify-center gap-2 rounded-2xl border border-line bg-white text-ink transition active:scale-[0.97] disabled:opacity-60"
           >
             {/* Cashfree draws the app's logo here. Taps go to our button, so one tap is always one attempt. */}
-            <span id={`upi-app-${a.key}`} aria-hidden="true" className="pointer-events-none block h-7 w-7 overflow-hidden" />
+            <span id={`upi-app-${a.key}`} aria-hidden="true" className={`pointer-events-none block h-7 w-7 overflow-hidden rounded-lg ${state[a.key] ? "" : "animate-pulse bg-ink/10"}`} />
             <span className="text-[13px] font-semibold leading-none">{a.label}</span>
           </button>
         </li>
