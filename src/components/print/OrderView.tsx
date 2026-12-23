@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { Icon, Logo } from "@/components/ui/Icon";
 import type { PublicOrder } from "@/lib/server/orders";
 import { usePrintProgress } from "@/lib/use-print-progress";
+import { STAFF_CONTACT } from "@/lib/staff-contact";
 import { JobTicket } from "./JobTicket";
 
 type O = Omit<PublicOrder, "paidAt" | "expiresAt" | "completedAt"> & { paidAt: string | null; expiresAt: string | null; completedAt: string | null };
@@ -152,14 +153,21 @@ export function OrderView({ orderId, token, isNew, embed }: { orderId: string; t
             {o.status === "failed" && (
               <Notice title={FAIL_TEXT[o.failureReason ?? "error"] ?? FAIL_TEXT.error}>
                 Your job is saved and will resume from page {o.pagesPrinted + 1} when the kiosk is ready.
+                <StaffContact />
               </Notice>
             )}
             {o.status === "requires_manual_review" && (
               <Notice title="Staff are checking your print">
                 The kiosk couldn&apos;t confirm that it finished. Please don&apos;t print it again. Your payment is safe, and this page updates by itself.
+                <StaffContact />
               </Notice>
             )}
-            {expired && <Notice title="Need these prints?">Collection PINs are valid for 24 hours. Please contact PrintBar support for help with this order.</Notice>}
+            {expired && (
+              <Notice title="Need these prints?">
+                Collection PINs are valid for 24 hours. Please contact PrintBar support for help with this order.
+                <StaffContact />
+              </Notice>
+            )}
 
             {o.refundStatus && o.refundStatus !== "NOT_REQUIRED" && (
               <Notice
@@ -346,13 +354,28 @@ function Steps({ o, status, percent }: { o: O; status: string; percent: number }
   );
 }
 
+/** Call or email staff, inside a notice about a problem. */
+function StaffContact() {
+  const link = "flex min-h-11 items-center gap-2.5 break-all font-semibold text-ink underline-offset-4 hover:underline";
+  return (
+    <div className="mt-3 border-t border-line pt-1.5">
+      <a href={`tel:+91${STAFF_CONTACT.phone}`} className={link}>
+        <Icon name="phone" size={18} className="shrink-0" /> {STAFF_CONTACT.phone}
+      </a>
+      <a href={`mailto:${STAFF_CONTACT.email}`} className={link}>
+        <Icon name="mail" size={18} className="shrink-0" /> {STAFF_CONTACT.email}
+      </a>
+    </div>
+  );
+}
+
 function Notice({ title, done, children }: { title: string; done?: boolean; children: React.ReactNode }) {
   return (
     <section className="flex gap-3.5 rounded-[22px] border border-line bg-white p-5" role="status">
       <Icon name={done ? "check" : "alert"} size={22} strokeWidth={2} className={`mt-0.5 shrink-0 ${done ? "text-ok" : "text-warn"}`} />
       <div>
         <h2 className="text-[16px] font-semibold">{title}</h2>
-        <p className="mt-1 text-[14.5px] leading-relaxed text-ink/75">{children}</p>
+        <div className="mt-1 text-[14.5px] leading-relaxed text-ink/75">{children}</div>
       </div>
     </section>
   );

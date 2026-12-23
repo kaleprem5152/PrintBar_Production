@@ -854,6 +854,23 @@ export const uploads = pgTable(
   ]
 );
 
+/* ════════════════════════════════════════════════════════════════════════════
+   Star ratings given on the kiosk's completion screen. One per order; a second tap replaces the first.
+   Kept out of `orders` so that a database without this table can still take, print and finish orders.
+   drizzle/0004_order_ratings.sql also adds CHECK (stars BETWEEN 1 AND 5).
+   ════════════════════════════════════════════════════════════════════════════ */
+export const orderRatings = pgTable(
+  "order_ratings",
+  {
+    orderId:   text("order_id").primaryKey().references(() => orders.orderId),
+    deviceId:  text("device_id").notNull(),
+    stars:     integer("stars").notNull(),
+    createdAt: created(),
+    updatedAt: tstz("updated_at").defaultNow().notNull(),
+  },
+  (t) => [index("order_ratings_created_idx").on(t.createdAt)],
+);
+
 /* Type helpers */
 export type UploadRecord           = typeof uploads.$inferSelect;
 export type OrderRow               = typeof orders.$inferSelect;

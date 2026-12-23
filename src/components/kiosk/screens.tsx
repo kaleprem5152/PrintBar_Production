@@ -4,10 +4,12 @@ import { useEffect, useState } from "react";
 import QRCode from "qrcode";
 import { Icon, type IconName } from "@/components/ui/Icon";
 import { rupees } from "@/lib/config";
+import { RATING_LABELS } from "@/lib/rating";
+import { STAFF_CONTACT } from "@/lib/staff-contact";
 import { formatPaise, type PriceCard } from "./api";
 import { MachineSVG } from "./Machine";
 import type { ActionId, ActionSpec } from "./state";
-import type { ErrorKind, KOrder, PrinterState } from "./types";
+import type { ErrorKind, KOrder, PrinterState, Rating } from "./types";
 
 /*
  * Kiosk screens: a 1280x800 landscape terminal, used by touch, mouse, keyboard or keypad.
@@ -575,39 +577,98 @@ function OfflineNote() {
 
 /* ---------- 09 Completed ---------- */
 
-export function CompletedScreen({ order, secondsLeft, printer, online, actions, onAction }: Common & { order: KOrder; secondsLeft?: number }) {
+export function CompletedScreen({
+  order,
+  rating,
+  onRate,
+  secondsLeft,
+  printer,
+  online,
+  actions,
+  onAction,
+}: Common & { order: KOrder; rating?: Rating | null; onRate?: (stars: number) => void; secondsLeft?: number }) {
   return (
     <Shell printer={printer} online={online} step={3}>
-      <Centered>
-        <div className="flex h-[116px] w-[116px] shrink-0 items-center justify-center rounded-full bg-[#14925f] text-white" style={{ animation: "pop .5s cubic-bezier(.2,1.4,.4,1) both, pulse-ring 1.6s ease-out 2" }}>
-          <Icon name="check" size={66} strokeWidth={2.8} />
+      <div className="grid h-full grid-cols-[1fr_540px] gap-14 pb-10 pl-12 pr-10">
+        <div className="flex min-w-0 flex-col justify-center">
+          <div className="flex h-[108px] w-[108px] shrink-0 items-center justify-center rounded-full bg-[#14925f] text-white" style={{ animation: "pop .5s cubic-bezier(.2,1.4,.4,1) both, pulse-ring 1.6s ease-out 2" }}>
+            <Icon name="check" size={62} strokeWidth={2.8} />
+          </div>
+          <h1 className="mt-8 text-[74px] font-semibold leading-none tracking-tight">Your documents are ready!</h1>
+          <p className="mt-6 text-[32px] leading-snug" style={{ color: MUTED }}>
+            Please collect your prints from the output tray.
+          </p>
+          <dl className="mt-10 flex gap-12 border-t-2 border-[#d4d7dc] pt-7">
+            {[
+              ["Total pages", String(order.totalPages)],
+              ["Copies", String(order.copies)],
+              ["Order", order.orderId],
+            ].map(([k, v]) => (
+              <div key={k}>
+                <dt className="text-[22px]" style={{ color: MUTED }}>
+                  {k}
+                </dt>
+                <dd className="mt-1 whitespace-nowrap text-[34px] font-semibold leading-tight tabular-nums">{v}</dd>
+              </div>
+            ))}
+          </dl>
         </div>
-        <h1 className="mt-7 text-[80px] font-semibold leading-none tracking-tight">Your documents are ready!</h1>
-        <p className="mt-5 text-[32px]" style={{ color: MUTED }}>
-          Please collect your prints from the output tray.
-        </p>
-        <dl className={`mt-9 flex divide-x divide-[#e4e7eb] py-6 text-left ${CARD}`}>
-          {[
-            ["Total pages", String(order.totalPages)],
-            ["Copies", String(order.copies)],
-            ["Order", order.orderId],
-          ].map(([k, v]) => (
-            <div key={k} className="min-w-[190px] px-10">
-              <dt className="text-[22px]" style={{ color: MUTED }}>
-                {k}
-              </dt>
-              <dd className="mt-1 text-[34px] font-semibold leading-tight tabular-nums">{v}</dd>
-            </div>
-          ))}
-        </dl>
-        <ActionRow actions={actions} onAction={onAction} className="mt-9" />
-        {secondsLeft != null && (
-          <p className="mt-5 text-[22px] tabular-nums" style={{ color: MUTED }}>
-            Returning to start in {secondsLeft}s
+        <div className="flex min-h-0 flex-col gap-5">
+          <RatingCard rating={rating ?? null} onRate={onRate} />
+          <Act id="home" actions={actions} onAction={onAction} look="ink" className="h-[100px] w-full text-[32px]" />
+          {secondsLeft != null && (
+            <p className="text-center text-[22px] tabular-nums" style={{ color: MUTED }}>
+              Returning to start in {secondsLeft}s
+            </p>
+          )}
+        </div>
+      </div>
+    </Shell>
+  );
+}
+
+/** Five stars, by touch or with the keys 1 to 5. One tap saves; tapping other stars changes it. */
+function RatingCard({ rating, onRate }: { rating: Rating | null; onRate?: (stars: number) => void }) {
+  const stars = rating?.stars ?? 0;
+  return (
+    <section className={`flex min-h-0 flex-1 flex-col items-center justify-center px-8 text-center ${CARD}`} aria-labelledby="rating-title">
+      <h2 id="rating-title" className="text-[42px] font-semibold leading-tight tracking-tight">
+        How was your print?
+      </h2>
+      <div className="mt-8 flex" role="group" aria-label="Rate from 1 to 5 stars">
+        {RATING_LABELS.map((label, i) => {
+          const n = i + 1;
+          const on = n <= stars;
+          return (
+            <button
+              key={label}
+              type="button"
+              data-kiosk-action={`star-${n}`}
+              aria-label={`${n} ${n === 1 ? "star" : "stars"}, ${label}`}
+              aria-pressed={n === stars}
+              onClick={() => onRate?.(n)}
+              className={`flex h-[92px] w-[92px] items-center justify-center rounded-[22px] transition-transform active:scale-90 ${on ? "text-[#f2542d]" : "text-[#9aa0a9]"}`}
+            >
+              <Icon name="star" size={72} strokeWidth={1.5} fill={on ? "currentColor" : "none"} />
+            </button>
+          );
+        })}
+      </div>
+      <div className="mt-7 flex h-[88px] flex-col items-center justify-start" role="status">
+        {rating ? (
+          <>
+            <p className="text-[32px] font-semibold leading-tight">{RATING_LABELS[stars - 1]}</p>
+            <p className={`mt-2 text-[24px] ${rating.status === "failed" ? "font-semibold text-[#c22d25]" : ""}`} style={rating.status === "failed" ? undefined : { color: MUTED }}>
+              {rating.status === "saved" ? "Thank you for your rating." : rating.status === "saving" ? "Saving your rating..." : "Not saved. Please choose your stars again."}
+            </p>
+          </>
+        ) : (
+          <p className="flex items-center gap-4 text-[26px]" style={{ color: MUTED }}>
+            Choose 1 to 5 stars <Keycap>1 - 5</Keycap>
           </p>
         )}
-      </Centered>
-    </Shell>
+      </div>
+    </section>
   );
 }
 
@@ -648,11 +709,11 @@ export function ProblemScreen({
   return (
     <Shell printer={printer ?? e.printer ?? "ready"} online={kind === "network" ? false : online}>
       <Centered>
-        <div className="flex h-[136px] w-[136px] shrink-0 items-center justify-center rounded-full" style={{ background: e.soft, color: e.tone }}>
-          {kind === "network" || busy ? <Spinner small /> : <Icon name={e.icon} size={70} strokeWidth={2.2} />}
+        <div className="flex h-[112px] w-[112px] shrink-0 items-center justify-center rounded-full" style={{ background: e.soft, color: e.tone }}>
+          {kind === "network" || busy ? <Spinner small /> : <Icon name={e.icon} size={58} strokeWidth={2.2} />}
         </div>
-        <h1 className="mt-8 text-[76px] font-semibold leading-none tracking-tight">{e.title}</h1>
-        <p className="mt-6 max-w-[900px] text-[30px] leading-snug" style={{ color: MUTED }}>
+        <h1 className="mt-7 text-[72px] font-semibold leading-none tracking-tight">{e.title}</h1>
+        <p className="mt-5 max-w-[1040px] text-balance text-[30px] leading-snug" style={{ color: MUTED }}>
           {message ?? e.msg}
         </p>
         {order && kind === "needs_staff" && <Pill>Order {order.orderId}</Pill>}
@@ -661,12 +722,27 @@ export function ProblemScreen({
             Job {order.orderId} saved, {order.pagesPrinted} of {order.totalPages} pages printed
           </Pill>
         )}
-        <ActionRow actions={actions} onAction={onAction} />
-        <p className="mt-7 text-[22px]" style={{ color: MUTED }}>
-          Need help? Please ask a member of staff.
-        </p>
+        <ActionRow actions={actions} onAction={onAction} className="mt-8" />
+        <StaffContact />
       </Centered>
     </Shell>
+  );
+}
+
+/** How to reach staff, under every problem. */
+function StaffContact() {
+  return (
+    <div className={`mt-9 flex items-center divide-x-2 divide-[#e4e7eb] py-5 text-[28px] ${CARD}`}>
+      <p className="px-8 text-[26px] font-medium" style={{ color: MUTED }}>
+        Need help? Contact staff
+      </p>
+      <p className="flex items-center gap-3 px-8 font-semibold tabular-nums">
+        <Icon name="phone" size={30} strokeWidth={2} /> {STAFF_CONTACT.phone}
+      </p>
+      <p className="flex items-center gap-3 px-8 font-semibold">
+        <Icon name="mail" size={30} strokeWidth={2} /> {STAFF_CONTACT.email}
+      </p>
+    </div>
   );
 }
 

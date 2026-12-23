@@ -20,6 +20,9 @@ export type KOrder = {
   failureReason: string | null;
 };
 
+/** The customer's stars for the finished order, and whether the server has them yet. */
+export type Rating = { orderId: string; stars: number; status: "saving" | "saved" | "failed" };
+
 export type ErrorKind =
   | "invalid_pin"
   | "expired_pin"

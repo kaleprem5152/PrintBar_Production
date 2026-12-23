@@ -10,25 +10,9 @@
 import { findByOrderId, toPublic, getKioskState, updateOrderStatus } from "@/lib/server/orders";
 import { isProduction } from "@/lib/server/security";
 import { requireKioskSession } from "@/lib/server/kiosk-identity";
+import { IN_PIPELINE, ownedByDevice } from "@/lib/server/kiosk-order-access";
 
 export const dynamic = "force-dynamic";
-
-const IN_PIPELINE = new Set([
-  "pin_accepted",
-  "queued",
-  "claimed",
-  "processing",
-  "printing",
-  "fallback_pending",
-  "fallback_printing",
-  "completed",
-]);
-
-/** A kiosk may only see orders its own device accepted (null = accepted before per-device binding). */
-function ownedByDevice(o: { deviceId: string | null; status: string; isDemo?: boolean | null }, deviceId: string): boolean {
-  if (o.isDemo && !isProduction()) return true;
-  return o.deviceId === deviceId || (o.deviceId == null && IN_PIPELINE.has(o.status));
-}
 
 export async function GET(_req: Request, ctx: { params: Promise<{ orderId: string }> }) {
   const gate = await requireKioskSession();
