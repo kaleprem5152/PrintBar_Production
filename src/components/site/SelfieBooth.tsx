@@ -43,7 +43,7 @@ function FrameOverlay() {
 }
 
 /** Draws the picture into the frame as a JPEG. This also removes hidden details such as the location a phone stores in its photos. */
-async function framedJpeg(source: CanvasImageSource, width: number, height: number, mirror = false): Promise<Photo> {
+async function framedJpeg(source: CanvasImageSource, width: number, height: number): Promise<Photo> {
   const { crop, scale } = frameFit(width, height);
   const canvas = document.createElement("canvas");
   canvas.width = Math.round(FRAME.width * scale);
@@ -65,11 +65,6 @@ async function framedJpeg(source: CanvasImageSource, width: number, height: numb
   ctx.closePath();
   ctx.clip();
   ctx.imageSmoothingQuality = "high";
-  if (mirror) {
-    // Flips the photo only; the frame's lettering is drawn after ctx.restore().
-    ctx.translate(2 * x + w, 0);
-    ctx.scale(-1, 1);
-  }
   ctx.drawImage(source, crop.x, crop.y, crop.width, crop.height, x, y, w, h);
   ctx.restore();
   ctx.fillStyle = "#fff";
@@ -165,8 +160,8 @@ export function SelfieBooth() {
 
   const capture = () => {
     const v = video.current;
-    // The live view is mirrored like any selfie camera, and the photo is saved the same way, so nothing swaps sides.
-    if (v) void review(() => framedJpeg(v, v.videoWidth, v.videoHeight, true));
+    // Only the live view is mirrored, like any selfie camera. The photo is the true view, so writing in it reads correctly.
+    if (v) void review(() => framedJpeg(v, v.videoWidth, v.videoHeight));
   };
 
   const choose = (picked: File) =>
