@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { redirect } from "next/navigation";
 import { getKioskSession } from "@/lib/server/kiosk-identity";
+import { BreakPreview } from "@/components/kiosk/BreakScreen";
 import { Scaled } from "@/components/kiosk/FitStage";
 import {
   CompletedScreen,
@@ -92,6 +93,9 @@ export default async function Gallery() {
           </Card>
           <Card n="08" title="Printing progress">
             <PrintingScreen order={ORDER} actions={acts({ screen: "printing", order: ORDER })} />
+          </Card>
+          <Card n="08b" title="A break while printing">
+            <BreakPreview order={{ ...ORDER, status: "printing" }} actions={acts({ screen: "printing", order: ORDER, onBreak: true })} />
           </Card>
           <Card n="09" title="Completed">
             <CompletedScreen order={{ ...ORDER, pagesPrinted: 30, progress: 100, pagesRemaining: 0 }} secondsLeft={25} actions={acts({ screen: "completed", order: ORDER })} />

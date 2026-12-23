@@ -22,7 +22,7 @@ const INK = "#0f1217";
 const MUTED = "#5b616b";
 const CARD = "rounded-[36px] border border-[#e4e7eb] bg-white shadow-[0_20px_50px_-24px_rgba(15,18,23,0.22)]";
 
-type Common = {
+export type Common = {
   printer?: PrinterState;
   online?: boolean;
   /** Buttons for the current state, from `actionsFor`. */
@@ -124,7 +124,7 @@ export function Shell({
 /* ---------- Actions ---------- */
 
 /** Key name inside a button. kiosk.css hides it while the customer is using touch. */
-function Keycap({ children }: { children: React.ReactNode }) {
+export function Keycap({ children }: { children: React.ReactNode }) {
   return <span className="kiosk-keycap inline-flex items-center rounded-lg border-2 border-current px-2.5 py-1 text-[22px] font-medium leading-none opacity-60">{children}</span>;
 }
 
@@ -137,7 +137,7 @@ const LOOKS: Record<Look, string> = {
 };
 
 /** One action from `actionsFor`, drawn where the screen's layout wants it. Renders nothing if the state has no such action. */
-function Act({
+export function Act({
   id,
   actions = [],
   onAction,
@@ -159,13 +159,13 @@ function Act({
     >
       {lead && <Icon name={lead} size={28} strokeWidth={2.4} />}
       {a.label}
-      {icon && <Icon name={icon} size={32} strokeWidth={2.4} />}
+      {icon && <Icon name={icon} size={32} strokeWidth={2.4} className="shrink-0" />}
       {a.hint && !a.disabled && <Keycap>{a.hint}</Keycap>}
     </button>
   );
 }
 
-function BackPill(p: Pick<Common, "actions" | "onAction">) {
+export function BackPill(p: Pick<Common, "actions" | "onAction">) {
   return <Act {...p} id="back" look="ghost" lead="chevL" className="h-[68px] w-fit px-7 text-[26px]" />;
 }
 
@@ -176,7 +176,7 @@ function ActionRow({ actions = [], onAction, className = "mt-10" }: Pick<Common,
   return (
     <div className={`flex justify-center gap-5 ${className}`}>
       {order.map((a) => (
-        <Act key={a.id} id={a.id} actions={actions} onAction={onAction} look={a.variant === "primary" ? "ink" : "ghost"} icon={a.id === "retry" ? "refresh" : undefined} className="h-[100px] min-w-[280px] px-10 text-[32px]" />
+        <Act key={a.id} id={a.id} actions={actions} onAction={onAction} look={a.id === "break" ? "accent" : a.variant === "primary" ? "ink" : "ghost"} icon={a.id === "retry" ? "refresh" : a.id === "break" ? "arrow" : undefined} className="h-[100px] min-w-[280px] px-10 text-[32px]" />
       ))}
     </div>
   );
@@ -558,8 +558,9 @@ export function PrintingScreen({ order, printer = "ready", online = true, action
         </div>
         <div className="flex min-h-0 flex-col gap-5">
           <div className={`flex min-h-0 flex-1 items-center justify-center ${CARD}`}>
-            <MachineSVG progress={bar / 100} printing state={printer} height={520} />
+            <MachineSVG progress={bar / 100} printing state={printer} height={400} />
           </div>
+          <Act id="break" actions={actions} onAction={onAction} look="accent" icon="arrow" className="h-[124px] w-full whitespace-normal! px-8 text-left text-[32px] leading-tight" />
           <Act id="home" actions={actions} onAction={onAction} look="ghost" className="h-[84px] w-full text-[28px]" />
         </div>
       </div>

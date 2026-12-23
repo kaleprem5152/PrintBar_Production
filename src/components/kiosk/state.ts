@@ -50,6 +50,8 @@ export const PIN_LENGTH = 4;
 export const IDLE_ELIGIBLE_SCREENS: readonly Screen[] = ["scan", "pin", "summary", "failed", "printer_unavailable", "not_found", "manual_assistance"];
 
 const JOB_SCREENS: readonly Screen[] = ["summary", "print_confirm", "preparing", "printing"];
+/** The break may stay open on these. "completed" is included so it can say goodbye before the ready screen shows. */
+const BREAK_SCREENS: readonly Screen[] = ["preparing", "printing", "completed"];
 const CUSTOMER_SCREENS: readonly Screen[] = ["welcome", "scan", "pin", "summary", "failed", "printer_unavailable", "not_found", "manual_assistance"];
 
 export type OrderClass = "preparing" | "printing" | "completed" | "failed" | "staff" | "unknown";
@@ -151,6 +153,8 @@ export interface KioskState {
   printer: PrinterState;
   modal: null | "leave";
   idleWarning: boolean;
+  /** The customer opened the "catch the pages" break (BreakScreen) while the job prints. */
+  onBreak: boolean;
   /** Where to return after a network/printer interruption. */
   resume: Screen | null;
 }
@@ -158,7 +162,7 @@ export interface KioskState {
 export function initialState(): KioskState {
   return {
     screen: "welcome", gen: 0, seq: 0, pending: null, pin: "", verifyPin: "", pinNotice: null, attempts: 0,
-    order: null, reason: null, message: null, online: true, printer: "ready", modal: null, idleWarning: false, resume: null,
+    order: null, reason: null, message: null, online: true, printer: "ready", modal: null, idleWarning: false, onBreak: false, resume: null,
   };
 }
 
@@ -170,6 +174,8 @@ export type KioskEvent =
   | { type: "GO_HOME" }
   | { type: "CONFIRM_MODAL" }
   | { type: "DISMISS_MODAL" }
+  | { type: "OPEN_BREAK" }
+  | { type: "CLOSE_BREAK" }
   | { type: "RETRY" }
   | { type: "RESET" }
   | { type: "INPUT_DIGIT"; digit: string }
@@ -197,6 +203,7 @@ function fresh(s: KioskState): KioskState {
 function go(s: KioskState, screen: Screen, patch: Partial<KioskState> = {}): KioskState {
   const next: KioskState = { ...s, ...patch, screen, modal: null, idleWarning: false };
   if (screen !== "pin") next.pin = "";
+  if (!BREAK_SCREENS.includes(screen)) next.onBreak = false;
   return next;
 }
 
@@ -291,6 +298,12 @@ export function reduce(s: KioskState, e: KioskEvent): KioskState {
 
     case "CONFIRM_MODAL":
       return s.modal ? fresh(s) : s;
+
+    case "OPEN_BREAK":
+      return (s.screen === "preparing" || s.screen === "printing") && !s.modal && !s.onBreak ? { ...s, onBreak: true } : s;
+
+    case "CLOSE_BREAK":
+      return s.onBreak ? { ...s, onBreak: false } : s;
 
     case "RESET":
       return fresh(s);
@@ -425,7 +438,7 @@ export function reduce(s: KioskState, e: KioskEvent): KioskState {
 
 /* ---------- Actions ---------- */
 
-export type ActionId = "back" | "continue" | "confirm" | "cancel" | "home" | "retry" | "scan";
+export type ActionId = "back" | "continue" | "confirm" | "cancel" | "home" | "retry" | "scan" | "break";
 export type ActionSpec = {
   id: ActionId;
   label: string;
@@ -444,6 +457,8 @@ export function actionsFor(s: KioskState): ActionSpec[] {
       { id: "confirm", label: "Leave this screen", disabled: false, variant: "secondary", event: { type: "CONFIRM_MODAL" } },
     ];
   }
+  // Only the way back: in particular Enter must not end the session if the job finishes during the break.
+  if (s.onBreak) return [{ id: "back", label: "Back", disabled: false, hint: "Esc", variant: "secondary", event: { type: "CLOSE_BREAK" } }];
   const home = (label = "Home", disabled = false): ActionSpec => ({ id: "home", label, disabled, hint: "Esc", variant: "secondary", event: { type: "GO_HOME" } });
   switch (s.screen) {
     case "welcome":
@@ -474,7 +489,7 @@ export function actionsFor(s: KioskState): ActionSpec[] {
       return [home("Home", true), { id: "confirm", label: "Sending to printer...", disabled: true, variant: "primary", event: { type: "CONTINUE" } }];
     case "preparing":
     case "printing":
-      return [home("Leave screen")];
+      return [home("Leave screen"), { id: "break", label: "Free your mind while we print", disabled: false, variant: "primary", event: { type: "OPEN_BREAK" } }];
     case "completed":
       return [{ id: "home", label: "Done", disabled: false, hint: "Enter", variant: "primary", event: { type: "RESET" } }];
     case "failed":
