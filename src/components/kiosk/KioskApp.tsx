@@ -7,6 +7,7 @@ import { usePrintProgress } from "@/lib/use-print-progress";
 import { parseStars } from "@/lib/rating";
 import type { Rating } from "./types";
 import { KIOSK_KEY_EVENT, keyEventToInput, parseExternalKeyName, shouldPreventDefaultForInput, type KioskInput } from "./input";
+import { BreakScreen } from "./BreakScreen";
 import {
   CompletedScreen,
   ConfirmScreen,
@@ -204,7 +205,9 @@ export function KioskApp() {
 
   /* ---------- smooth progress: a finished job first runs its bar up to 100, then shows Completed ---------- */
   const { percent, filling } = usePrintProgress(state.order);
-  const view = state.screen === "completed" && filling ? "printing" : state.screen;
+  // On a break the ready screen (and its countdown) also waits for the break to close, which it does by itself.
+  const view = state.screen === "completed" && (filling || state.onBreak) ? "printing" : state.screen;
+  const closeBreak = useCallback(() => dispatch({ type: "CLOSE_BREAK" }), []);
 
   /* ---------- completed: auto-return countdown (a screen reset, never a cancel) ---------- */
   const onCompleted = view === "completed";
@@ -274,6 +277,7 @@ export function KioskApp() {
         return;
       }
       case "nav": {
+        if (s.onBreak) return; // the arrow keys move the tray (BreakScreen)
         const scope = s.modal ? "[data-kiosk-modal]" : "[data-kiosk-actions]";
         const btns = Array.from(rootRef.current?.querySelectorAll<HTMLButtonElement>(`${scope} [data-kiosk-action]:not(:disabled)`) ?? []);
         if (!btns.length) return;
@@ -345,7 +349,7 @@ export function KioskApp() {
       (modal ?? primary ?? root).focus({ preventScroll: true });
     });
     return () => cancelAnimationFrame(raf);
-  }, [view, state.modal]);
+  }, [view, state.modal, state.onBreak]);
 
   /* ---------- render ---------- */
   const onAction = (a: ActionSpec) => dispatch(a.event);
@@ -353,8 +357,10 @@ export function KioskApp() {
   const common = { printer: state.printer, online: state.online, actions, onAction } as const;
   const order = state.order;
 
+  const onBreak = state.onBreak && !!order;
   let screen: React.ReactNode;
-  switch (view) {
+  if (onBreak) screen = <BreakScreen {...common} order={order} percent={percent} finished={state.screen === "completed" && !filling} onClose={closeBreak} />;
+  else switch (view) {
     case "welcome":
       screen = <WelcomeScreen {...common} url={`${origin}/print`} prices={prices} />;
       break;
@@ -401,7 +407,7 @@ export function KioskApp() {
 
   return (
     <div ref={rootRef} tabIndex={-1} className="relative h-[800px] w-[1280px] overflow-hidden" style={{ outline: "none" }}>
-      <div key={view === "verifying" ? "pin" : view} className="animate-fade-in h-full w-full" inert={!!state.modal}>
+      <div key={onBreak ? "break" : view === "verifying" ? "pin" : view} className="animate-fade-in h-full w-full" inert={!!state.modal}>
         {screen}
       </div>
       {state.idleWarning && <IdleWarning seconds={idleLeft} />}

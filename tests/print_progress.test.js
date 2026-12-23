@@ -51,6 +51,6 @@ test("a stopped job shows only what was confirmed; no estimate before printing s
 test("wiring: server sends its own clock; both screens hold the printing view until the bar is full", () => {
   const src = (p) => readFileSync(new URL(`../${p}`, import.meta.url), "utf8");
   assert.match(src("src/lib/server/orders.ts"), /printingForMs:/);
-  assert.match(src("src/components/kiosk/KioskApp.tsx"), /usePrintProgress\(state\.order\)[\s\S]*filling \? "printing"/);
+  assert.match(src("src/components/kiosk/KioskApp.tsx"), /usePrintProgress\(state\.order\)[\s\S]*\(filling \|\| state\.onBreak\) \? "printing"/);
   assert.match(src("src/components/print/OrderView.tsx"), /usePrintProgress\(/);
 });
