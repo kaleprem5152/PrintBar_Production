@@ -46,7 +46,7 @@ rm -f /etc/polkit-1/rules.d/50-printbar-cups.rules /etc/logrotate.d/printbar \
       /etc/systemd/journald.conf.d/printbar.conf \
       /etc/chromium/policies/managed/printbar.json /etc/chromium-browser/policies/managed/printbar.json \
       /etc/sudoers.d/printbar /etc/sudoers.d/printbar-cups /usr/local/bin/printbar
-rm -rf "${PB_PREFIX}" /run/printbar /run/printbar-kiosk
+rm -rf "${PB_PREFIX}" /run/printbar /run/printbar-kiosk /var/cache/printbar-kiosk
 pass "program files removed (${PB_PREFIX})"
 
 if [[ ${PURGE} -eq 1 ]]; then

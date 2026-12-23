@@ -22,6 +22,9 @@ Environment=XDG_RUNTIME_DIR=/run/user/@KIOSK_UID@
 # A fresh token is minted on every (re)start, so crashes and reboots recover on their own.
 RuntimeDirectory=printbar-kiosk
 RuntimeDirectoryMode=0700
+# Browser cache on the SD card (/var/cache/printbar-kiosk), kept across restarts and reboots.
+CacheDirectory=printbar-kiosk
+CacheDirectoryMode=0700
 ExecStartPre=+@AGENT_DIR@/mint-kiosk-url.sh
 ExecStart=@AGENT_DIR@/start-kiosk.sh
 Restart=always

@@ -94,6 +94,18 @@ if [[ -n "${DISPLAY:-}" ]] && command -v unclutter >/dev/null 2>&1; then
 fi
 
 mkdir -p "${PROFILE_DIR}"
+# The profile (cookies, session) is wiped on every restart; the browser cache is not. It lives on the SD card
+# (CacheDirectory= in the unit), so the idle film is downloaded once and not again after a restart or reboot: the kiosk
+# is on SIM data. Kiosk pages and API answers are sent "no-store", so no customer data is kept there. Without a
+# usable directory the cache stays in the profile, and the film is downloaded again after each restart.
+CACHE_ARGS=()
+CACHE_DIR="${PB_KIOSK_CACHE_DIR:-${CACHE_DIRECTORY:-}}"
+if [[ -n "${CACHE_DIR}" && -d "${CACHE_DIR}" && -w "${CACHE_DIR}" ]]; then
+    # 200 MB: Chromium refuses to cache a file bigger than a fraction of the total (the film is about 10 MB).
+    CACHE_ARGS=(--disk-cache-dir="${CACHE_DIR}" --disk-cache-size=209715200)
+else
+    echo "[WARN] no permanent browser cache (${CACHE_DIR:-not set}): the idle film is downloaded again after each restart" >&2
+fi
 EXTRA_FLAGS=()
 if [[ -n "${KIOSK_EXTRA_FLAGS:-}" ]]; then
     read -r -a EXTRA_FLAGS <<<"${KIOSK_EXTRA_FLAGS}"
@@ -122,6 +134,7 @@ CHROMIUM_ARGS=(
     --password-store=basic
     --check-for-update-interval=31536000
     --ozone-platform="${OZONE_PLATFORM}"
+    "${CACHE_ARGS[@]}"
 )
 
 if [[ ${OFFLINE} -eq 1 ]]; then
