@@ -43,7 +43,7 @@ function FrameOverlay() {
 }
 
 /** Draws the picture into the frame as a JPEG. This also removes hidden details such as the location a phone stores in its photos. */
-async function framedJpeg(source: CanvasImageSource, width: number, height: number): Promise<Photo> {
+async function framedJpeg(source: CanvasImageSource, width: number, height: number, mirror = false): Promise<Photo> {
   const { crop, scale } = frameFit(width, height);
   const canvas = document.createElement("canvas");
   canvas.width = Math.round(FRAME.width * scale);
@@ -65,6 +65,11 @@ async function framedJpeg(source: CanvasImageSource, width: number, height: numb
   ctx.closePath();
   ctx.clip();
   ctx.imageSmoothingQuality = "high";
+  if (mirror) {
+    // Flips the photo only; the frame's lettering is drawn after ctx.restore().
+    ctx.translate(2 * x + w, 0);
+    ctx.scale(-1, 1);
+  }
   ctx.drawImage(source, crop.x, crop.y, crop.width, crop.height, x, y, w, h);
   ctx.restore();
   ctx.fillStyle = "#fff";
@@ -160,8 +165,8 @@ export function SelfieBooth() {
 
   const capture = () => {
     const v = video.current;
-    // Neither the live view nor the photo is mirrored: nothing flips on capture, and the PrintBar name reads correctly.
-    if (v) void review(() => framedJpeg(v, v.videoWidth, v.videoHeight));
+    // The live view is mirrored like any selfie camera, and the photo is saved the same way, so nothing swaps sides.
+    if (v) void review(() => framedJpeg(v, v.videoWidth, v.videoHeight, true));
   };
 
   const choose = (picked: File) =>
@@ -223,7 +228,7 @@ export function SelfieBooth() {
 
         <div className={camera ? "mt-3" : "hidden"}>
           <div className="relative mx-auto overflow-hidden rounded-xl bg-ink-2" style={{ aspectRatio: `${FRAME.width} / ${FRAME.height}`, width: `min(100%, calc(60dvh * ${FRAME.width / FRAME.height}))` }}>
-            <video ref={video} muted playsInline aria-label="Live camera" className={`absolute object-cover ${step.name === "live" ? "" : "invisible"}`}
+            <video ref={video} muted playsInline aria-label="Live camera" className={`absolute -scale-x-100 object-cover ${step.name === "live" ? "" : "invisible"}`}
               style={{ left: pct(HOLE.x, FRAME.width), top: pct(HOLE.y, FRAME.height), width: pct(HOLE.width, FRAME.width), height: pct(HOLE.height, FRAME.height) }} />
             <FrameOverlay />
             {step.name === "starting" && (
