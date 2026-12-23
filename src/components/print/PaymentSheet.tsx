@@ -16,6 +16,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "@/components/ui/Icon";
+import { rupees } from "@/lib/config";
 import { PaymentSummary, type PaymentQuote } from "./PaymentSummary";
 
 type UiState = "pending" | "success" | "failed" | "cancelled" | "expired" | "refunded";
@@ -337,13 +338,10 @@ export function PaymentSheet({
         aria-labelledby="pay-title"
         className="flex max-h-[94svh] w-full max-w-lg animate-fade-up flex-col overflow-hidden rounded-t-[28px] bg-paper shadow-2xl outline-none sm:rounded-[28px]"
       >
-        <div className="flex items-center justify-between border-b border-line px-5 py-4">
-          <div>
-            <p className="text-[11.5px] font-semibold uppercase tracking-[0.14em] text-mute">PrintBar · Secure payment</p>
-            <h2 id="pay-title" className="text-lg font-bold tracking-tight text-ink">
-              {state === "success" ? "Payment received" : "Pay for your print"}
-            </h2>
-          </div>
+        <div className="flex items-center justify-between px-5 pb-1 pt-5">
+          <h2 id="pay-title" className="text-[24px] font-semibold tracking-tight text-ink">
+            {state === "success" ? "Payment received" : "Pay for your print"}
+          </h2>
           <button
             type="button"
             onClick={onClose}
@@ -355,7 +353,7 @@ export function PaymentSheet({
           </button>
         </div>
 
-        <div className="flex-1 space-y-4 overflow-y-auto px-5 py-5">
+        <div className="flex-1 space-y-4 overflow-y-auto px-5 pb-5 pt-3">
           <PaymentSummary orderId={order.orderId} amount={amount} quote={status?.quote ?? null} />
 
           {/* Live status region: every state below is real server state. */}
@@ -412,7 +410,7 @@ export function PaymentSheet({
           </div>
 
           {canPay && (
-            <div className="space-y-3">
+            <div className="space-y-3 empty:hidden">
               {remaining !== null && state === "pending" && (
                 <p className="flex items-center gap-2 text-[13px] text-ink/80">
                   <Icon name="clock" size={16} className="text-mute" />
@@ -471,37 +469,10 @@ export function PaymentSheet({
                 </div>
               )}
 
-              <button
-                type="button"
-                onClick={payWithCheckout}
-                disabled={busy !== null}
-                className={`flex h-14 w-full items-center justify-center gap-2 rounded-full text-[16px] font-semibold transition active:scale-[0.98] disabled:opacity-50 ${
-                  status?.upiDirect ? "border border-line bg-white text-ink" : "bg-ink text-paper shadow-md hover:bg-ink-2"
-                }`}
-              >
-                <Icon name="lock" size={17} />
-                {state === "failed" ? "Try again with secure checkout" : "Pay securely with UPI or other methods"}
-              </button>
-              <p className="text-center text-[12px] text-mute">
-                Opens Cashfree Payments&apos; secure window. It shows the payment methods enabled for PrintBar. PrintBar never sees your card or UPI PIN.
-              </p>
-
               {session?.isSimulation && (
                 <p className="rounded-xl border border-dashed border-line px-3 py-2 text-[12px] text-mute">Test mode (development only): no real money is used.</p>
               )}
             </div>
-          )}
-
-          {!terminal && (
-            <button
-              type="button"
-              onClick={checkStatus}
-              disabled={busy !== null}
-              className="flex h-12 w-full items-center justify-center gap-2 rounded-full border border-line bg-white text-[14.5px] font-semibold text-ink transition active:scale-[0.98] disabled:opacity-50"
-            >
-              <Icon name="refresh" size={16} />
-              Check payment status
-            </button>
           )}
 
           {terminal && state !== "success" && (
@@ -514,6 +485,35 @@ export function PaymentSheet({
             </button>
           )}
         </div>
+
+        {/* Always in view, so nobody has to scroll to find the pay button. */}
+        {canPay && (
+          <div className="border-t border-line bg-white px-5 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-4">
+            <button
+              type="button"
+              onClick={payWithCheckout}
+              disabled={busy !== null}
+              className={`flex h-[60px] w-full items-center justify-center gap-2.5 rounded-2xl text-[18px] font-semibold transition active:scale-[0.98] disabled:opacity-50 ${
+                status?.upiDirect ? "border border-line bg-white text-ink" : "bg-signal-strong text-white hover:bg-signal-strong/90"
+              }`}
+            >
+              <Icon name="lock" size={19} strokeWidth={2.1} />
+              {state === "failed" ? `Try again, ${rupees(amount)}` : status?.upiDirect ? "Pay another way" : `Pay ${rupees(amount)}`}
+            </button>
+            <p className="mt-3 text-center text-[13px] leading-relaxed text-mute">
+              UPI or other methods, in Cashfree&apos;s secure window. PrintBar never sees your card or UPI PIN.
+            </p>
+            <button
+              type="button"
+              onClick={checkStatus}
+              disabled={busy !== null}
+              className="mx-auto mt-1 flex h-11 items-center gap-2 px-3 text-[14px] font-semibold text-ink underline decoration-line decoration-2 underline-offset-4 disabled:opacity-50"
+            >
+              <Icon name="refresh" size={15} />
+              Already paid? Check payment status
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

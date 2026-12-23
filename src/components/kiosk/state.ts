@@ -8,7 +8,8 @@
  *    itself. The kiosk never starts a print and has no cancel call. So the PIN is the customer's
  *    print confirmation, "Home" on a live job only leaves the screen, and nothing here may claim
  *    to cancel, pause or restart printing.
- *  - Progress shown to the customer comes only from the job API (ORDER_UPDATE), never invented.
+ *  - Page counts and job states come only from the job API (ORDER_UPDATE), never invented. Only the bar
+ *    between two printer reports is a bounded time estimate (src/lib/print-progress.ts).
  *  - Every async result carries the session generation `gen` (and a request `seq`); results from an
  *    older session or request are dropped, so a late response can never resurrect cleared state.
  *  - Back never re-submits anything: SUBMIT_PIN is the only way to reach `verifying`, it needs a

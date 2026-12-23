@@ -10,6 +10,7 @@ import { createUploadClient, type UploadClient, type UploadHandle } from "@/lib/
 import { DocPreview } from "./DocPreview";
 import { PaymentSheet } from "./PaymentSheet";
 import { SettingsPanel } from "./Settings";
+import { UploadingRow } from "./UploadingRow";
 import { fmtSize, type Cfg, type Settings, type UDoc } from "./types";
 
 const STEPS = ["Upload", "Preview", "Settings", "Summary", "Payment"];
@@ -335,6 +336,13 @@ export function Workspace({ cfg }: { cfg: Cfg }) {
                 <ul className="space-y-1">
                   {docs.map((d) => {
                     const on = active?.localId === d.localId;
+                    if (d.status === "uploading") {
+                      return (
+                        <li key={d.localId}>
+                          <UploadingRow name={d.name} size={d.size} progress={d.progress} onCancel={() => removeDoc(d)} />
+                        </li>
+                      );
+                    }
                     return (
                       <li key={d.localId}>
                         <div
@@ -356,14 +364,6 @@ export function Workspace({ cfg }: { cfg: Cfg }) {
                           </span>
                           <div className="min-w-0 flex-1">
                             <p className="truncate text-[14.5px] font-semibold">{d.name}</p>
-                            {d.status === "uploading" && (
-                              <div className="mt-1.5 flex items-center gap-2">
-                                <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-line" role="progressbar" aria-valuenow={d.progress} aria-valuemin={0} aria-valuemax={100}>
-                                  <div className="h-full rounded-full bg-signal transition-[width] duration-200" style={{ width: `${d.progress}%` }} />
-                                </div>
-                                <span className="w-9 text-right text-[12px] font-medium tabular-nums text-mute">{d.progress}%</span>
-                              </div>
-                            )}
                             {d.status === "ready" && (
                               <p className="text-[12.5px] text-mute">
                                 {fmtSize(d.size)} · {d.estimated ? "~" : ""}
@@ -386,7 +386,7 @@ export function Workspace({ cfg }: { cfg: Cfg }) {
                           )}
                           <button
                             type="button"
-                            aria-label={`${d.status === "uploading" ? "Cancel upload of" : "Remove"} ${d.name}`}
+                            aria-label={`Remove ${d.name}`}
                             onClick={(e) => {
                               e.stopPropagation();
                               removeDoc(d);

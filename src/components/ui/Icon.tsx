@@ -26,6 +26,7 @@ const P: Record<string, string> = {
   alert: "M12 3l10 18H2L12 3zM12 10v5M12 18h.01",
   image: "M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4M9 9h.01",
   arrow: "M5 12h14M13 6l6 6-6 6",
+  arrowUp: "M12 19V5M6 11l6-6 6 6",
   wifi: "M2 9a15 15 0 0120 0M5 13a10 10 0 0114 0M8.5 16.5a5 5 0 017 0M12 20h.01",
   ban: "M12 21a9 9 0 100-18 9 9 0 000 18zM5.6 5.6l12.8 12.8",
   refresh: "M20 11a8 8 0 10-2.3 5.7M20 4v7h-7",

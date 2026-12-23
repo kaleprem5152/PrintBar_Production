@@ -1411,6 +1411,8 @@ export function toPublic(o: OrderRow, withPin: boolean) {
     sheetsPrinted:    o.sheetsPrinted ?? 0,
     pagesRemaining:   Math.max(0, o.pagesToPrint - o.pagesPrinted),
     progress,
+    // Server-side age of the print, so every screen estimates from the same clock (src/lib/print-progress.ts).
+    printingForMs:    o.printStartedAt ? Math.max(0, Date.now() - new Date(o.printStartedAt).getTime()) : null,
     currentDocument:  currentDocument(o),
     failureReason:    o.failureReason,
     refundStatus:     o.refundStatus ?? "NOT_REQUIRED",
