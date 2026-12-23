@@ -81,7 +81,7 @@ def test_backend_error_responses(dev_env, fresh_db):
     with patch("agent.validate_config"):
         agent = PrintBarAgent()
 
-    with patch("requests.post") as mock_post:
+    with patch("agent.cloud_http.post") as mock_post:
         # Mock 401 Unauthorized
         res401 = MagicMock()
         res401.status_code = 401
@@ -98,7 +98,7 @@ def test_backend_outage_buffers_outbox(dev_env, fresh_db):
     with patch("agent.validate_config"):
         agent = PrintBarAgent()
 
-    with patch("requests.post", side_effect=Exception("Connection refused")):
+    with patch("agent.cloud_http.post", side_effect=Exception("Connection refused")):
         ok = agent._cloud_request("http://test/api/device/jobs/O-OUTAGE?action=complete", {"orderId": "O-OUTAGE"})
         assert ok is False
 
@@ -219,7 +219,7 @@ def test_mid_print_failure_manual_review(dev_env, fresh_db, tmp_path):
     fresh_db.record_job_claimed("ORD-JAM", "JR-JAM", agent.cups.kyocera_queue, 10, "bw", 1, settings)
 
     with patch.object(agent.monitor, "is_printer_ready", return_value=(True, "")),          patch.object(agent, "_create_backend_attempt", return_value={"attemptId": "ATT-JAM-1", "attemptNo": 1}):
-        with patch("requests.get") as mock_dl:
+        with patch("agent.cloud_http.get") as mock_dl:
             mock_dl_res = MagicMock()
             mock_dl_res.status_code = 200
             mock_dl_res.headers = {"Content-Type": "application/pdf"}
@@ -248,7 +248,7 @@ def test_exact_event_acknowledgement_required(dev_env, fresh_db):
     with patch("agent.validate_config"):
         agent = PrintBarAgent()
 
-    with patch("requests.post") as mock_post:
+    with patch("agent.cloud_http.post") as mock_post:
         # Generic {ok: true} without matching eventId must be rejected
         res_generic = MagicMock()
         res_generic.status_code = 200
@@ -353,7 +353,7 @@ def test_multi_document_per_attempt_identity_and_cups_binding(dev_env, fresh_db)
         return True
 
     with patch.object(agent.monitor, "is_printer_ready", return_value=(True, "ready")):
-        with patch("agent.requests.get", return_value=dl_res):
+        with patch("agent.cloud_http.get", return_value=dl_res):
             with patch.object(agent.cups, "print_file", side_effect=[
                 (True, "PRINTBAR_KYOCERA-101", None),
                 (True, "PRINTBAR_KYOCERA-102", None),
@@ -419,7 +419,7 @@ def test_preflight_fallback_creates_canon_attempt(dev_env, fresh_db):
         return {"attemptId": "ATT-CANON-FB-2", "attemptNo": 2, "printerName": "canon_gx6170"}
 
     with patch.object(agent.monitor, "is_printer_ready", side_effect=fake_ready):
-        with patch("agent.requests.get", return_value=dl_res):
+        with patch("agent.cloud_http.get", return_value=dl_res):
             with patch.object(agent, "_report_processing", return_value=True):
                 with patch.object(agent, "_create_backend_attempt", side_effect=fake_create_attempt):
                     with patch.object(agent.cups, "print_file", return_value=(True, "PRINTBAR_CANON-201", None)):

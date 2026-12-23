@@ -17,6 +17,8 @@ Customer documents live in Supabase Storage (bucket `printbar-documents`). This 
 
 Never touched: payment transactions, refunds, audit events, and every other financial record. Only storage objects, the `cleanup_*` / `files_deleted*` columns, and the one-way unpaid expiry status change.
 
+The web server also keeps the print-ready copy of a document in memory (never on disk) from order creation, so the kiosk does not wait for it. That copy is dropped when the document is deleted from storage, and after 20 minutes at the latest (`src/lib/server/print-cache.ts`).
+
 Timing: the cron runs every 5 minutes and the unpaid TTL is 20 minutes, so unpaid documents are gone in under 30 minutes. Do not set `CLEANUP_UNPAID_TTL_MIN` above 25.
 
 Verification: deletion lists the objects for the document id, deletes them, lists again, and only then records `files_deleted = true`, `files_deleted_at`, `cleanup_status = 'CLEANED'`. If any object remains, `cleanup_status = 'CLEANUP_FAILED'`, `cleanup_error` is set, and `cleanup_next_at` is pushed out with exponential backoff (30 s, 1 m, 2 m ... capped at 60 min). Failures never stop at a fixed attempt count; watch `failed` in the metrics.

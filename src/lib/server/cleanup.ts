@@ -806,9 +806,18 @@ export async function createDefaultDeps(): Promise<CleanupDeps> {
   const ordersMod = (await import("@/lib/server/orders")) as unknown as Record<string, unknown>;
   const sweepStuckOrders = typeof ordersMod.sweepStuckOrders === "function" ? (ordersMod.sweepStuckOrders as () => Promise<unknown>) : undefined;
 
+  const { printCache } = await import("./print-cache");
+  const storage = createSupabaseStorage();
+
   return {
     repo,
-    storage: createSupabaseStorage(),
+    storage: {
+      ...storage,
+      async remove(names) {
+        for (const n of names) printCache.dropDocument(n.split(".")[0]); // the copy prepared for the printer
+        await storage.remove(names);
+      },
+    },
     now: () => new Date(),
     log: (e) => console.log(JSON.stringify({ ts: new Date().toISOString(), svc: "cleanup", ...e })),
     reconcile: async () => {

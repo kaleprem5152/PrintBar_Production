@@ -31,7 +31,7 @@ import signal
 import shutil
 import logging
 import threading
-import requests
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple
@@ -46,6 +46,7 @@ from config import (
     POLL_INTERVAL_SECONDS,
     HEARTBEAT_INTERVAL_SECONDS,
     COMMAND_POLL_INTERVAL,
+    JOB_WAIT_SECONDS,
     DOCUMENT_STORAGE_DIR,
     AGENT_STATE_FILE,
     DRAIN_FLAG_FILE,
@@ -95,6 +96,7 @@ from db import (
     get_manual_review_recheck_candidates,
     set_attempt_reconcile_state,
 )
+import cloud_http
 from cups_manager import CupsManager
 from fan_config import load_fan_config
 from thermal_controller import ThermalController
@@ -240,6 +242,10 @@ class PrintBarAgent:
         self._status_snapshot: Optional[Dict[str, Dict[str, Any]]] = None
         self._status_thread: Optional[threading.Thread] = None
         self._parked_alerted: set = set()
+        # Job announcements from the cloud (see _job_wait_loop)
+        self._wake = threading.Event()              # ends the main loop's pause early
+        self._announced_order: Optional[str] = None
+        self._long_poll_ok_until = 0.0              # while in the future, the main loop need not poll itself
 
         # Fan automation lives INSIDE this process (no second service). Started first so the fan is in a
         # known, safe state (ON) before the slower startup work below. It never raises into the print path.
@@ -329,7 +335,9 @@ class PrintBarAgent:
 
     @staticmethod
     def _canonical_printer(queue_or_name: Optional[str]) -> str:
-        return "canon_gx6170" if printer_role_of_queue(queue_or_name) == "canon" else "kyocera_pa3500x"
+        """Cloud name of the printer. Also takes a name that is already the cloud's: callers pass results on."""
+        is_canon = queue_or_name == "canon_gx6170" or printer_role_of_queue(queue_or_name) == "canon"
+        return "canon_gx6170" if is_canon else "kyocera_pa3500x"
 
     @staticmethod
     def _is_backend_attempt_id(attempt_id: Optional[str]) -> bool:
@@ -784,7 +792,7 @@ class PrintBarAgent:
         body = json.dumps(payload).encode("utf-8")
         headers = get_auth_headers(body, method="POST", path=url)  # full URL: the query (?action=) is signed (v3)
         try:
-            res = requests.post(url, data=body, headers=headers, timeout=10)
+            res = cloud_http.post(url, data=body, headers=headers, timeout=10)
         except Exception as exc:
             logger.warning("Reconcile request for %s failed: %s", attempt_id, exc)
             return None, {}, str(exc)
@@ -993,7 +1001,7 @@ class PrintBarAgent:
         try:
             body = json.dumps(device_payload).encode("utf-8")
             headers = get_auth_headers(body, method="POST", path="/api/device/heartbeat")
-            res = requests.post(device_url, data=body, headers=headers, timeout=8)
+            res = cloud_http.post(device_url, data=body, headers=headers, timeout=8)
             if res.status_code == 200:
                 hb = res.json()
                 self.kyocera_paper = hb.get("kyoceraPaper", self.kyocera_paper)
@@ -1041,7 +1049,7 @@ class PrintBarAgent:
         try:
             body2 = json.dumps(admin_payload).encode("utf-8")
             headers2 = get_auth_headers(body2, method="POST", path="/api/agent/heartbeat")
-            requests.post(admin_url, data=body2, headers=headers2, timeout=8)
+            cloud_http.post(admin_url, data=body2, headers=headers2, timeout=8)
         except Exception as exc:
             logger.debug("Admin telemetry heartbeat notice: %s", exc)
 
@@ -1085,9 +1093,9 @@ class PrintBarAgent:
                 headers = get_auth_headers(body, method=method, path=url)  # full URL: the query is signed (v3)
                 try:
                     if method == "PATCH":
-                        r = requests.patch(url, data=body, headers=headers, timeout=8)
+                        r = cloud_http.patch(url, data=body, headers=headers, timeout=8)
                     else:
-                        r = requests.post(url, data=body, headers=headers, timeout=8)
+                        r = cloud_http.post(url, data=body, headers=headers, timeout=8)
                 except Exception as exc:
                     logger.warning("Network failure reaching %s: %s. Event stays in outbox.", norm_path, exc)
                     schedule_outbox_retry(row_id, str(exc))
@@ -1159,7 +1167,7 @@ class PrintBarAgent:
         try:
             path = "/api/agent/commands"
             headers = get_auth_headers(b"", method="GET", path=f"{path}?kioskId={DEVICE_ID}")  # query is signed (v3)
-            res = requests.get(
+            res = cloud_http.get(
                 f"{CLOUD_API_URL}{path}?kioskId={DEVICE_ID}",
                 headers=headers,
                 timeout=8,
@@ -1328,7 +1336,7 @@ class PrintBarAgent:
             path = f"/api/agent/commands/{cmd_id}"
             body = json.dumps({"status": status, "result": result[:500]}).encode("utf-8")
             headers = get_auth_headers(body, method="POST", path=path)
-            res = requests.post(f"{CLOUD_API_URL}{path}", data=body, headers=headers, timeout=8)
+            res = cloud_http.post(f"{CLOUD_API_URL}{path}", data=body, headers=headers, timeout=8)
             if 200 <= res.status_code < 300:
                 data = res.json() if res.content else {}
                 return bool(data.get("ok") or data.get("acknowledged"))
@@ -1341,23 +1349,65 @@ class PrintBarAgent:
     # Job Polling & Claiming (claim on the main thread, print on a worker thread)
     # ------------------------------------------------------------------
 
-    def poll_and_process_jobs(self) -> None:
-        """Poll cloud for available paid jobs. Returns immediately while a job is printing."""
+    def _can_take_job(self) -> bool:
         if self.degraded or self._stop_event.is_set() or self.draining:
-            return
-        if self.job_active():
-            return
-        if self.maintenance_mode:
-            return
+            return False
+        if self.job_active() or self.maintenance_mode:
+            return False
+        return self.kyocera_paper > 0 or self.canon_paper > 0
 
-        if self.kyocera_paper <= 0 and self.canon_paper <= 0:
-            logger.warning("Both paper trays exhausted — skipping job polling until refilled.")
+    def _job_wait_loop(self) -> None:
+        """
+        Keeps one request open that the cloud answers the moment a PIN is accepted, and hands the order to the main
+        loop, which claims it. This thread never claims, so claiming stays on one thread. With a server that does not
+        support waiting, the main loop polls every POLL_INTERVAL_SECONDS as before.
+        """
+        last: Optional[str] = None
+        while not self._stop_event.is_set():
+            if self._announced_order is not None or not self._can_take_job():
+                self._stop_event.wait(0.5)
+                continue
+            order_id: Optional[str] = None
+            pause: float = POLL_INTERVAL_SECONDS
+            try:
+                path = f"/api/device/jobs?wait={JOB_WAIT_SECONDS}"
+                headers = get_auth_headers(b"", method="GET", path=path)
+                res = cloud_http.get(f"{CLOUD_API_URL}{path}", headers=headers, timeout=(8, JOB_WAIT_SECONDS + 10))
+                if res.status_code == 200:
+                    data = res.json()
+                    if data.get("longPoll") is True:
+                        self._long_poll_ok_until = time.time() + JOB_WAIT_SECONDS + 10
+                        pause = 0
+                    else:
+                        pause = 60  # older server
+                    if data.get("jobs"):
+                        order_id = data["jobs"][0]["orderId"]
+            except Exception as exc:
+                logger.warning("Waiting for jobs failed: %s", exc)
+            if order_id:
+                self._announced_order = order_id
+                self._wake.set()
+                # Offered again right after the main loop had it: the claim did not work, so do not spin on it.
+                pause = POLL_INTERVAL_SECONDS if order_id == last else 0
+            last = order_id
+            if pause:
+                self._stop_event.wait(pause)
+
+    def poll_and_process_jobs(self) -> None:
+        """Claim the announced job, or poll the cloud for one. Returns immediately while a job is printing."""
+        announced, self._announced_order = self._announced_order, None
+        if not self._can_take_job():
+            return
+        if announced:
+            self._claim_and_execute_job(announced)
+            return
+        if time.time() < self._long_poll_ok_until:
             return
 
         try:
             path = "/api/device/jobs"
             headers = get_auth_headers(b"", method="GET", path=path)
-            res = requests.get(f"{CLOUD_API_URL}{path}", headers=headers, timeout=8)
+            res = cloud_http.get(f"{CLOUD_API_URL}{path}", headers=headers, timeout=8)
             if res.status_code != 200:
                 return
 
@@ -1381,7 +1431,7 @@ class PrintBarAgent:
         headers = get_auth_headers(body, method="POST", path=path)
 
         try:
-            res = requests.post(f"{CLOUD_API_URL}{path}", data=body, headers=headers, timeout=10)
+            res = cloud_http.post(f"{CLOUD_API_URL}{path}", data=body, headers=headers, timeout=10)
             if res.status_code != 200:
                 logger.info("Could not claim job %s: %s", order_id, res.text[:200])
                 return
@@ -1471,6 +1521,12 @@ class PrintBarAgent:
     # Print Pipeline Execution (runs on the print thread)
     # ------------------------------------------------------------------
 
+    def _recently_down(self, printer_id: str) -> bool:
+        """The background status check (every 10-15 s) last saw this printer unable to print."""
+        with self._status_lock:
+            state = (self._status_snapshot or {}).get(printer_id, {}).get("state")
+        return state is not None and state not in PRINTABLE_STATES
+
     def _route_printer(self, color_mode: str, primary_queue: str) -> Tuple[str, bool]:
         """
         Pick the queue BEFORE anything is printed. Colour -> Canon only. B&W -> Kyocera, and only if
@@ -1482,16 +1538,33 @@ class PrintBarAgent:
         can_fallback = color_mode == "bw" and target == "kyocera"
         reason = fb_reason = ""
         for attempt in range(self.PREFLIGHT_RETRIES + 1):
-            ready, reason = self.monitor.is_printer_ready(target)
-            if ready:
-                return primary_queue, False
             if can_fallback:
-                fb_ready, fb_reason = self.monitor.is_printer_ready("canon")
+                # Ask both at once: an unreachable Kyocera takes seconds to time out.
+                pool = ThreadPoolExecutor(max_workers=1)
+                canon = pool.submit(self.monitor.is_printer_ready, "canon")
+                pool.shutdown(wait=False)  # a ready Kyocera must not wait for the Canon's answer
+                known_down = attempt == 0 and self._recently_down("kyocera")
+                if known_down:
+                    ready, reason = False, "not ready at the last status check"
+                else:
+                    ready, reason = self.monitor.is_printer_ready(target)
+                if ready:
+                    return primary_queue, False
+                fb_ready, fb_reason = canon.result()
                 if fb_ready:
                     logger.warning(
                         "Kyocera not ready before job start (%s) — safely routing B&W job to Canon.", reason,
                     )
                     return CANON_QUEUE, True
+                if known_down:
+                    # Neither: look at the Kyocera itself before making the customer wait.
+                    ready, reason = self.monitor.is_printer_ready(target)
+                    if ready:
+                        return primary_queue, False
+            else:
+                ready, reason = self.monitor.is_printer_ready(target)
+                if ready:
+                    return primary_queue, False
             if attempt < self.PREFLIGHT_RETRIES and not self._stop_event.is_set():
                 self._sleep(self.PREFLIGHT_RETRY_DELAY)
         if can_fallback:
@@ -1510,6 +1583,35 @@ class PrintBarAgent:
             if i < self.ATTEMPT_CREATE_RETRIES - 1:
                 self._sleep(self.ATTEMPT_CREATE_DELAY * (i + 1))
         return None
+
+    def _download_document(self, order_id: str, doc: Dict[str, Any], job_dir: Path) -> Tuple[str, str, int, bool]:
+        """Returns (doc_id, file path, pages, whether the backend already applied the sheet layout)."""
+        doc_id = doc["id"]
+        # Match the backend: pagesAttempted = (selected ?? pages) * copies
+        doc_pages = int(doc.get("selected") or doc.get("pages") or 1)
+        dl_path = f"/api/device/jobs/{order_id}/files/{doc_id}"
+        headers = get_auth_headers(b"", method="GET", path=dl_path)
+
+        logger.info("Downloading document %s for order %s...", doc_id, order_id)
+        try:
+            dl_res = cloud_http.get(f"{CLOUD_API_URL}{dl_path}", headers=headers, timeout=60, stream=True)
+            if dl_res.status_code != 200:
+                dl_res.close()
+                raise PrePrintError("download_failed", f"Failed to download document {doc_id}: HTTP {dl_res.status_code}")
+
+            imposed = str(dl_res.headers.get("X-PrintBar-Imposed", "1")).strip() != "0"
+            ext = "pdf" if "pdf" in dl_res.headers.get("Content-Type", "") else doc.get("kind", "pdf")
+            file_path = str(job_dir / f"{doc_id}.{ext}")
+
+            with open(file_path, "wb") as fh:
+                for chunk in dl_res.iter_content(chunk_size=65536):
+                    fh.write(chunk)
+            os.chmod(file_path, 0o600)
+        except PrePrintError:
+            raise
+        except Exception as dl_exc:
+            raise PrePrintError("download_failed", f"Failed to download document {doc_id}: {dl_exc}")
+        return doc_id, file_path, doc_pages, imposed
 
     def _execute_print_pipeline(
         self,
@@ -1530,6 +1632,7 @@ class PrintBarAgent:
         manualReview=false so the backend refunds automatically. After it flips, every
         failure goes to manual review.
         """
+        t_start = time.monotonic()
         job_dir = Path(DOCUMENT_STORAGE_DIR) / uuid.uuid4().hex
         job_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self._active_dir = job_dir
@@ -1567,41 +1670,22 @@ class PrintBarAgent:
             if number_up not in (1, 2, 4, 6, 9, 16):
                 raise PrePrintError("invalid_settings", f"Invalid N-up value: {number_up}. Supported: 1, 2, 4, 6, 9, 16")
 
-            primary_queue, preflight_rerouted = self._route_printer(color_mode, primary_queue)
-
-            # 2. Multi-document Download
-            for doc in docs:
-                doc_id = doc["id"]
-                # Match the backend: pagesAttempted = (selected ?? pages) * copies
-                doc_pages = int(doc.get("selected") or doc.get("pages") or 1)
-                dl_path = f"/api/device/jobs/{order_id}/files/{doc_id}"
-                dl_url = f"{CLOUD_API_URL}{dl_path}"
-                headers = get_auth_headers(b"", method="GET", path=dl_path)
-
-                logger.info("Downloading document %s for order %s...", doc_id, order_id)
-                try:
-                    dl_res = requests.get(dl_url, headers=headers, timeout=60, stream=True)
-                    if dl_res.status_code != 200:
-                        raise PrePrintError("download_failed", f"Failed to download document {doc_id}: HTTP {dl_res.status_code}")
-
-                    ct = dl_res.headers.get("Content-Type", "")
-                    if str(dl_res.headers.get("X-PrintBar-Imposed", "1")).strip() == "0":
-                        agent_applies_nup = True
-                    ext = "pdf" if "pdf" in ct else doc.get("kind", "pdf")
-                    file_path = str(job_dir / f"{doc_id}.{ext}")
-
-                    with open(file_path, "wb") as fh:
-                        for chunk in dl_res.iter_content(chunk_size=65536):
-                            fh.write(chunk)
-                    os.chmod(file_path, 0o600)
-                except PrePrintError:
-                    raise
-                except Exception as dl_exc:
-                    raise PrePrintError("download_failed", f"Failed to download document {doc_id}: {dl_exc}")
+            # 2. Printer check, download and the "processing" report side by side: none needs the others.
+            # Leaving the block waits for all three, so `processing` always reaches the cloud before the bind below.
+            with ThreadPoolExecutor(max_workers=2 + min(3, max(1, len(docs))), thread_name_prefix="prepare") as pool:
+                pool.submit(self._report_processing, order_id)
+                downloads = [pool.submit(self._download_document, order_id, doc, job_dir) for doc in docs]
+                primary_queue, preflight_rerouted = self._route_printer(color_mode, primary_queue)
+                t_printer = time.monotonic()
+            # Every download has ended here, so a failure below never races a file still being written.
+            for done in downloads:
+                doc_id, file_path, doc_pages, imposed = done.result()
+                agent_applies_nup = agent_applies_nup or not imposed
                 downloaded_files.append((doc_id, file_path, doc_pages))
-
-            # 3. Notify cloud: Processing
-            self._report_processing(order_id)
+            logger.info(
+                "Timing %s: printer checked after %.1fs, %d file(s) here after %.1fs (from claim).",
+                order_id, t_printer - t_start, len(downloaded_files), time.monotonic() - t_start,
+            )
 
             canonical_printer = self._canonical_printer(primary_queue)
             attempts_pool = list(claim_attempts or [])
@@ -1698,6 +1782,8 @@ class PrintBarAgent:
 
                 leftover_cups_job = cups_job_id
                 self._active_cups_job = cups_job_id
+                logger.info("Timing %s: %s handed to the printer queue after %.1fs (from claim).",
+                            order_id, cups_job_id, time.monotonic() - t_start)
                 if attempt_id:
                     update_print_attempt(attempt_id, cups_job_id=cups_job_id, cups_state="pending")
 
@@ -1991,7 +2077,7 @@ class PrintBarAgent:
         body = json.dumps(payload).encode("utf-8")
         headers = get_auth_headers(body, method="POST", path=url)  # full URL: the query (?action=) is signed (v3)
         try:
-            res = requests.post(url, data=body, headers=headers, timeout=8)
+            res = cloud_http.post(url, data=body, headers=headers, timeout=8)
             if 200 <= res.status_code < 300:
                 data = res.json() if res.content else {}
                 if isinstance(data, dict) and data.get("attemptId"):
@@ -2182,6 +2268,7 @@ class PrintBarAgent:
         def _handler(signum, _frame):
             logger.warning("Signal %s received: stopping (finishing any active print first).", signum)
             self._stop_event.set()
+            self._wake.set()
 
         for sig in (signal.SIGTERM, signal.SIGINT):
             try:
@@ -2241,8 +2328,14 @@ class PrintBarAgent:
         sdnotify.ready("running" + (" (DEGRADED: not configured)" if self.degraded else ""))
         degraded_logged = 0.0
 
+        if not self.degraded:
+            threading.Thread(target=self._job_wait_loop, name="job-wait", daemon=True).start()
+
         while not self._stop_event.is_set():
+            self._wake.clear()
             try:
+                if self._announced_order is not None:
+                    self.poll_and_process_jobs()  # a customer is waiting: before the routine duties
                 self.run_once()
                 if self.degraded and time.time() - degraded_logged > 300:
                     logger.critical("DEGRADED (no cloud calls, no job claims): %s", "; ".join(self.config_errors))
@@ -2254,7 +2347,8 @@ class PrintBarAgent:
             except Exception as exc:
                 logger.error("Unhandled exception in agent loop: %s", exc, exc_info=True)
 
-            self._stop_event.wait(POLL_INTERVAL_SECONDS)
+            if not self._stop_event.is_set():
+                self._wake.wait(POLL_INTERVAL_SECONDS)
 
         self.graceful_shutdown()
 

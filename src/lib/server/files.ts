@@ -2,6 +2,7 @@
 import "server-only";
 import JSZip from "jszip";
 import { syncOrderToPrintJob } from "./orders";
+import { printCache } from "./print-cache";
 
 const BUCKET = "printbar-documents";
 const UUID = /^[0-9a-f-]{36}$/i;
@@ -172,6 +173,7 @@ export async function deleteStoredFiles(
 
     for (const id of ids) {
       if (!UUID.test(id)) continue;
+      printCache.dropDocument(id);
 
       for (const ext of EXTENSIONS) {
         paths.push(`${id}.${ext}`);

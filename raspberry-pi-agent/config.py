@@ -93,6 +93,8 @@ CANON_QUEUE   = canonical_queue_name(os.getenv("CANON_QUEUE") or CANONICAL_CANON
 POLL_INTERVAL_SECONDS      = int(os.getenv("POLL_INTERVAL_SECONDS", "3"))
 HEARTBEAT_INTERVAL_SECONDS = int(os.getenv("HEARTBEAT_INTERVAL_SECONDS", "30"))
 COMMAND_POLL_INTERVAL      = int(os.getenv("COMMAND_POLL_INTERVAL", "10"))
+# How long the cloud may hold the "any job for me?" request open (it answers at once when a PIN is accepted).
+JOB_WAIT_SECONDS           = max(1, min(25, int(os.getenv("JOB_WAIT_SECONDS", "20"))))
 
 # Outbox events answered with 400/404/409/422 this many times are PARKED
 # (kept in SQLite, excluded from retries, alerted) instead of retried forever.

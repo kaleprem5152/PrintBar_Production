@@ -99,7 +99,7 @@ class AgentTestCase(unittest.TestCase):
             return True
 
         with patch.object(a.monitor, "is_printer_ready", side_effect=ready), \
-             patch("agent.requests.get", return_value=dl or self.dl_response()), \
+             patch("agent.cloud_http.get", return_value=dl or self.dl_response()), \
              patch.object(a.cups, "print_file", return_value=print_result) as pf, \
              patch.object(a.cups, "get_job_progress", side_effect=list(progress) + [progress[-1]] * 20), \
              patch.object(a.cups, "cancel_job", side_effect=_cancel) as cj, \
@@ -166,7 +166,7 @@ class PrePrintFailureTests(AgentTestCase):
     def test_download_network_exception_is_pre_print(self):
         a = self.make_agent()
         import requests
-        with patch("agent.requests.get", side_effect=requests.ConnectionError("down")):
+        with patch("agent.cloud_http.get", side_effect=requests.ConnectionError("down")):
             pass
         bad = MagicMock()
         bad.status_code = 200
@@ -352,8 +352,8 @@ class ConcurrencyTests(AgentTestCase):
             self.assertTrue(a.job_active())
             ok = MagicMock(status_code=200)
             ok.json.return_value = {"paperReady": True}
-            with patch("agent.requests.post", return_value=ok) as post, \
-                 patch("agent.requests.get", return_value=MagicMock(status_code=200, json=lambda: {"jobs": [{"orderId": "NEW"}]})) as get, \
+            with patch("agent.cloud_http.post", return_value=ok) as post, \
+                 patch("agent.cloud_http.get", return_value=MagicMock(status_code=200, json=lambda: {"jobs": [{"orderId": "NEW"}]})) as get, \
                  patch.object(a, "_claim_and_execute_job") as claim:
                 t0 = time.time()
                 a.run_once()
@@ -391,14 +391,14 @@ class ConcurrencyTests(AgentTestCase):
         a = self.make_agent()
         a.config_errors = []
         (self.tmp / "drain").write_text("1")
-        with patch("agent.requests.get") as get:
+        with patch("agent.cloud_http.get") as get:
             a.poll_and_process_jobs()
             get.assert_not_called()
 
     def test_degraded_agent_makes_no_cloud_calls(self):
         a = self.make_agent()
         a.config_errors = ["DEVICE_AUTH_SECRET is not set"]
-        with patch("agent.requests.post") as post, patch("agent.requests.get") as get:
+        with patch("agent.cloud_http.post") as post, patch("agent.cloud_http.get") as get:
             a.run_once()
             post.assert_not_called()
             get.assert_not_called()
@@ -434,7 +434,7 @@ class OutboxTests(AgentTestCase):
         a = self.make_agent()
         row, eid = self._event(a)
         res = MagicMock(status_code=404, text="Attempt not found")
-        with patch("agent.requests.patch", return_value=res):
+        with patch("agent.cloud_http.patch", return_value=res):
             for _ in range(agent_mod.OUTBOX_PARK_AFTER):
                 self.assertFalse(a._deliver(row, eid, "http://x/api/device/jobs/O", "PATCH", {"eventId": eid}))
         self.assertEqual(db.get_outbox_stats()["parked_events"], 1)
@@ -448,11 +448,11 @@ class OutboxTests(AgentTestCase):
     def test_server_errors_and_network_failures_are_never_parked(self):
         a = self.make_agent()
         row, eid = self._event(a)
-        with patch("agent.requests.patch", return_value=MagicMock(status_code=503, text="down")):
+        with patch("agent.cloud_http.patch", return_value=MagicMock(status_code=503, text="down")):
             for _ in range(12):
                 a._deliver(row, eid, "http://x/y", "PATCH", {"eventId": eid})
         import requests
-        with patch("agent.requests.patch", side_effect=requests.ConnectionError("x")):
+        with patch("agent.cloud_http.patch", side_effect=requests.ConnectionError("x")):
             for _ in range(12):
                 a._deliver(row, eid, "http://x/y", "PATCH", {"eventId": eid})
         self.assertEqual(db.get_outbox_stats()["parked_events"], 0)
@@ -461,7 +461,7 @@ class OutboxTests(AgentTestCase):
     def test_401_is_never_parked(self):
         a = self.make_agent()
         row, eid = self._event(a)
-        with patch("agent.requests.patch", return_value=MagicMock(status_code=401, text="no")):
+        with patch("agent.cloud_http.patch", return_value=MagicMock(status_code=401, text="no")):
             for _ in range(10):
                 a._deliver(row, eid, "http://x/y", "PATCH", {"eventId": eid})
         self.assertEqual(db.get_outbox_stats()["parked_events"], 0)
@@ -471,7 +471,7 @@ class OutboxTests(AgentTestCase):
         row, eid = self._event(a)
         res = MagicMock(status_code=200, content=b"{}")
         res.json.return_value = {"acknowledged": True, "eventId": eid}
-        with patch("agent.requests.patch", return_value=res):
+        with patch("agent.cloud_http.patch", return_value=res):
             self.assertTrue(a._deliver(row, eid, "http://x/y", "PATCH", {"eventId": eid}))
         self.assertEqual(db.get_outbox_stats()["pending_events"], 0)
 
@@ -669,7 +669,7 @@ class HeartbeatPayloadTests(AgentTestCase):
         ok = MagicMock(status_code=200)
         ok.json.return_value = {"kyoceraPaper": 200, "canonPaper": 100}
         with patch.object(a, "_get_printer_states", return_value=states), \
-             patch("agent.requests.post", side_effect=lambda url, data=None, **k: sent.append((url, json.loads(data))) or ok):
+             patch("agent.cloud_http.post", side_effect=lambda url, data=None, **k: sent.append((url, json.loads(data))) or ok):
             a.send_heartbeat()
         admin = [p for (u, p) in sent if u.endswith("/api/agent/heartbeat")][0]
         k, c = admin["printers"]

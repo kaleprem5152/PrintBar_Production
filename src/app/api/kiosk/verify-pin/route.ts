@@ -22,6 +22,8 @@ import { db } from "@/db";
 import { auditEvents, orders } from "@/db/schema";
 import { clientIpFromHeaders } from "@/lib/server/security";
 import { requireKioskSession } from "@/lib/server/kiosk-identity";
+import { announceJob } from "@/lib/server/job-signal";
+import { preparePrintFiles } from "@/lib/server/print-ready";
 import { pinMatchesOrder, resetPinAttempts } from "@/lib/server/kiosk-orders";
 import {
   findByOrderId,
@@ -207,6 +209,8 @@ export async function POST(req: Request) {
   });
   if (!moved.ok || moved.noop) return miss("lost_race_or_not_paid", o.orderId);
   const updated = moved.order;
+  announceJob();
+  void preparePrintFiles(updated); // normally ready since the order was made; joins or restarts that work otherwise
 
   await resetPinAttempts(o.orderId).catch(() => {});
   await finalize({ outcome: "accepted", status: "paid_to_pin_accepted" }, o.orderId);
