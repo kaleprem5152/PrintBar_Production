@@ -30,6 +30,7 @@ STRICT RULES:
   by the agent from the cloud counter). They are never merged.
 - No fabricated toner/paper values: unknown stays None.
 """
+import http.client
 import socket
 import subprocess
 import re
@@ -91,6 +92,9 @@ _REASON_PRIORITY: List[Tuple[str, str]] = [
     ("media-low",           STATE_LOW_PAPER),
 ]
 _REASON_MAP = dict(_REASON_PRIORITY)  # backwards-compatible view
+
+# printer-input-tray names of trays that are fed by hand, not the normal paper supply.
+_SIDE_TRAY = re.compile(r"multi|by-?pass|manual|^mp|^auto$", re.I)
 
 _USB_VENDORS = {"kyocera": ("0482", "kyocera"), "canon": ("04a9", "canon")}
 
@@ -193,6 +197,9 @@ class PrinterMonitor:
             r9100 = self._check_tcp(host, 9100)
             result["methods"]["tcp631"], result["methods"]["tcp9100"] = r631, r9100
             reachable = r631 or r9100
+            port = self._port_of_uri(device_uri)
+            if not reachable and port not in (None, 631, 9100):   # e.g. secure IPP on 443
+                reachable = self._check_tcp(host, port)
         if is_usb or (not host and not device_uri):
             usb = self._check_usb(printer_id, device_uri)
             result["methods"]["usb"] = usb
@@ -216,6 +223,7 @@ class PrinterMonitor:
             return result
 
         # 3. IPP attributes from the printer itself (only network printers)
+        ipp_reason = ""
         if host:
             ipp_info = self._check_ipp_status(host, device_uri=device_uri)
             if ipp_info.get("parse_error"):
@@ -261,6 +269,7 @@ class PrinterMonitor:
                     return result
             else:
                 result["methods"]["ipp"] = "failed"
+                ipp_reason = ipp_info.get("reason") or ""
 
         # 4. SNMP (optional)
         if host:
@@ -274,7 +283,7 @@ class PrinterMonitor:
         result.update(
             state=STATE_ONLINE,
             source="usb" if is_usb and not host else "tcp",
-            reason="Reachable, but the printer did not return its status (IPP unavailable). Not verified ready.",
+            reason=ipp_reason or "Reachable, but the printer did not return its status (IPP unavailable). Not verified ready.",
         )
         return result
 
@@ -289,6 +298,16 @@ class PrinterMonitor:
             return parsed.hostname or ""
         except ValueError:
             return ""
+
+    @staticmethod
+    def _port_of_uri(uri: str) -> Optional[int]:
+        """TCP port of an ipp(s):// queue address, None for anything else."""
+        try:
+            parsed = urlparse(uri or "")
+            default = {"ipp": 631, "ipps": 443}.get(parsed.scheme)
+            return (parsed.port or default) if default else None
+        except ValueError:
+            return None
 
     @staticmethod
     def _measured_paper(ipp_info: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -411,6 +430,11 @@ class PrinterMonitor:
         via_tool = ipp_query.printer_attributes_ipptool(uri)
         if via_tool:
             return via_tool
+        if uri.startswith("ipps://"):
+            # CUPS prints through the same TLS code as ipptool: if ipptool gets no answer, a job would
+            # hang too. So there is no second method here that could wrongly report "ready".
+            return {"success": False, "markers": {},
+                    "reason": "The printer did not answer over secure IPP. Run: sudo printbar repair"}
         raw = self._check_ipp_raw(ip, port)
         if raw.get("success"):
             raw["method"] = "raw-ipp"
@@ -422,27 +446,23 @@ class PrinterMonitor:
             return result
         try:
             ipp_request = self._build_ipp_get_printer_attrs(ip, port)
-            with socket.create_connection((ip, port), timeout=4) as s:
-                http_req = (
-                    f"POST /ipp/print HTTP/1.1\r\n"
-                    f"Host: {ip}:{port}\r\n"
-                    f"Content-Type: application/ipp\r\n"
-                    f"Content-Length: {len(ipp_request)}\r\n"
-                    f"Connection: close\r\n\r\n"
-                ).encode() + ipp_request
-                s.sendall(http_req)
+            conn = http.client.HTTPConnection(ip, port, timeout=4)
+            try:
+                conn.request("POST", "/ipp/print", body=ipp_request,
+                             headers={"Content-Type": "application/ipp", "Connection": "close"})
+                resp = conn.getresponse()
+                status, location = resp.status, resp.getheader("Location") or ""
+                ipp_body = resp.read()
+            finally:
+                conn.close()
 
-                raw = b""
-                while True:
-                    chunk = s.recv(4096)
-                    if not chunk:
-                        break
-                    raw += chunk
-
-            if b"\r\n\r\n" in raw:
-                ipp_body = raw.split(b"\r\n\r\n", 1)[1]
-            else:
-                ipp_body = raw
+            if status == 426 or (300 <= status < 400 and location.lower().startswith(("https:", "ipps:"))):
+                # CUPS does not follow this redirect, so a job on the plain queue could not print either.
+                result["reason"] = "The printer accepts secure IPP only. Run: sudo printbar repair"
+                return result
+            if status != 200:
+                result["reason"] = f"The printer refused the IPP status request (HTTP {status})."
+                return result
 
             parsed = self._parse_ipp_response(ipp_body)
             result.update(parsed)
@@ -553,6 +573,12 @@ class PrinterMonitor:
             r.strip().lower() for r in str(ipp_info.get("printer_state_reasons", "")).split(",") if r.strip()
         ]
         reasons = [r for r in reasons if r != "none" and not r.endswith("-report")]
+        # An empty multipurpose tray is not "out of paper" while a normal tray has some. A stopped
+        # printer is really waiting for paper, and without tray data the printer's word is taken.
+        # Paper in the multipurpose tray does not count: jobs are printed from the main tray.
+        trays = [t for t in ipp_info.get("input_trays") or [] if not _SIDE_TRAY.search(t.get("name") or "")]
+        if state_code != _IPP_STATE_STOPPED and any((t.get("sheets") or 0) > 0 or t.get("some_remaining") for t in trays):
+            reasons = [r for r in reasons if not r.startswith("media-empty")]
         joined = ", ".join(reasons)
 
         for keyword, mapped_state in _REASON_PRIORITY:

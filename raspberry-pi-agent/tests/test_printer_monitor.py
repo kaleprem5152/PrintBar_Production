@@ -134,3 +134,97 @@ def test_get_unified_status_on_ipp_parse_error(monitor):
                 assert st["source"] == "ipp_parse_error"
                 assert "Malformed or truncated IPP response" in st["reason"]
 
+
+
+# --- printers that accept secure IPP only (Kyocera PA3500x) ----------------------------------------
+
+def _http_printer(status, headers=(), body=b""):
+    """A one-thread HTTP server standing in for the printer's port 631. Returns (server, port)."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            self.send_response(status)
+            for k, v in headers:
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+            self.close_connection = True
+
+        def log_message(self, *args):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, srv.server_address[1]
+
+
+def _idle_body():
+    import struct
+    return (struct.pack(">HHI", 0x0101, 0, 1) + b"\x04"
+            + b"\x23" + struct.pack(">H", 13) + b"printer-state" + struct.pack(">HI", 4, 3) + b"\x03")
+
+
+def test_redirect_to_https_is_named_and_never_ready(monitor):
+    srv, port = _http_printer(307, [("Location", "https://192.168.1.101:443/ipp/print"), ("Content-Length", "0")])
+    try:
+        info = monitor._check_ipp_raw("127.0.0.1", port)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert info["success"] is False and not info.get("parse_error")
+    assert "secure IPP only" in info["reason"]
+    with patch.object(monitor, "_check_cups_queue", return_value={"state": "idle", "reason": ""}), \
+         patch.object(monitor, "_check_tcp", return_value=True), \
+         patch.object(monitor, "_check_ipp_status", return_value=info):
+        st = monitor.get_unified_status("kyocera", "192.168.1.101", "PRINTBAR_KYOCERA")
+    assert st["state"] == STATE_ONLINE
+    assert "secure IPP only" in st["reason"]
+
+
+def test_raw_ipp_reads_chunked_replies(monitor):
+    body = _idle_body()
+    chunked = b"%x\r\n%s\r\n0\r\n\r\n" % (len(body), body)
+    srv, port = _http_printer(200, [("Content-Type", "application/ipp"), ("Transfer-Encoding", "chunked")], chunked)
+    try:
+        info = monitor._check_ipp_raw("127.0.0.1", port)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert info["success"] is True and info["printer_state"] == 3
+
+
+def test_secure_queue_without_ipptool_answer_has_no_second_method(monitor):
+    # CUPS would hang the same way, so nothing else may report this printer as ready.
+    with patch("printer_monitor.ipp_query.printer_attributes_ipptool", return_value=None) as tool, \
+         patch.object(monitor, "_check_ipp_raw") as raw:
+        info = monitor._check_ipp_status("192.168.1.101", device_uri="ipps://192.168.1.101:443/ipp/print")
+    assert tool.call_args[0][0] == "ipps://192.168.1.101:443/ipp/print"
+    raw.assert_not_called()
+    assert info["success"] is False and "secure IPP" in info["reason"]
+
+
+def test_secure_only_printer_is_reachable_on_443(monitor):
+    queue = {"state": "idle", "reason": "", "device_uri": "ipps://192.168.1.101:443/ipp/print"}
+    with patch.object(monitor, "_check_cups_queue", return_value=queue), \
+         patch.object(monitor, "_check_tcp", side_effect=lambda ip, port, timeout=3.0: port == 443), \
+         patch.object(monitor, "_check_ipp_status", return_value={"success": True, "printer_state": 3}):
+        assert monitor.get_unified_status("kyocera", "192.168.1.101", "PRINTBAR_KYOCERA")["state"] == STATE_READY
+
+
+@pytest.mark.parametrize("state,main_sheets,expected", [
+    (3, 120, STATE_READY),       # only the multipurpose tray is empty
+    (4, 120, STATE_PRINTING),
+    (3, 0, STATE_PAPER_OUT),     # the main tray is empty: sheets in the multipurpose tray do not help
+    (3, None, STATE_PAPER_OUT),  # level not reported: take the printer's word
+    (5, 120, STATE_PAPER_OUT),   # stopped: the printer is waiting for paper
+])
+def test_empty_multipurpose_tray_is_not_paper_out(monitor, state, main_sheets, expected):
+    info = {"printer_state": state, "printer_state_reasons": "media-empty-warning",
+            "input_trays": [{"name": "Tray 1", "sheets": main_sheets},
+                            {"name": "Multi Purpose Tray", "sheets": 50 if main_sheets == 0 else 0}]}
+    assert monitor._classify_ipp(info) == expected
