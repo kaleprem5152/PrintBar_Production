@@ -286,7 +286,7 @@ export function DocPreview({
             <div className="mt-16 max-w-[280px] rounded-2xl bg-white p-6 text-center shadow-sm">
               <Icon name="file" size={32} className="mx-auto text-mute" />
               <p className="mt-3 font-semibold">Preview not available for .doc files</p>
-              <p className="mt-1 text-sm text-mute">The page count is estimated. For an exact preview, save the file as PDF or DOCX.</p>
+              <p className="mt-1 text-sm text-mute">The file will print normally. To check the layout first, save it as PDF and upload that.</p>
             </div>
           )}
         </div>

@@ -69,6 +69,7 @@ export function Workspace({ cfg }: { cfg: Cfg }) {
           name: r.name,
           pages: r.pages,
           estimated: !!r.estimated,
+          ...(r.landscape === undefined ? {} : { landscape: r.landscape }),
         });
         setActiveId((cur) => cur ?? doc.localId);
       } catch (e) {
