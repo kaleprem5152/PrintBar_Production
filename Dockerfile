@@ -28,6 +28,9 @@ ENV NEXT_TELEMETRY_DISABLED=1
 ENV PORT=3000
 ENV HOSTNAME="0.0.0.0"
 
+# qpdf opens protected PDFs before printing (src/lib/server/pdf-unlock.ts)
+RUN apk add --no-cache qpdf
+
 RUN addgroup --system --gid 1001 nodejs
 RUN adduser --system --uid 1001 nextjs
 

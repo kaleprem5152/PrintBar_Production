@@ -11,7 +11,7 @@ import { db } from "@/db";
 import { devicePrintJobs, orders } from "@/db/schema";
 import { authenticateDevice } from "@/lib/server/device-auth";
 import { getStoredFile } from "@/lib/server/files";
-import { convertImageToPdf, imposeDocument } from "@/lib/server/imposition";
+import { imposeFile } from "@/lib/server/imposition";
 import type { PagesPerSheet } from "@/lib/pricing";
 
 export const dynamic = "force-dynamic";
@@ -80,21 +80,14 @@ export async function GET(req: Request, ctx: Params) {
 
   const ext = stored.ext.toLowerCase();
 
-  // If the document is an image or PDF, impose with customer's exact N-up & range settings
-  try {
-    let pdfBytes: Uint8Array | null = null;
-
-    if (ext === "jpg" || ext === "jpeg" || ext === "png") {
-      pdfBytes = await convertImageToPdf(new Uint8Array(stored.buffer), ext as "jpg" | "png" | "jpeg");
-    } else if (ext === "pdf") {
-      pdfBytes = new Uint8Array(stored.buffer);
-    }
-
-    if (pdfBytes) {
-      const imposed = await imposeDocument(pdfBytes, {
+  // PDFs and pictures: serve the finished sheets (page range, pages per sheet, orientation applied).
+  if (ext === "pdf" || ext === "jpg" || ext === "jpeg" || ext === "png") {
+    try {
+      const imposed = await imposeFile(new Uint8Array(stored.buffer), ext, {
         pagesPerSheet: (order.pagesPerSheet ?? 1) as PagesPerSheet,
         pageRange: docMeta.range,
-        orientation: order.orientation as "portrait" | "landscape",
+        orientation: order.orientation,
+        sides: order.sides,
       });
 
       return new Response(Buffer.from(imposed.pdfBytes), {
@@ -108,10 +101,16 @@ export async function GET(req: Request, ctx: Params) {
           "X-PrintBar-Imposed":  "1",
         },
       });
+    } catch (imposeErr) {
+      console.warn(`[files] Imposition failed for ${docId}:`, (imposeErr as Error).message);
+      // The original file is only a fair substitute when the customer changed nothing. With a page range, layout or
+      // landscape it would print something they did not order, so refuse: nothing was printed yet and the agent
+      // reports a pre-print failure, which refunds automatically.
+      const plain = ext === "pdf" && !docMeta.range && (order.pagesPerSheet ?? 1) === 1 && order.orientation === "portrait";
+      if (!plain) {
+        return Response.json({ error: "This document could not be prepared with the chosen print settings." }, { status: 422 });
+      }
     }
-  } catch (imposeErr) {
-    console.warn(`[files] Imposition fallback for ${docId}:`, (imposeErr as Error).message);
-    // Fall back cleanly to original buffer if imposition encountered an unsupported feature
   }
 
   const mimeType = MIME_MAP[stored.ext] ?? "application/octet-stream";

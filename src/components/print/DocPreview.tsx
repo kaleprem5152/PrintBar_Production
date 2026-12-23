@@ -3,7 +3,8 @@
 import { useEffect, useRef, useState } from "react";
 import { Icon } from "@/components/ui/Icon";
 import { expandRange } from "@/lib/pricing";
-import { fmtSize, type UDoc } from "./types";
+import { placeInSlot, sheetSize, type Size } from "@/lib/sheet-layout";
+import { fmtSize, type Settings, type UDoc } from "./types";
 
 type PdfDoc = { numPages: number; getPage: (n: number) => Promise<PdfPage> };
 type LoadingTask = { promise: Promise<unknown>; destroy?: () => unknown };
@@ -18,8 +19,76 @@ function decode(s: string) {
   return s.replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'");
 }
 
+/** Position of a page or picture on the previewed sheet, as CSS percentages (same maths as the printed file). */
+function slotStyle(item: Size, slot: number, settings: Pick<Settings, "orientation" | "pagesPerSheet">, enlarge: boolean) {
+  const sheet = sheetSize(settings.orientation);
+  const at = placeInSlot(item, slot, settings.pagesPerSheet, settings.orientation, { enlarge });
+  return {
+    left: `${(at.x / sheet.width) * 100}%`,
+    top: `${((sheet.height - at.y - at.height) / sheet.height) * 100}%`,
+    width: `${(at.width / sheet.width) * 100}%`,
+    height: `${(at.height / sheet.height) * 100}%`,
+  };
+}
+
+/** One PDF page, drawn where it will land on the sheet. */
+function PdfCell({
+  pdf,
+  pageNo,
+  slot,
+  sheetPx,
+  orientation,
+  pagesPerSheet,
+}: {
+  pdf: PdfDoc;
+  pageNo: number;
+  slot: number;
+  sheetPx: number;
+} & Pick<Settings, "orientation" | "pagesPerSheet">) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const [size, setSize] = useState<Size | null>(null);
+
+  useEffect(() => {
+    let task: { promise: Promise<void>; cancel: () => void } | null = null;
+    let dead = false;
+    (async () => {
+      const pg = await pdf.getPage(pageNo);
+      const c = canvasRef.current;
+      if (dead || !c) return;
+      const base = pg.getViewport({ scale: 1 });
+      const item = { width: base.width, height: base.height };
+      const at = placeInSlot(item, slot, pagesPerSheet, orientation);
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const vp = pg.getViewport({ scale: (at.width / base.width) * (sheetPx / sheetSize(orientation).width) * dpr });
+      c.width = Math.max(1, Math.floor(vp.width));
+      c.height = Math.max(1, Math.floor(vp.height));
+      setSize(item);
+      task = pg.render({ canvas: c, viewport: vp });
+      try {
+        await task.promise;
+      } catch {
+        /* cancelled */
+      }
+    })();
+    return () => {
+      dead = true;
+      task?.cancel();
+    };
+  }, [pdf, pageNo, slot, sheetPx, orientation, pagesPerSheet]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      className="absolute"
+      style={size ? slotStyle(size, slot, { orientation, pagesPerSheet }, true) : { visibility: "hidden" }}
+    />
+  );
+}
+
 export function DocPreview({
   doc,
+  settings,
+  onShape,
   page,
   setPage,
   zoom,
@@ -27,6 +96,9 @@ export function DocPreview({
   onRemove,
 }: {
   doc: UDoc;
+  settings: Pick<Settings, "orientation" | "pagesPerSheet">;
+  /** Reports whether the document's own pages are landscape, once known. */
+  onShape: (landscape: boolean) => void;
   page: number;
   setPage: (n: number) => void;
   zoom: number;
@@ -34,17 +106,35 @@ export function DocPreview({
   onRemove: () => void;
 }) {
   const box = useRef<HTMLDivElement>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
   const [width, setWidth] = useState(320);
   const [pdf, setPdf] = useState<PdfDoc | null>(null);
   const [state, setState] = useState<"loading" | "ready" | "error">("loading");
   const [text, setText] = useState<string>("");
   const [imgUrl, setImgUrl] = useState<string>("");
+  const [imgSize, setImgSize] = useState<Size | null>(null);
+  const shapeRef = useRef(onShape);
+  useEffect(() => {
+    shapeRef.current = onShape;
+  }, [onShape]);
 
   const total = pdf ? pdf.numPages : doc.pages;
   const selected = doc.useRange ? expandRange(doc.range, doc.pages) : null;
   const pagePrinted = !selected || selected.has(page);
   const navigable = doc.kind === "pdf";
+
+  // The sheet that holds the current page, with the other pages printed next to it.
+  const { orientation } = settings;
+  const pagesPerSheet = pagePrinted ? settings.pagesPerSheet : 1;
+  const current = Math.min(Math.max(1, page), total);
+  const printed = selected ? [...selected].sort((a, b) => a - b) : null;
+  const position = printed ? Math.max(0, printed.indexOf(current)) : current - 1;
+  const first = position - (position % pagesPerSheet);
+  const onSheet = !pagePrinted
+    ? [current]
+    : Array.from({ length: pagesPerSheet }, (_, i) => (printed ? printed[first + i] : first + i + 1)).filter((n) => n && n <= total);
+  const sheet = sheetSize(orientation);
+  const sheetPx = Math.max(120, width - 32) * zoom;
+  const sheetStyle = { width: sheetPx, height: (sheetPx * sheet.height) / sheet.width };
 
   useEffect(() => {
     if (!box.current) return;
@@ -62,6 +152,7 @@ export function DocPreview({
     setPdf(null);
     setText("");
     setImgUrl("");
+    setImgSize(null);
     (async () => {
       try {
         if (doc.kind === "pdf") {
@@ -71,6 +162,9 @@ export function DocPreview({
           task = pdfjs.getDocument({ data }) as unknown as LoadingTask;
           const loaded = (await task.promise) as PdfDoc;
           if (cancelled) return;
+          const box = (await loaded.getPage(1)).getViewport({ scale: 1 });
+          if (cancelled) return;
+          shapeRef.current(box.width > box.height);
           setPdf(loaded);
           setState("ready");
         } else if (doc.kind === "jpg" || doc.kind === "png") {
@@ -106,36 +200,6 @@ export function DocPreview({
       if (url) URL.revokeObjectURL(url);
     };
   }, [doc.localId, doc.file, doc.kind]);
-
-  // Render the current PDF page
-  useEffect(() => {
-    if (!pdf || !canvasRef.current) return;
-    let task: { promise: Promise<void>; cancel: () => void } | null = null;
-    let dead = false;
-    (async () => {
-      const pg = await pdf.getPage(Math.min(Math.max(1, page), pdf.numPages));
-      if (dead || !canvasRef.current) return;
-      const base = pg.getViewport({ scale: 1 });
-      const fit = Math.max(120, width - 32) / base.width;
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const vp = pg.getViewport({ scale: fit * zoom * dpr });
-      const c = canvasRef.current;
-      c.width = Math.floor(vp.width);
-      c.height = Math.floor(vp.height);
-      c.style.width = `${Math.floor(vp.width / dpr)}px`;
-      c.style.height = `${Math.floor(vp.height / dpr)}px`;
-      task = pg.render({ canvas: c, viewport: vp });
-      try {
-        await task.promise;
-      } catch {
-        /* cancelled */
-      }
-    })();
-    return () => {
-      dead = true;
-      task?.cancel();
-    };
-  }, [pdf, page, zoom, width]);
 
   const zi = ZOOMS.indexOf(zoom);
   const stepZoom = (d: number) => setZoom(ZOOMS[Math.min(ZOOMS.length - 1, Math.max(0, (zi < 0 ? 2 : zi) + d))]);
@@ -180,16 +244,31 @@ export function DocPreview({
             </div>
           )}
           {state === "ready" && doc.kind === "pdf" && (
-            <div className="relative">
-              <canvas ref={canvasRef} className="rounded-sm bg-white shadow-[0_8px_30px_rgba(0,0,0,0.18)]" />
+            <div className="relative rounded-sm bg-white shadow-[0_8px_30px_rgba(0,0,0,0.18)]" style={sheetStyle}>
+              {pdf &&
+                onSheet.map((n, slot) => (
+                  <PdfCell key={slot} pdf={pdf} pageNo={n} slot={slot} sheetPx={sheetPx} orientation={orientation} pagesPerSheet={pagesPerSheet} />
+                ))}
               {!pagePrinted && (
                 <span className="absolute left-3 top-3 rounded-full bg-ink/85 px-3 py-1 text-xs font-semibold text-white">Not in print range</span>
               )}
             </div>
           )}
           {state === "ready" && imgUrl && (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img src={imgUrl} alt={doc.name} className="rounded-sm bg-white shadow-[0_8px_30px_rgba(0,0,0,0.18)]" style={{ width: Math.max(120, width - 32) * zoom }} />
+            <div className="relative rounded-sm bg-white shadow-[0_8px_30px_rgba(0,0,0,0.18)]" style={sheetStyle}>
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src={imgUrl}
+                alt={doc.name}
+                onLoad={(e) => {
+                  const { naturalWidth, naturalHeight } = e.currentTarget;
+                  setImgSize({ width: naturalWidth, height: naturalHeight });
+                  shapeRef.current(naturalWidth > naturalHeight);
+                }}
+                className="absolute max-w-none"
+                style={imgSize ? slotStyle(imgSize, 0, settings, false) : { visibility: "hidden" }}
+              />
+            </div>
           )}
           {state === "ready" && doc.kind === "docx" && (
             <div className="bg-white p-8 shadow-[0_8px_30px_rgba(0,0,0,0.18)]" style={{ width: Math.max(220, width - 32) * zoom, fontSize: 12 * zoom }}>

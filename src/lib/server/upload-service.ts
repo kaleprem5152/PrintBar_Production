@@ -5,6 +5,7 @@ import { devices } from "@/db/schema";
 import { DEVICE_ID } from "@/lib/config";
 import { clientIpFromHeaders } from "./security";
 import { createRateLimiter, createUploadService, LIMITS, UploadError } from "./upload-core";
+import { unlockPdf } from "./pdf-unlock";
 import { supabaseStorage } from "./upload-storage";
 import { dbUploadStore } from "./upload-store";
 
@@ -33,6 +34,7 @@ export function uploadService() {
     storage: supabaseStorage,
     rateLimit: createRateLimiter(LIMITS.authorizePerMinute, 60_000),
     precheck: kioskPrecheck,
+    unlockPdf,
   }));
 }
 

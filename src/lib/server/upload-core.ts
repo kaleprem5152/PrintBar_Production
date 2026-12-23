@@ -183,8 +183,11 @@ export function estimatePages(bytes: number): number {
   return Math.max(1, Math.ceil(bytes / 28000));
 }
 
+/** Decrypts a protected PDF, or throws when it needs a password to open. */
+export type UnlockPdf = (bytes: Uint8Array) => Promise<Uint8Array>;
+
 /** Throws UploadError for anything that does not match the declared extension. */
-export async function verifyAndCount(kind: Kind, buf: Buffer): Promise<Verified> {
+export async function verifyAndCount(kind: Kind, buf: Buffer, unlockPdf?: UnlockPdf): Promise<Verified> {
   const sniff = sniffKind(buf);
   const mismatch = () => new UploadError(415, "File content does not match its extension.");
   switch (kind) {
@@ -196,8 +199,19 @@ export async function verifyAndCount(kind: Kind, buf: Buffer): Promise<Verified>
       if (sniff !== "pdf") throw mismatch();
       let pages = 0;
       try {
-        pages = (await PDFDocument.load(buf, { ignoreEncryption: true, updateMetadata: false })).getPageCount();
-      } catch {
+        const opts = { ignoreEncryption: true, updateMetadata: false };
+        let doc = await PDFDocument.load(buf, opts);
+        // Refused here, before payment, if it cannot be opened: it could never be printed.
+        if (doc.isEncrypted) {
+          const unlocked = await unlockPdf?.(buf).catch(() => null);
+          if (!unlocked) {
+            throw new UploadError(422, "This PDF is locked with a password. Please save a copy without the password and upload that.");
+          }
+          doc = await PDFDocument.load(unlocked, opts);
+        }
+        pages = doc.getPageCount();
+      } catch (e) {
+        if (e instanceof UploadError) throw e;
         pages = 0;
       }
       if (!pages) {
@@ -277,6 +291,7 @@ export type ServiceDeps = {
   rateLimit?: (key: string) => boolean;
   /** Optional gate (maintenance / out of paper). Throw UploadError to refuse. */
   precheck?: () => Promise<void>;
+  unlockPdf?: UnlockPdf;
   maxConcurrentFinalizes?: number;
   finalizeQueueTimeoutMs?: number;
 };
@@ -403,7 +418,7 @@ export function createUploadService(deps: ServiceDeps) {
       }
       let v: Verified;
       try {
-        v = await verifyAndCount(kind, buf);
+        v = await verifyAndCount(kind, buf, deps.unlockPdf);
       } catch (e) {
         if (e instanceof UploadError) await discard(row, `invalid:${e.status}`);
         throw e;

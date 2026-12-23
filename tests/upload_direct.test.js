@@ -352,3 +352,14 @@ test("no buffered upload path remains and the service key never reaches client c
 test("hashToken is stable sha256", () => {
   assert.equal(hashToken("a"), "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb");
 });
+
+test("protected PDFs: counted when they can be unlocked, refused before payment when they cannot", async () => {
+  const d = await PDFDocument.create();
+  d.addPage(); d.addPage();
+  const plain = await d.save({ useObjectStreams: false });
+  // Only the /Encrypt entry matters here; decrypting itself is qpdf's job.
+  const locked = Buffer.from(Buffer.from(plain).toString("latin1").replace(/trailer\s*<</, "trailer\n<< /Encrypt << /Filter /Standard >>"), "latin1");
+  await assert.rejects(verifyAndCount("pdf", locked), (e) => e instanceof UploadError && e.status === 422 && /password/.test(e.message));
+  await assert.rejects(verifyAndCount("pdf", locked, async () => { throw new Error("needs password"); }), /password/);
+  assert.deepEqual(await verifyAndCount("pdf", locked, async () => plain), { pages: 2, estimated: false });
+});

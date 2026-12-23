@@ -6,6 +6,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon, Logo } from "@/components/ui/Icon";
 import { ALLOWED_EXT, rupees } from "@/lib/config";
 import { calculatePrintQuote, parsePageRange } from "@/lib/pricing";
+import { suggestOrientation } from "@/lib/sheet-layout";
 import { createUploadClient, type UploadClient, type UploadHandle } from "@/lib/upload-client";
 import { DocPreview } from "./DocPreview";
 import { PaymentSheet } from "./PaymentSheet";
@@ -21,7 +22,7 @@ export function Workspace({ cfg }: { cfg: Cfg }) {
   const [page, setPage] = useState(1);
   const [zoom, setZoom] = useState(1);
   const [drag, setDrag] = useState(false);
-  const [settings, setSettings] = useState<Settings>({
+  const [chosen, setSettings] = useState<Settings>({
     colorMode: "bw",
     copies: 1,
     paperSize: cfg.hardware.paperSizes[0] ?? "A4",
@@ -29,6 +30,8 @@ export function Workspace({ cfg }: { cfg: Cfg }) {
     orientation: "portrait",
     pagesPerSheet: 1,
   });
+  // Until the customer picks an orientation, use the one that prints their pages largest.
+  const [orientationPicked, setOrientationPicked] = useState(false);
   const [order, setOrder] = useState<{ orderId: string; token: string; amount: number } | null>(null);
   const [creating, setCreating] = useState(false);
   const [notice, setNotice] = useState("");
@@ -40,6 +43,13 @@ export function Workspace({ cfg }: { cfg: Cfg }) {
   const ready = docs.filter((d) => d.status === "ready");
   const uploading = docs.some((d) => d.status === "uploading");
   const active = docs.find((d) => d.localId === activeId && d.status === "ready") ?? ready[0] ?? null;
+
+  // Settings apply to all files, so the first file decides (not whichever one is being previewed).
+  const firstLandscape = ready[0]?.landscape;
+  const settings = useMemo<Settings>(
+    () => (orientationPicked ? chosen : { ...chosen, orientation: suggestOrientation(!!firstLandscape, chosen.pagesPerSheet) }),
+    [chosen, orientationPicked, firstLandscape],
+  );
 
   const patch = useCallback((id: string, p: Partial<UDoc>) => setDocs((ds) => ds.map((d) => (d.localId === id ? { ...d, ...p } : d))), []);
 
@@ -416,11 +426,24 @@ export function Workspace({ cfg }: { cfg: Cfg }) {
           {/* Preview then settings, directly below */}
           {active && (
             <>
-              <DocPreview doc={active} page={page} setPage={setPage} zoom={zoom} setZoom={setZoom} onRemove={() => removeDoc(active)} />
+              <DocPreview
+                doc={active}
+                settings={settings}
+                onShape={(landscape) => patch(active.localId, { landscape })}
+                page={page}
+                setPage={setPage}
+                zoom={zoom}
+                setZoom={setZoom}
+                onRemove={() => removeDoc(active)}
+              />
               <SettingsPanel
                 cfg={cfg}
                 settings={settings}
                 setSettings={setSettings}
+                onOrientation={(orientation) => {
+                  setOrientationPicked(true);
+                  setSettings({ ...settings, orientation });
+                }}
                 doc={active}
                 updateDoc={(p) => patch(active.localId, p)}
                 multi={ready.length > 1}
