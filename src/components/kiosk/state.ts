@@ -300,6 +300,8 @@ export function reduce(s: KioskState, e: KioskEvent): KioskState {
       return s.modal ? fresh(s) : s;
 
     case "OPEN_BREAK":
+      // The job is already with the printer on the summary, so a short one could finish before Continue is pressed.
+      if (s.screen === "summary" && s.order && !s.pending && !s.modal) return go(s, "preparing", { onBreak: true });
       return (s.screen === "preparing" || s.screen === "printing") && !s.modal && !s.onBreak ? { ...s, onBreak: true } : s;
 
     case "CLOSE_BREAK":
@@ -449,6 +451,8 @@ export type ActionSpec = {
   event: KioskEvent;
 };
 
+const breakAction: ActionSpec = { id: "break", label: "Free your mind while we print", disabled: false, variant: "primary", event: { type: "OPEN_BREAK" } };
+
 /** Buttons of the current screen (or the leave-confirmation modal). Every enabled action has a real event. */
 export function actionsFor(s: KioskState): ActionSpec[] {
   if (s.modal === "leave") {
@@ -484,12 +488,12 @@ export function actionsFor(s: KioskState): ActionSpec[] {
         { id: "continue", label: "Checking PIN...", disabled: true, variant: "primary", event: { type: "SUBMIT_PIN" } },
       ];
     case "summary":
-      return [home(), { id: "continue", label: "Continue", disabled: !s.order || !!s.pending, hint: "Enter", variant: "primary", event: { type: "CONTINUE" } }];
+      return [home(), { ...breakAction, variant: "secondary", disabled: !s.order || !!s.pending }, { id: "continue", label: "Continue", disabled: !s.order || !!s.pending, hint: "Enter", variant: "primary", event: { type: "CONTINUE" } }];
     case "print_confirm":
       return [home("Home", true), { id: "confirm", label: "Sending to printer...", disabled: true, variant: "primary", event: { type: "CONTINUE" } }];
     case "preparing":
     case "printing":
-      return [home("Leave screen"), { id: "break", label: "Free your mind while we print", disabled: false, variant: "primary", event: { type: "OPEN_BREAK" } }];
+      return [home("Leave screen"), breakAction];
     case "completed":
       return [{ id: "home", label: "Done", disabled: false, hint: "Enter", variant: "primary", event: { type: "RESET" } }];
     case "failed":

@@ -6,6 +6,7 @@ import { COMPLETED_RETURN_S, RATED_RETURN_S, idleDecision, secondsUntilReset } f
 import { usePrintProgress } from "@/lib/use-print-progress";
 import { parseStars } from "@/lib/rating";
 import type { Rating } from "./types";
+import { countNewer, shouldReload } from "./update";
 import { KIOSK_KEY_EVENT, keyEventToInput, parseExternalKeyName, shouldPreventDefaultForInput, type KioskInput } from "./input";
 import { BreakScreen } from "./BreakScreen";
 import {
@@ -54,7 +55,7 @@ function setInputMode(root: HTMLElement | null, mode: "touch" | "keys") {
   if (root) root.dataset.input = mode;
 }
 
-export function KioskApp() {
+export function KioskApp({ build = null }: { build?: string | null }) {
   const [state, dispatch] = useReducer(reduce, undefined, initialState);
   // Only used to build the QR code in a client effect, never rendered as markup (no hydration mismatch).
   const [origin] = useState(() => (typeof window === "undefined" ? "https://printbar.example" : window.location.origin));
@@ -79,12 +80,15 @@ export function KioskApp() {
   /* ---------- printer + network heartbeat ---------- */
   useEffect(() => {
     let alive = true;
+    let newer = 0;
     const beat = async () => {
       const r = await statusRequest();
       if (!alive) return;
       if (r.kind === "status") {
         dispatch({ type: "ONLINE", online: true });
         dispatch({ type: "PRINTER", state: r.printer });
+        newer = countNewer(newer, build, r.build ?? null);
+        if (shouldReload(newer, stateRef.current.screen, Date.now() - lastActivity.current)) window.location.replace("/kiosk");
       } else if ("unauthorized" in r && r.unauthorized) {
         // Kiosk session revoked/expired: the server decides where /kiosk goes next.
         window.location.replace("/kiosk");
@@ -98,7 +102,7 @@ export function KioskApp() {
       alive = false;
       clearInterval(id);
     };
-  }, []);
+  }, [build]);
 
   /* ---------- price card: refreshed periodically; a failed fetch clears it (no stale price shown) ---------- */
   useEffect(() => {

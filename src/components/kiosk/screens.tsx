@@ -440,10 +440,10 @@ export function SummaryScreen({ order, printer, online, actions, onAction }: Com
             </dl>
           </div>
         </div>
-        <div className="flex flex-col justify-center gap-5">
-          <div className="rounded-[36px] bg-[#0f1217] p-9 text-white">
+        <div className="flex flex-col justify-center gap-4">
+          <div className="rounded-[36px] bg-[#0f1217] p-7 text-white">
             <p className="text-[24px] font-medium text-white/75">Price paid</p>
-            <p className="mt-3 text-[92px] font-semibold leading-none tabular-nums tracking-tight">{rupees(order.amount)}</p>
+            <p className="mt-3 text-[76px] font-semibold leading-none tabular-nums tracking-tight">{rupees(order.amount)}</p>
             <p className="mt-5 flex items-center gap-2.5 text-[22px] text-white/75">
               <Icon name="check" size={24} strokeWidth={3} /> Nothing more to pay
             </p>
@@ -452,6 +452,7 @@ export function SummaryScreen({ order, printer, online, actions, onAction }: Com
             Your job is already with this kiosk&apos;s printer. Continue to follow it.
           </p>
           <Act id="continue" actions={actions} onAction={onAction} look="accent" icon="arrow" className="h-[112px] w-full text-[36px]" />
+          <Act id="break" actions={actions} onAction={onAction} look="ink" className="h-[84px] w-full px-4 text-[25px]" />
           <Act id="home" actions={actions} onAction={onAction} look="ghost" className="h-[84px] w-full text-[28px]" />
         </div>
       </div>
