@@ -10,7 +10,7 @@ import { suggestOrientation } from "@/lib/sheet-layout";
 import { createUploadClient, type UploadClient, type UploadHandle } from "@/lib/upload-client";
 import { DocPreview } from "./DocPreview";
 import { loadCashfreeSdk } from "@/lib/cashfree-sdk";
-import { PaymentSheet } from "./PaymentSheet";
+import { PaymentSheet, type PayableOrder } from "./PaymentSheet";
 import { SettingsPanel } from "./Settings";
 import { UploadPanel } from "./UploadPanel";
 import { fmtSize, type Cfg, type Settings, type UDoc } from "./types";
@@ -34,7 +34,7 @@ export function Workspace({ cfg }: { cfg: Cfg }) {
   });
   // Until the customer picks an orientation, use the one that prints their pages largest.
   const [orientationPicked, setOrientationPicked] = useState(false);
-  const [order, setOrder] = useState<{ orderId: string; token: string; amount: number } | null>(null);
+  const [order, setOrder] = useState<PayableOrder | null>(null);
   const [creating, setCreating] = useState(false);
   const [notice, setNotice] = useState("");
   const [payOpen, setPayOpen] = useState(false);
@@ -212,7 +212,7 @@ export function Workspace({ cfg }: { cfg: Cfg }) {
       const j = await r.json();
       if (!r.ok) throw new Error(j.error || "Could not create your order.");
       if (j.amount !== amount) setNotice(`Total confirmed by PrintBar: ${rupees(j.amount)}.`);
-      setOrder({ orderId: j.orderId, token: j.token, amount: j.amount });
+      setOrder({ orderId: j.orderId, token: j.token, amount: j.amount, payment: j.payment });
       setPayOpen(true);
     } catch (e) {
       setNotice(e instanceof Error ? e.message : "Something went wrong.");

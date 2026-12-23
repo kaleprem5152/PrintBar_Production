@@ -34,3 +34,12 @@ test("the sheet starts pay() inside the tap: nothing is awaited before it", () =
   assert.ok(body.length > 0);
   assert.doesNotMatch(body, /await/);
 });
+
+test("the sheet opens complete: a new order carries its quote and Cashfree mode, and the sheet uses them before any status answer", () => {
+  const read = (p) => readFileSync(new URL(`../src/${p}`, import.meta.url), "utf8");
+  assert.match(read("app/api/orders/route.ts"), /payment: paymentView\(toPublic\(row, false\)\)/);
+  assert.match(read("components/print/Workspace.tsx"), /payment: j\.payment/);
+  const sheet = read("components/print/PaymentSheet.tsx");
+  assert.match(sheet, /\(status \?\? order\.payment\)\?\.gatewayEnv/);
+  assert.match(sheet, /\(status \?\? order\.payment\)\?\.quote/);
+});

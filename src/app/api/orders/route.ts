@@ -13,7 +13,8 @@ import type { OrderDoc } from "@/db/schema";
 import { HARDWARE } from "@/lib/config";
 import { calculatePrintQuote, limitErrors, type PagesPerSheet } from "@/lib/pricing";
 import { readChargePricing } from "@/lib/server/active-pricing";
-import { createOrderRecord, logAuditEvent } from "@/lib/server/orders";
+import { createOrderRecord, logAuditEvent, toPublic } from "@/lib/server/orders";
+import { paymentView } from "@/lib/server/payment-view";
 import { preparePrintFiles } from "@/lib/server/print-ready";
 import { readMeta, type FileMeta } from "@/lib/server/files";
 import { hashToken } from "@/lib/server/upload-core";
@@ -178,5 +179,7 @@ export async function POST(req: Request) {
     // true when a .doc/.docx page count is an estimate (see docs/PRODUCTION_READINESS.md "Page counts").
     hasEstimatedPages,
     quote,
+    // Everything the payment sheet needs to open complete, without waiting for its first status request.
+    payment: paymentView(toPublic(row, false)),
   });
 }
