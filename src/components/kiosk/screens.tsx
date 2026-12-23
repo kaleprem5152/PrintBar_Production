@@ -500,12 +500,14 @@ export function PreparingScreen({ order, printer, online = true, actions, onActi
   );
 }
 
-/* ---------- 08 Printing progress (values straight from the job API) ---------- */
+/* ---------- 08 Printing progress ---------- */
 
-export function PrintingScreen({ order, printer = "ready", online = true, actions, onAction }: Common & { order: KOrder }) {
-  const segs = 25;
-  const progress = Math.max(0, Math.min(100, order.progress));
-  const on = Math.round((progress / 100) * segs);
+/** `percent` is the smoothed bar position (usePrintProgress); page counts are the ones the printer confirmed. */
+
+export function PrintingScreen({ order, printer = "ready", online = true, actions, onAction, percent = order.progress }: Common & { order: KOrder; percent?: number }) {
+  const bar = Math.max(0, Math.min(100, percent));
+  const progress = Math.floor(bar);
+  const finished = order.status === "completed";
   return (
     <Shell printer={printer} printing online={online} step={2}>
       <div className="grid h-full grid-cols-[1fr_380px] gap-12 pb-10 pl-12 pr-10">
@@ -522,18 +524,27 @@ export function PrintingScreen({ order, printer = "ready", online = true, action
             <span className="pb-2 text-[72px] font-semibold text-[#9aa0a9]">%</span>
             <span className="mb-4 ml-4 text-[28px] font-medium" style={{ color: MUTED }}>completed</span>
           </div>
-          <div className="mt-9 flex gap-[5px]" role="progressbar" aria-label="Print progress" aria-valuenow={progress} aria-valuemin={0} aria-valuemax={100}>
-            {Array.from({ length: segs }).map((_, i) => (
-              <span key={i} className="h-[36px] flex-1 rounded-[6px] transition-colors duration-500" style={{ background: i < on ? "#f2542d" : "#dfe2e7" }} />
-            ))}
+          <div className="mt-9 h-[36px] overflow-hidden rounded-[12px] bg-[#dfe2e7]" role="progressbar" aria-label="Print progress" aria-valuenow={progress} aria-valuemin={0} aria-valuemax={100}>
+            <div
+              className={`h-full rounded-[12px] bg-[#f2542d] transition-[width] duration-200 ease-linear ${online && !finished ? "bar-moving" : ""}`}
+              style={{ width: `${bar}%` }}
+            />
           </div>
           <div className="mt-8 flex items-baseline justify-between">
-            <p className="text-[40px] font-semibold tabular-nums">
-              {order.pagesPrinted} / {order.totalPages} <span className="text-[30px] font-medium" style={{ color: MUTED }}>pages printed</span>
-            </p>
-            <p className="text-[28px] tabular-nums" style={{ color: MUTED }}>
-              {order.pagesRemaining} pages remaining
-            </p>
+            {order.pagesPrinted > 0 ? (
+              <>
+                <p className="text-[40px] font-semibold tabular-nums">
+                  {order.pagesPrinted} / {order.totalPages} <span className="text-[30px] font-medium" style={{ color: MUTED }}>pages printed</span>
+                </p>
+                <p className="text-[28px] tabular-nums" style={{ color: MUTED }}>
+                  {order.pagesRemaining} {order.pagesRemaining === 1 ? "page" : "pages"} remaining
+                </p>
+              </>
+            ) : (
+              <p className="text-[40px] font-semibold tabular-nums">
+                {order.totalPages} <span className="text-[30px] font-medium" style={{ color: MUTED }}>{order.totalPages === 1 ? "page" : "pages"} to print</span>
+              </p>
+            )}
           </div>
           {online ? (
             <p className="mt-6 flex items-center gap-3 text-[24px]" style={{ color: MUTED }}>
@@ -545,7 +556,7 @@ export function PrintingScreen({ order, printer = "ready", online = true, action
         </div>
         <div className="flex min-h-0 flex-col gap-5">
           <div className={`flex min-h-0 flex-1 items-center justify-center ${CARD}`}>
-            <MachineSVG progress={progress / 100} printing state={printer} height={520} />
+            <MachineSVG progress={bar / 100} printing state={printer} height={520} />
           </div>
           <Act id="home" actions={actions} onAction={onAction} look="ghost" className="h-[84px] w-full text-[28px]" />
         </div>

@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import { pollJobRequest, pricingRequest, startJobRequest, statusRequest, verifyPinRequest, type PriceCard } from "./api";
 import { COMPLETED_RETURN_S, idleDecision, secondsUntilReset } from "./idle";
+import { usePrintProgress } from "@/lib/use-print-progress";
 import { KIOSK_KEY_EVENT, keyEventToInput, parseExternalKeyName, shouldPreventDefaultForInput, type KioskInput } from "./input";
 import {
   CompletedScreen,
@@ -189,8 +190,12 @@ export function KioskApp() {
     return () => clearInterval(id);
   }, []);
 
+  /* ---------- smooth progress: a finished job first runs its bar up to 100, then shows Completed ---------- */
+  const { percent, filling } = usePrintProgress(state.order);
+  const view = state.screen === "completed" && filling ? "printing" : state.screen;
+
   /* ---------- completed: auto-return countdown (a screen reset, never a cancel) ---------- */
-  const onCompleted = state.screen === "completed";
+  const onCompleted = view === "completed";
   useEffect(() => {
     if (!onCompleted) return;
     let n = 0;
@@ -299,16 +304,16 @@ export function KioskApp() {
       (modal ?? primary ?? root).focus({ preventScroll: true });
     });
     return () => cancelAnimationFrame(raf);
-  }, [state.screen, state.modal]);
+  }, [view, state.modal]);
 
   /* ---------- render ---------- */
   const onAction = (a: ActionSpec) => dispatch(a.event);
-  const actions = actionsFor({ ...state, modal: null });
+  const actions = actionsFor({ ...state, screen: view, modal: null });
   const common = { printer: state.printer, online: state.online, actions, onAction } as const;
   const order = state.order;
 
   let screen: React.ReactNode;
-  switch (state.screen) {
+  switch (view) {
     case "welcome":
       screen = <WelcomeScreen {...common} url={`${origin}/print`} prices={prices} />;
       break;
@@ -344,7 +349,7 @@ export function KioskApp() {
       screen = order ? <PreparingScreen {...common} order={order} /> : <ProblemScreen {...common} kind="order_not_found" />;
       break;
     case "printing":
-      screen = order ? <PrintingScreen {...common} order={order} /> : <ProblemScreen {...common} kind="order_not_found" />;
+      screen = order ? <PrintingScreen {...common} order={order} percent={percent} /> : <ProblemScreen {...common} kind="order_not_found" />;
       break;
     case "completed":
       screen = order ? <CompletedScreen {...common} order={order} secondsLeft={Math.max(0, COMPLETED_RETURN_S - tick)} /> : <ProblemScreen {...common} kind="order_not_found" />;
@@ -355,7 +360,7 @@ export function KioskApp() {
 
   return (
     <div ref={rootRef} tabIndex={-1} className="relative h-[800px] w-[1280px] overflow-hidden" style={{ outline: "none" }}>
-      <div key={state.screen === "verifying" ? "pin" : state.screen} className="animate-fade-in h-full w-full" inert={!!state.modal}>
+      <div key={view === "verifying" ? "pin" : view} className="animate-fade-in h-full w-full" inert={!!state.modal}>
         {screen}
       </div>
       {state.idleWarning && <IdleWarning seconds={idleLeft} />}
