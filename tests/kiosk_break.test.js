@@ -2,7 +2,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { actionsFor, enterAction, escapeAction, initialState, reduce } from "../src/components/kiosk/state.ts";
+import { actionsFor, enterAction, escapeAction, initialState, reduce, shouldPollOrder } from "../src/components/kiosk/state.ts";
+import { countNewer, shouldReload } from "../src/components/kiosk/update.ts";
 import { FIELD_W, STACK_FULL, TRAY_W, advance, aim, newField } from "../src/components/kiosk/pageCatch.ts";
 
 const order = (status) => ({
@@ -22,7 +23,29 @@ test("the break opens only while the job is preparing or printing, and Back retu
     assert.equal(b.screen, screen, "the job keeps its own screen underneath");
     assert.deepEqual(reduce(b, escapeAction(b).event), s);
   }
-  for (const screen of ["welcome", "pin", "summary", "print_confirm", "completed", "failed"]) assert.equal(open(at(screen, "printing")).onBreak, false);
+  for (const screen of ["welcome", "pin", "print_confirm", "completed", "failed"]) assert.equal(open(at(screen, "printing")).onBreak, false);
+});
+
+test("the break also opens from the summary, so a one-page print does not finish first", () => {
+  const s = at("summary", "claimed");
+  assert.equal(enterAction(s).id, "continue");
+  const b = open(s);
+  assert.deepEqual([b.screen, b.onBreak], ["preparing", true]);
+  assert.ok(shouldPollOrder(b));
+  const done = update(b, "completed");
+  assert.deepEqual([done.screen, done.onBreak], ["completed", true]);
+});
+
+test("the kiosk loads a new deploy by itself, but only when nobody is using it", () => {
+  let n = 0;
+  for (const seen of ["new", "new", "old", "new", "new", "new"]) n = countNewer(n, "old", seen);
+  assert.equal(shouldReload(n, "welcome", 60_000), false, "both servers may answer during a deploy");
+  n = countNewer(n, "old", "new");
+  assert.equal(shouldReload(n, "welcome", 60_000), true);
+  assert.equal(shouldReload(n, "welcome", 1_000), false);
+  for (const screen of ["pin", "summary", "printing", "completed"]) assert.equal(shouldReload(n, screen, 60_000), false);
+  assert.equal(countNewer(0, null, "new"), 0);
+  assert.equal(countNewer(0, "old", null), 0);
 });
 
 test("the break follows the job from preparing to printing to ready", () => {

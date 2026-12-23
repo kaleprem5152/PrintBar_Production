@@ -77,11 +77,14 @@ export async function startJobRequest(orderId: string, action: "start" | "resume
   }
 }
 
-export async function statusRequest(): Promise<StatusResult & { unauthorized?: boolean }> {
+/** `build` is the deploy that answered, for update.ts. */
+export async function statusRequest(): Promise<StatusResult & { unauthorized?: boolean; build?: string | null }> {
   try {
     const r = await fetch("/api/kiosk/status", { cache: "no-store", signal: AbortSignal.timeout(5000) });
     if (r.status === 401) return { kind: "network", unauthorized: true };
-    return mapStatusResponse(r.status, await json(r));
+    const b = await json(r);
+    const build = b && typeof b === "object" ? (b as { build?: unknown }).build : null;
+    return { ...mapStatusResponse(r.status, b), build: typeof build === "string" ? build : null };
   } catch {
     return { kind: "network" };
   }
