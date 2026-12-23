@@ -67,6 +67,13 @@ class PolicyStaticTests(unittest.TestCase):
             self.assertIn(needle, unit)
         self.assertNotRegex(unit, r"EnvironmentFile=-?/etc/printbar/printbar\.env")
 
+    def test_browser_cache_is_permanent_but_the_profile_is_not(self):
+        unit = read("printbar-kiosk.service")
+        self.assertIn("CacheDirectory=printbar-kiosk\n", unit)
+        self.assertIn("CacheDirectoryMode=0700", unit)
+        self.assertIn('PROFILE_DIR="${PB_KIOSK_RUN_DIR:-/run/printbar-kiosk}/profile"', read("start-kiosk.sh"))
+        self.assertIn("/var/cache/printbar-kiosk", read("uninstall.sh"))
+
     def test_maintenance_path_unit_restarts_kiosk_and_is_wired_everywhere(self):
         path_unit = read("printbar-kiosk-maintenance.path")
         self.assertIn("PathChanged=/etc/printbar/kiosk-maintenance", path_unit)
@@ -133,6 +140,36 @@ class KioskScriptBehaviour(unittest.TestCase):
         # No display in the test environment: it must reach the display check (exit 1) AFTER choosing offline mode.
         self.assertIn("Showing the offline page", r.stderr)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+
+    def _chromium_args(self, cache_dir):
+        """Start online with a fake Chromium that prints its arguments."""
+        fake, run = self.tmp / "fakebin", self.tmp / "run"
+        fake.mkdir()
+        run.mkdir()
+        (run / "url").write_text("https://x.invalid/launch\n")
+        for name in ("chromium-browser", "chromium", "google-chrome"):
+            (fake / name).write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$@\"\n", newline="\n")
+            (fake / name).chmod(0o755)
+        env = dict(os.environ, PB_KIOSK_MAINTENANCE_FLAG=_posix(self.tmp / "none"), PB_KIOSK_RUN_DIR=_posix(run),
+                   XDG_RUNTIME_DIR=_posix(self.tmp / "xdg"), DISPLAY=":0", CACHE_DIRECTORY=_posix(cache_dir))
+        cmd = f"export PATH='{_posix(fake)}':\"$PATH\"; exec bash '{_posix(AGENT_DIR / 'start-kiosk.sh')}'"
+        r = subprocess.run([BASH, "-c", cmd], capture_output=True, text=True, env=env, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.splitlines(), r.stderr
+
+    def test_browser_cache_goes_to_the_systemd_cache_directory(self):
+        cache = self.tmp / "cache"
+        cache.mkdir()
+        args, _ = self._chromium_args(cache)
+        self.assertIn(f"--disk-cache-dir={_posix(cache)}", args)
+        self.assertTrue(any(a.startswith("--disk-cache-size=") for a in args))
+        self.assertEqual(args[-1], "https://x.invalid/launch")
+
+    def test_missing_cache_directory_still_starts_the_browser(self):
+        args, err = self._chromium_args(self.tmp / "absent")
+        self.assertFalse(any(a.startswith("--disk-cache") for a in args))
+        self.assertIn("no permanent browser cache", err)
+        self.assertEqual(args[-1], "https://x.invalid/launch")
 
     # -- offline mode with a fake Chromium / curl on PATH (no real browser, no network) -------------------------
     def _offline_run(self, curl_ok_after=None, probe=True, extra_env=None, url_after=None):

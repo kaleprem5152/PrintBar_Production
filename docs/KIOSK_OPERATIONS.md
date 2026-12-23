@@ -92,4 +92,10 @@ After 2 minutes without a touch or key on the start screen, the kiosk loops a si
 Any touch, click or key only closes it and shows the start screen. It never plays over a customer's screen, a printer fault or
 a lost connection. The film shows the prices, so it stops playing when the active price card differs from
 `src/components/kiosk/idleFilm.ts`; it also shows a QR code to the Railway address. To change it, add a file with a **new
-name** (files in `/media` are cached for a year) and update `idleFilm.ts`. Playback is **unverified on a real unit**.
+name** (files in `/media` are cached for a year) and update `idleFilm.ts`.
+
+The kiosk downloads the film once and keeps it in the browser cache on the SD card (`/var/cache/printbar-kiosk`, agent 4.4.2
+or newer), so restarts and reboots use no mobile data for it. A film with a new name is downloaded once by itself. If the
+cache is missing or damaged, the film is downloaded from the website again (retried after a minute). To empty the cache:
+`sudo systemctl stop printbar-kiosk && sudo rm -rf /var/cache/printbar-kiosk && sudo systemctl start printbar-kiosk`.
+Playback is **unverified on a real unit**.
