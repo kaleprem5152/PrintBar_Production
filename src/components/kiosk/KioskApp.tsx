@@ -1,11 +1,15 @@
 "use client";
 
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
-import { pollJobRequest, pricingRequest, startJobRequest, statusRequest, verifyPinRequest, type PriceCard } from "./api";
-import { COMPLETED_RETURN_S, idleDecision, secondsUntilReset } from "./idle";
+import { pollJobRequest, pricingRequest, rateOrderRequest, startJobRequest, statusRequest, verifyPinRequest, type PriceCard } from "./api";
+import { COMPLETED_RETURN_S, RATED_RETURN_S, idleDecision, secondsUntilReset } from "./idle";
+import { usePrintProgress } from "@/lib/use-print-progress";
+import { parseStars } from "@/lib/rating";
+import type { Rating } from "./types";
+import { countNewer, shouldReload } from "./update";
 import { KIOSK_KEY_EVENT, keyEventToInput, parseExternalKeyName, shouldPreventDefaultForInput, type KioskInput } from "./input";
+import { BreakScreen } from "./BreakScreen";
 import {
-  ActionBar,
   CompletedScreen,
   ConfirmScreen,
   IdleWarning,
@@ -16,7 +20,6 @@ import {
   ProblemScreen,
   ScanScreen,
   SummaryScreen,
-  VerifyingScreen,
   WelcomeScreen,
 } from "./screens";
 import {
@@ -35,6 +38,7 @@ import {
 const RESUME_KEY = "pb_kiosk_resume_order";
 const HEARTBEAT_MS = 2500;
 const POLL_MS = 1000;
+const AUTO_SUBMIT_MS = 250;
 
 function safeSession(op: "get" | "set" | "remove", value?: string): string | null {
   try {
@@ -47,12 +51,17 @@ function safeSession(op: "get" | "set" | "remove", value?: string): string | nul
   return null;
 }
 
-export function KioskApp() {
+function setInputMode(root: HTMLElement | null, mode: "touch" | "keys") {
+  if (root) root.dataset.input = mode;
+}
+
+export function KioskApp({ build = null }: { build?: string | null }) {
   const [state, dispatch] = useReducer(reduce, undefined, initialState);
   // Only used to build the QR code in a client effect, never rendered as markup (no hydration mismatch).
   const [origin] = useState(() => (typeof window === "undefined" ? "https://printbar.example" : window.location.origin));
   const [prices, setPrices] = useState<PriceCard | null>(null);
   const [tick, setTick] = useState(0); // seconds on the Completed screen
+  const completedFor = useRef(0); // same seconds, readable by the timer and by a rating
   const [idleLeft, setIdleLeft] = useState(0);
   const stateRef = useRef(state);
   const lastActivity = useRef(0);
@@ -64,17 +73,22 @@ export function KioskApp() {
   });
   useEffect(() => {
     lastActivity.current = Date.now();
+    // kiosk.css shows key names and the focus ring only while keys are in use.
+    setInputMode(rootRef.current, window.matchMedia("(any-pointer: coarse)").matches ? "touch" : "keys");
   }, []);
 
   /* ---------- printer + network heartbeat ---------- */
   useEffect(() => {
     let alive = true;
+    let newer = 0;
     const beat = async () => {
       const r = await statusRequest();
       if (!alive) return;
       if (r.kind === "status") {
         dispatch({ type: "ONLINE", online: true });
         dispatch({ type: "PRINTER", state: r.printer });
+        newer = countNewer(newer, build, r.build ?? null);
+        if (shouldReload(newer, stateRef.current.screen, Date.now() - lastActivity.current)) window.location.replace("/kiosk");
       } else if ("unauthorized" in r && r.unauthorized) {
         // Kiosk session revoked/expired: the server decides where /kiosk goes next.
         window.location.replace("/kiosk");
@@ -88,7 +102,7 @@ export function KioskApp() {
       alive = false;
       clearInterval(id);
     };
-  }, []);
+  }, [build]);
 
   /* ---------- price card: refreshed periodically; a failed fetch clears it (no stale price shown) ---------- */
   useEffect(() => {
@@ -118,6 +132,14 @@ export function KioskApp() {
       void statusRequest().then((r) => dispatch({ type: "STATUS_RESULT", gen, seq, result: r.kind === "status" ? { kind: "status", printer: r.printer } : { kind: "network" } }));
     }
   }, [state]);
+
+  /* ---------- the fourth digit submits by itself; the short pause lets the last dot appear ---------- */
+  const pinComplete = state.screen === "pin" && enterAction(state)?.event.type === "SUBMIT_PIN";
+  useEffect(() => {
+    if (!pinComplete) return;
+    const id = setTimeout(() => dispatch({ type: "SUBMIT_PIN" }), AUTO_SUBMIT_MS);
+    return () => clearTimeout(id);
+  }, [pinComplete]);
 
   /* ---------- job polling: real progress only; errors are surfaced, never ignored ---------- */
   const polling = shouldPollOrder(state);
@@ -185,15 +207,21 @@ export function KioskApp() {
     return () => clearInterval(id);
   }, []);
 
+  /* ---------- smooth progress: a finished job first runs its bar up to 100, then shows Completed ---------- */
+  const { percent, filling } = usePrintProgress(state.order);
+  // On a break the ready screen (and its countdown) also waits for the break to close, which it does by itself.
+  const view = state.screen === "completed" && (filling || state.onBreak) ? "printing" : state.screen;
+  const closeBreak = useCallback(() => dispatch({ type: "CLOSE_BREAK" }), []);
+
   /* ---------- completed: auto-return countdown (a screen reset, never a cancel) ---------- */
-  const onCompleted = state.screen === "completed";
+  const onCompleted = view === "completed";
   useEffect(() => {
     if (!onCompleted) return;
-    let n = 0;
+    completedFor.current = 0;
     const id = setInterval(() => {
-      n += 1;
-      setTick(n);
-      if (n >= COMPLETED_RETURN_S) dispatch({ type: "RESET" });
+      completedFor.current += 1;
+      setTick(completedFor.current);
+      if (completedFor.current >= COMPLETED_RETURN_S) dispatch({ type: "RESET" });
     }, 1000);
     return () => {
       clearInterval(id);
@@ -201,13 +229,42 @@ export function KioskApp() {
     };
   }, [onCompleted]);
 
+  /* ---------- star rating: saved on the first tap; tapping other stars replaces it ---------- */
+  const [rating, setRating] = useState<Rating | null>(null);
+  const picked = useRef<{ orderId: string; stars: number } | null>(null);
+  const ratingQueue = useRef<Promise<void>>(Promise.resolve());
+  const viewRef = useRef(view);
+  useEffect(() => {
+    viewRef.current = view;
+  });
+  const rate = useCallback((stars: number) => {
+    const orderId = stateRef.current.order?.orderId;
+    if (!orderId || viewRef.current !== "completed") return;
+    const pick = { orderId, stars };
+    picked.current = pick;
+    setRating({ ...pick, status: "saving" });
+    completedFor.current = Math.min(completedFor.current, COMPLETED_RETURN_S - RATED_RETURN_S);
+    setTick(completedFor.current);
+    // One request at a time, so an earlier pick can never overwrite a later one. The next customer's rating
+    // does not call off this one.
+    const wanted = () => picked.current === pick || picked.current?.orderId !== orderId;
+    ratingQueue.current = ratingQueue.current.then(async () => {
+      if (!wanted()) return;
+      const saved = await rateOrderRequest(orderId, stars, wanted);
+      if (picked.current === pick) setRating({ ...pick, status: saved ? "saved" : "failed" });
+    });
+  }, []);
+
   /* ---------- input: keyboard / keypad -> KioskInput -> events ---------- */
   const handleInput = useCallback((i: KioskInput, target: Element | null) => {
     const s = stateRef.current;
     const onButton = !!target && (target.tagName === "BUTTON" || target.tagName === "A");
     switch (i.kind) {
-      case "digit":
+      case "digit": {
+        const stars = parseStars(Number(i.digit));
+        if (viewRef.current === "completed" && stars) return rate(stars);
         return dispatch({ type: "INPUT_DIGIT", digit: i.digit });
+      }
       case "backspace":
         return dispatch({ type: "INPUT_BACKSPACE" });
       case "clear":
@@ -224,8 +281,9 @@ export function KioskApp() {
         return;
       }
       case "nav": {
+        if (s.onBreak) return; // the arrow keys move the tray (BreakScreen)
         const scope = s.modal ? "[data-kiosk-modal]" : "[data-kiosk-actions]";
-        const btns = Array.from(rootRef.current?.querySelectorAll<HTMLButtonElement>(`${scope} button:not(:disabled)`) ?? []);
+        const btns = Array.from(rootRef.current?.querySelectorAll<HTMLButtonElement>(`${scope} [data-kiosk-action]:not(:disabled)`) ?? []);
         if (!btns.length) return;
         const at = btns.indexOf(document.activeElement as HTMLButtonElement);
         const next = i.dir === "next" ? (at + 1) % btns.length : (at - 1 + btns.length) % btns.length;
@@ -233,11 +291,12 @@ export function KioskApp() {
         return;
       }
     }
-  }, []);
+  }, [rate]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       lastActivity.current = Date.now();
+      setInputMode(rootRef.current, "keys");
       const s = stateRef.current;
       if (s.idleWarning) {
         // First key only dismisses the warning.
@@ -265,11 +324,13 @@ export function KioskApp() {
     };
     const onExternal = (e: Event) => {
       lastActivity.current = Date.now();
+      setInputMode(rootRef.current, "keys");
       const input = parseExternalKeyName((e as CustomEvent).detail);
       if (input) handleInput(input, null);
     };
-    const onPointer = () => {
+    const onPointer = (e: PointerEvent) => {
       lastActivity.current = Date.now();
+      if (e.pointerType === "touch") setInputMode(rootRef.current, "touch");
       if (stateRef.current.idleWarning) dispatch({ type: "ACTIVITY" });
     };
     window.addEventListener("keydown", onKey);
@@ -292,16 +353,18 @@ export function KioskApp() {
       (modal ?? primary ?? root).focus({ preventScroll: true });
     });
     return () => cancelAnimationFrame(raf);
-  }, [state.screen, state.modal]);
+  }, [view, state.modal, state.onBreak]);
 
   /* ---------- render ---------- */
   const onAction = (a: ActionSpec) => dispatch(a.event);
-  const bar = <ActionBar actions={actionsFor({ ...state, modal: null })} onAction={onAction} />;
-  const common = { printer: state.printer, online: state.online, bar } as const;
+  const actions = actionsFor({ ...state, screen: view, modal: null });
+  const common = { printer: state.printer, online: state.online, actions, onAction } as const;
   const order = state.order;
 
+  const onBreak = state.onBreak && !!order;
   let screen: React.ReactNode;
-  switch (state.screen) {
+  if (onBreak) screen = <BreakScreen {...common} order={order} percent={percent} finished={state.screen === "completed" && !filling} onClose={closeBreak} />;
+  else switch (view) {
     case "welcome":
       screen = <WelcomeScreen {...common} url={`${origin}/print`} prices={prices} />;
       break;
@@ -309,11 +372,24 @@ export function KioskApp() {
       screen = <ScanScreen {...common} url={`${origin}/print`} />;
       break;
     case "pin":
-      screen = <PinScreen {...common} digits={state.pin} notice={state.pinNotice} attemptsLeft={MAX_PIN_ATTEMPTS_UI - state.attempts} />;
+    case "verifying": {
+      // One component for both, so submitting does not redraw the screen. The typed PIN is already
+      // cleared while it is being checked: only four dots are drawn.
+      const checking = state.screen === "verifying";
+      screen = (
+        <PinScreen
+          {...common}
+          digits={checking ? "****" : state.pin}
+          checking={checking}
+          notice={state.pinNotice}
+          attemptsLeft={MAX_PIN_ATTEMPTS_UI - state.attempts}
+          onKey={(digit) => dispatch({ type: "INPUT_DIGIT", digit })}
+          onBackspace={() => dispatch({ type: "INPUT_BACKSPACE" })}
+          onClear={() => dispatch({ type: "INPUT_CLEAR" })}
+        />
+      );
       break;
-    case "verifying":
-      screen = <VerifyingScreen {...common} />;
-      break;
+    }
     case "summary":
       screen = order ? <SummaryScreen {...common} order={order} /> : <ProblemScreen {...common} kind="order_not_found" />;
       break;
@@ -324,10 +400,10 @@ export function KioskApp() {
       screen = order ? <PreparingScreen {...common} order={order} /> : <ProblemScreen {...common} kind="order_not_found" />;
       break;
     case "printing":
-      screen = order ? <PrintingScreen {...common} order={order} /> : <ProblemScreen {...common} kind="order_not_found" />;
+      screen = order ? <PrintingScreen {...common} order={order} percent={percent} /> : <ProblemScreen {...common} kind="order_not_found" />;
       break;
     case "completed":
-      screen = order ? <CompletedScreen {...common} order={order} secondsLeft={Math.max(0, COMPLETED_RETURN_S - tick)} /> : <ProblemScreen {...common} kind="order_not_found" />;
+      screen = order ? <CompletedScreen {...common} order={order} rating={rating?.orderId === order.orderId ? rating : null} onRate={rate} secondsLeft={Math.max(0, COMPLETED_RETURN_S - tick)} /> : <ProblemScreen {...common} kind="order_not_found" />;
       break;
     default:
       screen = <ProblemScreen {...common} kind={state.reason ?? "needs_staff"} order={order} message={state.message} busy={state.pending === "retry"} />;
@@ -335,7 +411,7 @@ export function KioskApp() {
 
   return (
     <div ref={rootRef} tabIndex={-1} className="relative h-[800px] w-[1280px] overflow-hidden" style={{ outline: "none" }}>
-      <div key={state.screen} className="h-full w-full" inert={!!state.modal}>
+      <div key={onBreak ? "break" : view === "verifying" ? "pin" : view} className="animate-fade-in h-full w-full" inert={!!state.modal}>
         {screen}
       </div>
       {state.idleWarning && <IdleWarning seconds={idleLeft} />}

@@ -29,6 +29,13 @@
       "when": 1794100002000,
       "tag": "0003_constraints_guarded",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1794100003000,
+      "tag": "0004_order_ratings",
+      "breakpoints": true
     }
   ]
 }

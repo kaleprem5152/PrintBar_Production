@@ -72,6 +72,17 @@ export const supabaseStorage: StorageClient = {
     if (!res.ok) throw new Error(`Meta write failed (${res.status}): ${(await res.text().catch(() => "")).slice(0, 300)}`);
   },
 
+  async writePdf(id: string, pdf: Uint8Array) {
+    const { url, key } = config();
+    const res = await fetch(`${url}/storage/v1/object/${BUCKET}/${id}.pdf`, {
+      method: "POST",
+      headers: { ...auth(key), "Content-Type": "application/pdf", "x-upsert": "true" },
+      body: Buffer.from(pdf),
+      cache: "no-store",
+    });
+    if (!res.ok) throw new Error(`PDF write failed (${res.status}): ${(await res.text().catch(() => "")).slice(0, 300)}`);
+  },
+
   async remove(paths) {
     if (!paths.length) return;
     const { url, key } = config();

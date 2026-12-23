@@ -3,7 +3,8 @@
 import { useEffect, useRef, useState } from "react";
 import { Icon } from "@/components/ui/Icon";
 import { expandRange } from "@/lib/pricing";
-import { fmtSize, type UDoc } from "./types";
+import { placeInSlot, sheetSize, type Size } from "@/lib/sheet-layout";
+import { fmtSize, type Settings, type UDoc } from "./types";
 
 type PdfDoc = { numPages: number; getPage: (n: number) => Promise<PdfPage> };
 type LoadingTask = { promise: Promise<unknown>; destroy?: () => unknown };
@@ -18,8 +19,76 @@ function decode(s: string) {
   return s.replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'");
 }
 
+/** Position of a page or picture on the previewed sheet, as CSS percentages (same maths as the printed file). */
+function slotStyle(item: Size, slot: number, settings: Pick<Settings, "orientation" | "pagesPerSheet">, enlarge: boolean) {
+  const sheet = sheetSize(settings.orientation);
+  const at = placeInSlot(item, slot, settings.pagesPerSheet, settings.orientation, { enlarge });
+  return {
+    left: `${(at.x / sheet.width) * 100}%`,
+    top: `${((sheet.height - at.y - at.height) / sheet.height) * 100}%`,
+    width: `${(at.width / sheet.width) * 100}%`,
+    height: `${(at.height / sheet.height) * 100}%`,
+  };
+}
+
+/** One PDF page, drawn where it will land on the sheet. */
+function PdfCell({
+  pdf,
+  pageNo,
+  slot,
+  sheetPx,
+  orientation,
+  pagesPerSheet,
+}: {
+  pdf: PdfDoc;
+  pageNo: number;
+  slot: number;
+  sheetPx: number;
+} & Pick<Settings, "orientation" | "pagesPerSheet">) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const [size, setSize] = useState<Size | null>(null);
+
+  useEffect(() => {
+    let task: { promise: Promise<void>; cancel: () => void } | null = null;
+    let dead = false;
+    (async () => {
+      const pg = await pdf.getPage(pageNo);
+      const c = canvasRef.current;
+      if (dead || !c) return;
+      const base = pg.getViewport({ scale: 1 });
+      const item = { width: base.width, height: base.height };
+      const at = placeInSlot(item, slot, pagesPerSheet, orientation);
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const vp = pg.getViewport({ scale: (at.width / base.width) * (sheetPx / sheetSize(orientation).width) * dpr });
+      c.width = Math.max(1, Math.floor(vp.width));
+      c.height = Math.max(1, Math.floor(vp.height));
+      setSize(item);
+      task = pg.render({ canvas: c, viewport: vp });
+      try {
+        await task.promise;
+      } catch {
+        /* cancelled */
+      }
+    })();
+    return () => {
+      dead = true;
+      task?.cancel();
+    };
+  }, [pdf, pageNo, slot, sheetPx, orientation, pagesPerSheet]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      className="absolute"
+      style={size ? slotStyle(size, slot, { orientation, pagesPerSheet }, true) : { visibility: "hidden" }}
+    />
+  );
+}
+
 export function DocPreview({
   doc,
+  settings,
+  onShape,
   page,
   setPage,
   zoom,
@@ -27,6 +96,9 @@ export function DocPreview({
   onRemove,
 }: {
   doc: UDoc;
+  settings: Pick<Settings, "orientation" | "pagesPerSheet">;
+  /** Reports whether the document's own pages are landscape, once known. */
+  onShape: (landscape: boolean) => void;
   page: number;
   setPage: (n: number) => void;
   zoom: number;
@@ -34,21 +106,43 @@ export function DocPreview({
   onRemove: () => void;
 }) {
   const box = useRef<HTMLDivElement>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  const [width, setWidth] = useState(320);
+  const [{ width, height }, setBoxSize] = useState({ width: 320, height: 340 });
   const [pdf, setPdf] = useState<PdfDoc | null>(null);
   const [state, setState] = useState<"loading" | "ready" | "error">("loading");
   const [text, setText] = useState<string>("");
   const [imgUrl, setImgUrl] = useState<string>("");
+  const [imgSize, setImgSize] = useState<Size | null>(null);
+  const shapeRef = useRef(onShape);
+  useEffect(() => {
+    shapeRef.current = onShape;
+  }, [onShape]);
 
   const total = pdf ? pdf.numPages : doc.pages;
   const selected = doc.useRange ? expandRange(doc.range, doc.pages) : null;
   const pagePrinted = !selected || selected.has(page);
   const navigable = doc.kind === "pdf";
 
+  // The sheet that holds the current page, with the other pages printed next to it.
+  const { orientation } = settings;
+  const pagesPerSheet = pagePrinted ? settings.pagesPerSheet : 1;
+  const current = Math.min(Math.max(1, page), total);
+  const printed = selected ? [...selected].sort((a, b) => a - b) : null;
+  const position = printed ? Math.max(0, printed.indexOf(current)) : current - 1;
+  const first = position - (position % pagesPerSheet);
+  const onSheet = !pagePrinted
+    ? [current]
+    : Array.from({ length: pagesPerSheet }, (_, i) => (printed ? printed[first + i] : first + i + 1)).filter((n) => n && n <= total);
+  const sheet = sheetSize(orientation);
+  // A picture is always shown whole at one fixed size: no zoom and nothing to scroll.
+  const isImage = doc.kind === "jpg" || doc.kind === "png";
+  const sheetPx = isImage
+    ? Math.max(0, Math.min(width - 32, ((height - 32) * sheet.width) / sheet.height))
+    : Math.max(120, width - 32) * zoom;
+  const sheetStyle = { width: sheetPx, height: (sheetPx * sheet.height) / sheet.width };
+
   useEffect(() => {
     if (!box.current) return;
-    const ro = new ResizeObserver(([e]) => setWidth(Math.floor(e.contentRect.width)));
+    const ro = new ResizeObserver(([e]) => setBoxSize({ width: Math.floor(e.contentRect.width), height: Math.floor(e.contentRect.height) }));
     ro.observe(box.current);
     return () => ro.disconnect();
   }, []);
@@ -62,6 +156,7 @@ export function DocPreview({
     setPdf(null);
     setText("");
     setImgUrl("");
+    setImgSize(null);
     (async () => {
       try {
         if (doc.kind === "pdf") {
@@ -71,6 +166,9 @@ export function DocPreview({
           task = pdfjs.getDocument({ data }) as unknown as LoadingTask;
           const loaded = (await task.promise) as PdfDoc;
           if (cancelled) return;
+          const box = (await loaded.getPage(1)).getViewport({ scale: 1 });
+          if (cancelled) return;
+          shapeRef.current(box.width > box.height);
           setPdf(loaded);
           setState("ready");
         } else if (doc.kind === "jpg" || doc.kind === "png") {
@@ -107,36 +205,6 @@ export function DocPreview({
     };
   }, [doc.localId, doc.file, doc.kind]);
 
-  // Render the current PDF page
-  useEffect(() => {
-    if (!pdf || !canvasRef.current) return;
-    let task: { promise: Promise<void>; cancel: () => void } | null = null;
-    let dead = false;
-    (async () => {
-      const pg = await pdf.getPage(Math.min(Math.max(1, page), pdf.numPages));
-      if (dead || !canvasRef.current) return;
-      const base = pg.getViewport({ scale: 1 });
-      const fit = Math.max(120, width - 32) / base.width;
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const vp = pg.getViewport({ scale: fit * zoom * dpr });
-      const c = canvasRef.current;
-      c.width = Math.floor(vp.width);
-      c.height = Math.floor(vp.height);
-      c.style.width = `${Math.floor(vp.width / dpr)}px`;
-      c.style.height = `${Math.floor(vp.height / dpr)}px`;
-      task = pg.render({ canvas: c, viewport: vp });
-      try {
-        await task.promise;
-      } catch {
-        /* cancelled */
-      }
-    })();
-    return () => {
-      dead = true;
-      task?.cancel();
-    };
-  }, [pdf, page, zoom, width]);
-
   const zi = ZOOMS.indexOf(zoom);
   const stepZoom = (d: number) => setZoom(ZOOMS[Math.min(ZOOMS.length - 1, Math.max(0, (zi < 0 ? 2 : zi) + d))]);
 
@@ -145,7 +213,7 @@ export function DocPreview({
       <div className="flex items-start justify-between gap-3 p-4 md:p-5">
         <div className="flex min-w-0 items-center gap-3">
           <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-paper-2">
-            <Icon name={doc.kind === "jpg" || doc.kind === "png" ? "image" : "file"} size={20} />
+            <Icon name={isImage ? "image" : "file"} size={20} />
           </span>
           <div className="min-w-0">
             <p className="truncate text-[15.5px] font-semibold">{doc.name}</p>
@@ -165,8 +233,8 @@ export function DocPreview({
         </button>
       </div>
 
-      <div ref={box} className="relative h-[340px] sm:h-[440px] md:h-[560px] overflow-auto border-y border-line bg-[#e9e5db]">
-        <div className="flex min-h-full min-w-full items-start justify-center p-4" style={{ width: "max-content" }}>
+      <div ref={box} className={`relative h-[340px] sm:h-[440px] md:h-[560px] ${isImage ? "overflow-hidden" : "overflow-auto"} border-y border-line bg-[#e9e5db]`}>
+        <div className={`flex min-h-full min-w-full justify-center p-4 ${isImage ? "items-center" : "items-start"}`} style={{ width: "max-content" }}>
           {state === "loading" && (
             <div className="mt-24 flex flex-col items-center gap-3 text-mute">
               <span className="h-7 w-7 animate-spin-slow rounded-full border-2 border-mute/30 border-t-ink" />
@@ -180,16 +248,31 @@ export function DocPreview({
             </div>
           )}
           {state === "ready" && doc.kind === "pdf" && (
-            <div className="relative">
-              <canvas ref={canvasRef} className="rounded-sm bg-white shadow-[0_8px_30px_rgba(0,0,0,0.18)]" />
+            <div className="relative rounded-sm bg-white shadow-[0_8px_30px_rgba(0,0,0,0.18)]" style={sheetStyle}>
+              {pdf &&
+                onSheet.map((n, slot) => (
+                  <PdfCell key={slot} pdf={pdf} pageNo={n} slot={slot} sheetPx={sheetPx} orientation={orientation} pagesPerSheet={pagesPerSheet} />
+                ))}
               {!pagePrinted && (
                 <span className="absolute left-3 top-3 rounded-full bg-ink/85 px-3 py-1 text-xs font-semibold text-white">Not in print range</span>
               )}
             </div>
           )}
           {state === "ready" && imgUrl && (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img src={imgUrl} alt={doc.name} className="rounded-sm bg-white shadow-[0_8px_30px_rgba(0,0,0,0.18)]" style={{ width: Math.max(120, width - 32) * zoom }} />
+            <div className="relative rounded-sm bg-white shadow-[0_8px_30px_rgba(0,0,0,0.18)]" style={sheetStyle}>
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src={imgUrl}
+                alt={doc.name}
+                onLoad={(e) => {
+                  const { naturalWidth, naturalHeight } = e.currentTarget;
+                  setImgSize({ width: naturalWidth, height: naturalHeight });
+                  shapeRef.current(naturalWidth > naturalHeight);
+                }}
+                className="absolute max-w-none"
+                style={imgSize ? slotStyle(imgSize, 0, settings, false) : { visibility: "hidden" }}
+              />
+            </div>
           )}
           {state === "ready" && doc.kind === "docx" && (
             <div className="bg-white p-8 shadow-[0_8px_30px_rgba(0,0,0,0.18)]" style={{ width: Math.max(220, width - 32) * zoom, fontSize: 12 * zoom }}>
@@ -207,7 +290,7 @@ export function DocPreview({
             <div className="mt-16 max-w-[280px] rounded-2xl bg-white p-6 text-center shadow-sm">
               <Icon name="file" size={32} className="mx-auto text-mute" />
               <p className="mt-3 font-semibold">Preview not available for .doc files</p>
-              <p className="mt-1 text-sm text-mute">The page count is estimated. For an exact preview, save the file as PDF or DOCX.</p>
+              <p className="mt-1 text-sm text-mute">The file will print normally. To check the layout first, save it as PDF and upload that.</p>
             </div>
           )}
         </div>
@@ -237,17 +320,19 @@ export function DocPreview({
             <Icon name="chevR" size={18} />
           </button>
         </div>
-        <div className="flex items-center gap-1">
-          <button type="button" aria-label="Zoom out" disabled={zoom <= ZOOMS[0]} onClick={() => stepZoom(-1)} className="flex h-10 w-10 items-center justify-center rounded-full border border-line transition enabled:hover:bg-paper-2 disabled:opacity-35">
-            <Icon name="zoomOut" size={18} />
-          </button>
-          <button type="button" onClick={() => setZoom(1)} className="min-w-[58px] text-center text-[13px] font-medium tabular-nums text-mute" aria-label="Reset zoom">
-            {Math.round(zoom * 100)}%
-          </button>
-          <button type="button" aria-label="Zoom in" disabled={zoom >= ZOOMS[ZOOMS.length - 1]} onClick={() => stepZoom(1)} className="flex h-10 w-10 items-center justify-center rounded-full border border-line transition enabled:hover:bg-paper-2 disabled:opacity-35">
-            <Icon name="zoomIn" size={18} />
-          </button>
-        </div>
+        {!isImage && (
+          <div className="flex items-center gap-1">
+            <button type="button" aria-label="Zoom out" disabled={zoom <= ZOOMS[0]} onClick={() => stepZoom(-1)} className="flex h-10 w-10 items-center justify-center rounded-full border border-line transition enabled:hover:bg-paper-2 disabled:opacity-35">
+              <Icon name="zoomOut" size={18} />
+            </button>
+            <button type="button" onClick={() => setZoom(1)} className="min-w-[58px] text-center text-[13px] font-medium tabular-nums text-mute" aria-label="Reset zoom">
+              {Math.round(zoom * 100)}%
+            </button>
+            <button type="button" aria-label="Zoom in" disabled={zoom >= ZOOMS[ZOOMS.length - 1]} onClick={() => stepZoom(1)} className="flex h-10 w-10 items-center justify-center rounded-full border border-line transition enabled:hover:bg-paper-2 disabled:opacity-35">
+              <Icon name="zoomIn" size={18} />
+            </button>
+          </div>
+        )}
       </div>
     </section>
   );

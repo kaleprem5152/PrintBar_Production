@@ -13,6 +13,11 @@
 # A printer that cannot be found or reached is a WARNING: the script continues, creates the other
 # queue and exits 0 (exit 3 with --strict). Nothing is ever deleted: an existing queue is only
 # modified in place, never removed first.
+#
+# Connection: the address the queue already uses is kept while it answers; otherwise plain IPP
+# (ipp://IP:631) is tried first, then secure IPP (ipps://IP:443, ipps://IP:631). The Kyocera PA3500x
+# accepts secure IPP only (631 redirects to https). CUPS hangs on its TLS 1.3, so when a printer
+# answers only with TLS capped at 1.2, "SSLOptions MaxTLS1.2" is added to client.conf and cupsd.conf in /etc/cups.
 # ==============================================================================
 set -uo pipefail
 
@@ -31,7 +36,7 @@ while [[ $# -gt 0 ]]; do
         --list) LIST=1 ;;
         --kyocera-ip) shift; K_IP="${1:-}" ;;
         --canon-ip) shift; C_IP="${1:-}" ;;
-        -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
         *) die "unknown option: $1" ;;
     esac
     shift
@@ -82,32 +87,150 @@ list_devices() {
 }
 [[ ${LIST} -eq 1 ]] && { list_devices; exit 0; }
 
-# ensure_queue QUEUE IP LABEL ROLE_REGEX
+# --- how does this printer accept IPP? --------------------------------------------------------------
+CUPS_DIR="${PB_CUPS_DIR:-/etc/cups}"
+PROBE_TIMEOUT="${PB_PROBE_TIMEOUT:-12}"      # seconds per attempt; ipptool can hang inside TLS
+LPADMIN_TIMEOUT="${PB_LPADMIN_TIMEOUT:-90}"  # lpadmin -m everywhere talks to the printer and can hang too
+WORK_DIR="$(mktemp -d)" || die "cannot create a temporary directory"
+trap 'rm -rf "${WORK_DIR}"' EXIT
+mkdir -p "${WORK_DIR}/tls12/.cups"
+echo "SSLOptions MaxTLS1.2" > "${WORK_DIR}/tls12/.cups/client.conf"
+cat > "${WORK_DIR}/probe.test" <<'IPP'
+{
+  NAME "printbar probe"
+  OPERATION Get-Printer-Attributes
+  GROUP operation-attributes-tag
+  ATTR charset attributes-charset utf-8
+  ATTR language attributes-natural-language en
+  ATTR uri printer-uri $uri
+  ATTR keyword requested-attributes printer-state,printer-make-and-model
+}
+IPP
+
+# ipp_answers URI [HOME]: true when the printer really returns its state over this address.
+ipp_answers() {
+    local out
+    out="$(HOME="${2:-${HOME:-/root}}" timeout -k 2 "${PROBE_TIMEOUT}" ipptool -tv "$1" "${WORK_DIR}/probe.test" 2>/dev/null)"
+    [[ "${out}" =~ printer-state[[:space:]]*\(enum\) ]]
+}
+
+# find_uri IP CURRENT_URI: sets FOUND_URI, FOUND_TLS12 (1 = only works with TLS capped at 1.2) and WHY.
+find_uri() {
+    local ip="$1" current="$2" uri port open=0 candidates=()
+    FOUND_URI=""; FOUND_TLS12=0; WHY=""
+    [[ ${FORCE} -eq 0 && "${current}" =~ ^ipps?://${ip//./\\.}[:/] ]] && candidates+=("${current}")
+    candidates+=("ipp://${ip}:631/ipp/print" "ipps://${ip}:443/ipp/print" "ipps://${ip}:631/ipp/print")
+    for uri in "${candidates[@]}"; do
+        port=443; [[ "${uri}" =~ ^ipp:// ]] && port=631
+        [[ "${uri}" =~ ://[^/]*:([0-9]+) ]] && port="${BASH_REMATCH[1]}"
+        tcp_open "${ip}" "${port}" || continue
+        open=1
+        if ! command -v ipptool >/dev/null 2>&1; then   # cannot verify: keep the plain address
+            FOUND_URI="${uri}"; return 0
+        fi
+        if ipp_answers "${uri}"; then FOUND_URI="${uri}"; return 0; fi
+        if [[ "${uri}" == ipps://* ]] && ipp_answers "${uri}" "${WORK_DIR}/tls12"; then
+            FOUND_URI="${uri}"; FOUND_TLS12=1; return 0
+        fi
+    done
+    if [[ ${open} -eq 0 ]]; then
+        WHY="${ip} does not answer on the IPP ports (631, 443). Check cable/IP, then re-run."
+    else
+        WHY="${ip} is on the network but refuses IPP, both plain and secure. Turn on IPP or 'IPP over TLS' in the printer's network menu, then re-run."
+    fi
+    return 1
+}
+
+# add_tls_cap FILE: add MaxTLS1.2 to the SSLOptions line of FILE, or append that line. 0 = changed, 1 = nothing to do.
+add_tls_cap() {
+    local f="$1"
+    grep -Eiq '^[[:space:]]*SSLOptions.*MaxTLS1\.[0-2]' "${f}" 2>/dev/null && return 1
+    if grep -Eiq '^[[:space:]]*SSLOptions' "${f}" 2>/dev/null; then
+        sed -i -E '/^[[:space:]]*SSLOptions/I { s/[[:space:]]+MaxTLS1\.3//I; s/[[:space:]]*$/ MaxTLS1.2/ }' "${f}"
+    else
+        [[ -s "${f}" && -n "$(tail -c1 "${f}")" ]] && echo >> "${f}"
+        echo "SSLOptions MaxTLS1.2" >> "${f}"
+    fi
+    return 0
+}
+
+# Cap TLS at 1.2 for every CUPS connection from this Pi. Two files, because they are read by different
+# programs: client.conf by the ipp backend (printing) and the agent's ipptool; cupsd.conf by the CUPS
+# service, which fetches the printer's details itself during "lpadmin -m everywhere".
+cap_tls12() {
+    local changed=0 i
+    add_tls_cap "${CUPS_DIR}/client.conf" && { chmod 0644 "${CUPS_DIR}/client.conf"; changed=1; }
+    add_tls_cap "${CUPS_DIR}/cupsd.conf" && changed=1
+    grep -Eiq '^[[:space:]]*SSLOptions.*MaxTLS1\.[0-2]' "${CUPS_DIR}/client.conf" || return 1
+    grep -Eiq '^[[:space:]]*SSLOptions.*MaxTLS1\.[0-2]' "${CUPS_DIR}/cupsd.conf" || return 1
+    [[ ${changed} -eq 0 ]] && return 0
+    info "capped CUPS connections at TLS 1.2 (${CUPS_DIR}/client.conf and cupsd.conf): this printer hangs with TLS 1.3"
+    systemctl restart cups || return 1      # both are read only when CUPS starts
+    # shellcheck disable=SC2034
+    for i in {1..20}; do lpstat -r 2>/dev/null | grep -q "is running" && return 0; sleep 0.5; done
+    return 1
+}
+
+# tls12_needed URI: true when this secure address works only with the cap, or the cap is already in place
+# for it (then the probe cannot tell, and the second file may still be missing).
+tls12_needed() {
+    [[ "$1" == ipps://* ]] || return 1
+    [[ ${FOUND_TLS12} -eq 1 ]] || grep -Eiq '^[[:space:]]*SSLOptions.*MaxTLS1\.[0-2]' "${CUPS_DIR}/client.conf" 2>/dev/null
+}
+
+# Take paper from the main cassette, not the multipurpose tray, which "auto" may pick when it has paper.
+# "-default" matters: it adds the tray to every job. A plain "-o InputSlot=" only changes the PPD, which
+# the ipp backend never sends to the printer.
+prefer_main_tray() {
+    local queue="$1" label="$2" slot
+    slot="$(sed -n -E 's/^\*InputSlot (Tray1|Main)[/:].*/\1/p' "${CUPS_DIR}/ppd/${queue}.ppd" 2>/dev/null | head -n1)"
+    if [[ -z "${slot}" ]]; then
+        warn "${label}: main tray not found in the printer's tray list; the printer picks the tray itself"
+    elif timeout -k 5 20 lpadmin -p "${queue}" -o "InputSlot-default=${slot}" 2>/dev/null; then
+        pass "${label}: paper comes from the main tray (${slot})"
+    else
+        warn "${label}: could not set the main tray as the paper source"
+    fi
+}
+
+# ensure_queue QUEUE IP LABEL
 ensure_queue() {
-    local queue="$1" ip="$2" label="$3" uri current
-    uri="ipp://${ip}:631/ipp/print"
-    if ! tcp_open "${ip}" 631; then
-        warn "${label}: ${ip} does not answer on IPP port 631 - queue '${queue}' NOT (re)configured. Check cable/IP, then re-run."
+    local queue="$1" ip="$2" label="$3" uri current rc
+    current=$(lpstat -v "${queue}" 2>/dev/null | sed -n 's/^device for [^:]*: *//p')
+    if ! find_uri "${ip}" "${current}"; then
+        warn "${label}: ${WHY} Queue '${queue}' NOT (re)configured."
         return 1
     fi
-    current=$(lpstat -v "${queue}" 2>/dev/null | sed -n 's/^device for [^:]*: *//p')
-    if [[ "${current}" == "${uri}" && ${FORCE} -eq 0 ]]; then
+    uri="${FOUND_URI}"
+    if tls12_needed "${uri}" && ! cap_tls12; then
+        warn "${label}: could not apply the TLS 1.2 cap (files in ${CUPS_DIR}, cups restart) - queue '${queue}' NOT (re)configured."
+        return 1
+    fi
+    # A setup that failed half way leaves a queue with the right address but no PPD: redo that one.
+    if [[ "${current}" == "${uri}" && -s "${CUPS_DIR}/ppd/${queue}.ppd" && ${FORCE} -eq 0 ]]; then
         cupsenable "${queue}" 2>/dev/null || true
         cupsaccept "${queue}" 2>/dev/null || true
         pass "${label}: queue '${queue}' already points at ${uri}"
         return 0
     fi
-    # lpadmin modifies an existing queue in place; a failure leaves the old queue as it was.
+    # lpadmin modifies an existing queue in place.
     # printer-error-policy=abort-job: a failed job is aborted instead of stopping the whole queue and
     # leaving the customer's job pending to print later (after the order was refunded).
-    if lpadmin -p "${queue}" -E -v "${uri}" -m everywhere -o printer-error-policy=abort-job 2>/tmp/pb-lpadmin.err; then
+    timeout -k 5 "${LPADMIN_TIMEOUT}" lpadmin -p "${queue}" -E -v "${uri}" -m everywhere \
+        -o printer-error-policy=abort-job 2>"${WORK_DIR}/lpadmin.err"
+    rc=$?
+    if [[ ${rc} -eq 0 ]]; then
         cupsenable "${queue}" 2>/dev/null || true
         cupsaccept "${queue}" 2>/dev/null || true
         pass "${label}: queue '${queue}' -> ${uri}"
         return 0
     fi
-    warn "${label}: lpadmin failed for '${queue}': $(head -c 300 /tmp/pb-lpadmin.err 2>/dev/null)"
-    warn "  (driverless IPP Everywhere must be enabled on the printer's web page)"
+    if [[ ${rc} -eq 124 || ${rc} -eq 137 ]]; then
+        warn "${label}: setting up '${queue}' at ${uri} took longer than ${LPADMIN_TIMEOUT}s and was stopped. Re-run: sudo printbar repair"
+    else
+        warn "${label}: lpadmin failed for '${queue}' at ${uri}: $(head -c 300 "${WORK_DIR}/lpadmin.err" 2>/dev/null)"
+        warn "  (driverless IPP Everywhere must be enabled on the printer's web page)"
+    fi
     return 1
 }
 
@@ -131,7 +254,11 @@ K_IP="$(resolve_ip 'Kyocera ECOSYS PA3500x' KYOCERA_IP "${K_IP}" '[Kk]yocera|ECO
 C_IP="$(resolve_ip 'Canon MAXIFY GX6170' CANON_IP "${C_IP}" '[Cc]anon|MAXIFY|GX6170|GX6000')"
 
 if [[ -n "${K_IP}" ]]; then
-    ensure_queue "${K_Q}" "${K_IP}" "Kyocera" || MISSING=$((MISSING+1))
+    if ensure_queue "${K_Q}" "${K_IP}" "Kyocera"; then
+        prefer_main_tray "${K_Q}" "Kyocera"
+    else
+        MISSING=$((MISSING+1))
+    fi
     [[ -f "${PB_ENV_FILE}" ]] && env_set "${PB_ENV_FILE}" KYOCERA_IP "${K_IP}"
 else
     warn "Kyocera not found: B&W jobs will fall back to Canon only if Canon is ready. Set it later: printbar repair  (or configure-printers.sh --kyocera-ip IP)"

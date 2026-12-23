@@ -14,9 +14,14 @@ export type KOrder = {
   pagesPrinted: number;
   pagesRemaining: number;
   progress: number;
+  pagesPerSheet?: number;
+  printingForMs?: number | null;
   currentDocument: string | null;
   failureReason: string | null;
 };
+
+/** The customer's stars for the finished order, and whether the server has them yet. */
+export type Rating = { orderId: string; stars: number; status: "saving" | "saved" | "failed" };
 
 export type ErrorKind =
   | "invalid_pin"

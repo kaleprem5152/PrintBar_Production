@@ -11,12 +11,18 @@
  *  - Retry re-uses the existing gateway order/session (server side); it never starts a
  *    second payment while the first may still complete.
  *
- * Browser integration (hosted checkout modal): https://www.cashfree.com/docs/payments/online/web/redirect
- * Direct UPI app / QR (optional, server-enabled): https://www.cashfree.com/docs/api-reference/payments/latest/payments/order-pay
+ * Main way to pay: PrintBar's own UPI controls (UpiPay.tsx): app buttons on a phone, a QR code on a computer.
+ * The gateway session is prepared as soon as the sheet opens, so a tap opens the UPI app at once (iPhones also
+ * require the app to be opened directly from the tap).
+ * Everything else (cards, netbanking) and the fallback: Cashfree's window, https://www.cashfree.com/docs/payments/online/web/redirect
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "@/components/ui/Icon";
+import { closeCashfreeOverlay, customerPayError, loadCashfreeSdk, type CashfreeMode, type CashfreePayResult } from "@/lib/cashfree-sdk";
+import { rupees } from "@/lib/config";
+import { planPoll } from "@/lib/payment-poll";
 import { PaymentSummary, type PaymentQuote } from "./PaymentSummary";
+import { UpiApps, UpiQr, type Payable } from "./UpiPay";
 
 type UiState = "pending" | "success" | "failed" | "cancelled" | "expired" | "refunded";
 
@@ -27,55 +33,28 @@ type PayStatus = {
   session: { status: string; expiresAt: string | null } | null;
   gatewayPaymentStatus: string;
   gatewayUnreachable: boolean;
-  upiDirect: boolean;
+  gatewayEnv: CashfreeMode | null;
 };
 
 type Session = {
   sessionId: string;
-  env: "sandbox" | "production";
+  env: CashfreeMode;
   checkoutUrl?: string;
   expiresAt?: string;
   isSimulation: boolean;
 };
 
-type Busy = null | "starting" | "checkout" | "upi" | "checking";
+type Busy = null | "starting" | "checkout" | "app" | "checking";
 
-type CashfreeCtor = (o: { mode: "sandbox" | "production" }) => {
-  checkout: (o: { paymentSessionId: string; redirectTarget: string }) => Promise<unknown>;
-};
-
-const POLL_MS = 3000;
-const GATEWAY_CHECK_EVERY = 3; // every 3rd poll (9 s) also asks Cashfree through our server
-
-function loadCashfreeSdk(): Promise<CashfreeCtor | null> {
-  return new Promise((resolve) => {
-    const w = window as unknown as { Cashfree?: CashfreeCtor };
-    if (w.Cashfree) return resolve(w.Cashfree);
-    const existing = document.querySelector('script[src*="cashfree.js"]') as HTMLScriptElement | null;
-    const done = () => resolve(w.Cashfree ?? null);
-    if (existing) {
-      existing.addEventListener("load", done);
-      existing.addEventListener("error", () => resolve(null));
-      return;
-    }
-    const script = document.createElement("script");
-    script.src = "https://sdk.cashfree.com/js/v3/cashfree.js";
-    script.async = true;
-    script.onload = done;
-    script.onerror = () => resolve(null);
-    document.body.appendChild(script);
-  });
-}
+/** While the sheet waits, the kiosk's paper / maintenance state and the session are checked again this often. */
+const SESSION_REFRESH_MS = 60_000;
+/** After a failed preparation (network, kiosk out of paper) it is tried again this often. */
+const SESSION_RETRY_MS = 6_000;
+/** The tapped UPI app did not open (not installed), or the customer came back without a result: let them choose again. */
+const APP_OPEN_TIMEOUT_MS = 8_000;
+const APP_RETURN_GRACE_MS = 6_000;
 
 const fmt = (s: number) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
-
-const UPI_APPS: { key: string; label: string }[] = [
-  { key: "gpay", label: "Google Pay" },
-  { key: "phonepe", label: "PhonePe" },
-  { key: "paytm", label: "Paytm" },
-  { key: "bhim", label: "BHIM" },
-  { key: "default", label: "Other UPI app" },
-];
 
 export function PaymentSheet({
   order,
@@ -91,13 +70,22 @@ export function PaymentSheet({
   const [message, setMessage] = useState("");
   const [attempted, setAttempted] = useState(false); // the customer started paying at least once
   const [session, setSession] = useState<Session | null>(null);
-  const [qrImage, setQrImage] = useState<string | null>(null);
-  const [intentLinks, setIntentLinks] = useState<Record<string, string>>({});
+  const [blocked, setBlocked] = useState(false); // the server says this order cannot be paid right now
+  const [upiDown, setUpiDown] = useState(false); // our own UPI controls cannot run in this browser
+  const [appLabel, setAppLabel] = useState("");
+  const [qr, setQr] = useState<Payable | null>(null);
+  const [qrState, setQrState] = useState<"loading" | "shown" | "ended">("loading");
   const [now, setNow] = useState(() => Date.now());
   const [isMobile] = useState(() => typeof navigator !== "undefined" && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent));
 
   const dialogRef = useRef<HTMLDivElement>(null);
-  const attemptedRef = useRef(false);
+  const attemptAtRef = useRef<number | null>(null);
+  const qrAtRef = useRef<number | null>(null);
+  const kickRef = useRef<() => void>(() => {});
+  const sessionRef = useRef<Session | null>(null); // null while this order must not be paid
+  const preparedAtRef = useRef(0);
+  const startingRef = useRef<Promise<Session | null> | null>(null);
+  const appAttemptRef = useRef(0);
   const expiryRef = useRef(0);
   const settledRef = useRef(false);
   const onPaidRef = useRef(onPaid);
@@ -127,6 +115,7 @@ export function PaymentSheet({
         setStatus(data);
         if (data.state === "success" && !settledRef.current) {
           settledRef.current = true;
+          closeCashfreeOverlay();
           onPaidRef.current();
         }
         return data;
@@ -137,27 +126,40 @@ export function PaymentSheet({
     [order.orderId, order.token],
   );
 
-  // Live polling until the order reaches a final state.
+  // Live polling until the order reaches a final state. kick() asks again right now.
   useEffect(() => {
-    let stop = false;
-    let n = 0;
+    let run = 0; // only the newest loop keeps going
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const tick = async () => {
-      if (stop) return;
-      n += 1;
-      const pastExpiry = expiryRef.current > 0 && Date.now() > expiryRef.current;
-      const data = await poll((attemptedRef.current || pastExpiry) && n % GATEWAY_CHECK_EVERY === 0);
-      if (stop || (data && data.state !== "pending" && data.state !== "failed")) return;
-      timer = setTimeout(tick, POLL_MS);
+    const plan = () => {
+      const t = Date.now();
+      return planPoll({
+        sinceAttemptMs: attemptAtRef.current === null ? null : t - attemptAtRef.current,
+        sinceQrMs: qrAtRef.current === null ? null : t - qrAtRef.current,
+        pastExpiry: expiryRef.current > 0 && t > expiryRef.current,
+      });
     };
-    void tick();
+    const tick = async (id: number) => {
+      const data = await poll(plan().gateway);
+      if (id !== run || (data && data.state !== "pending" && data.state !== "failed")) return;
+      timer = setTimeout(() => void tick(id), plan().delayMs);
+    };
+    const kick = () => {
+      if (settledRef.current) return;
+      clearTimeout(timer);
+      run += 1;
+      void tick(run);
+    };
+    kickRef.current = kick;
+    kick();
     const onVisible = () => {
-      if (document.visibilityState === "visible") void poll(attemptedRef.current); // back from a UPI app
+      if (document.visibilityState !== "visible") return;
+      if (attemptAtRef.current !== null) attemptAtRef.current = Date.now(); // back from a UPI app: ask often again
+      kick();
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => {
-      stop = true;
-      if (timer) clearTimeout(timer);
+      run += 1;
+      clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisible);
     };
   }, [poll]);
@@ -176,6 +178,7 @@ export function PaymentSheet({
     window.addEventListener("keydown", onKey);
     return () => {
       clearInterval(id);
+      closeCashfreeOverlay();
       document.body.style.overflow = prev;
       window.removeEventListener("keydown", onKey);
       opener?.focus?.();
@@ -192,35 +195,59 @@ export function PaymentSheet({
   }, [expMs]);
 
   function markAttempted() {
-    attemptedRef.current = true;
+    attemptAtRef.current = Date.now();
     setAttempted(true);
+    kickRef.current();
+  }
+
+  /** One request at a time: a tap while the session is still being prepared waits for that one. */
+  function startSession(): Promise<Session | null> {
+    startingRef.current ??= requestSession().finally(() => {
+      startingRef.current = null;
+    });
+    return startingRef.current;
   }
 
   /** Create or REUSE the gateway session on the server. Returns null when the flow ended (message set). */
-  async function startSession(): Promise<Session | null> {
-    setMessage("");
+  async function requestSession(): Promise<Session | null> {
+    const wasBlocked = preparedAtRef.current > 0 && !sessionRef.current;
+    const block = () => {
+      sessionRef.current = null;
+      preparedAtRef.current = Date.now();
+      setBlocked(true);
+    };
     const res = await fetch("/api/payments/create-order", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ orderId: order.orderId, token: order.token }),
-    });
+    }).catch(() => null);
+    if (!res) {
+      block();
+      throw new Error("Could not reach PrintBar. Check your connection. We keep trying.");
+    }
     const data = await res.json().catch(() => ({}));
     if (data.paid) {
+      block();
       await poll(true);
       return null;
     }
     if (res.status === 202 || data.confirming) {
+      block();
       markAttempted();
       setMessage(data.error ?? "");
       await poll(true);
       return null;
     }
     if (res.status === 410 || data.state === "expired") {
+      block();
       await poll(true);
       setMessage(data.error ?? "This payment session has expired.");
       return null;
     }
-    if (!res.ok) throw new Error(data.error ?? "Could not start payment. Please try again.");
+    if (!res.ok) {
+      block();
+      throw new Error(data.error ?? "Could not start payment. Please try again.");
+    }
     const s: Session = {
       sessionId: data.sessionId,
       env: data.env === "production" ? "production" : "sandbox",
@@ -228,9 +255,28 @@ export function PaymentSheet({
       expiresAt: data.expiresAt || undefined,
       isSimulation: !!data.isSimulation,
     };
+    sessionRef.current = s;
+    preparedAtRef.current = Date.now();
     setSession(s);
+    setBlocked(false);
+    if (wasBlocked) setMessage("");
     return s;
   }
+
+  // Prepare the session as soon as the sheet opens, and keep it (and the kiosk check behind it) fresh while it waits.
+  const prepareRef = useRef<() => void>(() => {});
+  useEffect(() => {
+    prepareRef.current = () => {
+      if (settledRef.current || terminal || busy !== null || document.visibilityState !== "visible") return;
+      if (Date.now() - preparedAtRef.current < (sessionRef.current ? SESSION_REFRESH_MS : SESSION_RETRY_MS)) return;
+      startSession().catch((err) => setMessage(err instanceof Error ? err.message : "Could not start payment. Please try again."));
+    };
+  });
+  useEffect(() => {
+    prepareRef.current();
+    const id = setInterval(() => prepareRef.current(), 2_000);
+    return () => clearInterval(id);
+  }, []);
 
   async function verifyOnce() {
     try {
@@ -247,6 +293,7 @@ export function PaymentSheet({
 
   async function payWithCheckout() {
     setBusy("starting");
+    setMessage("");
     try {
       const s = await startSession();
       if (!s) return;
@@ -280,30 +327,91 @@ export function PaymentSheet({
     }
   }
 
-  async function startUpi(channel: "link" | "qrcode") {
-    setBusy("upi");
+  /** Cashfree rejects with the same { error } it sometimes resolves with, so both come back as a result. */
+  function pay({ sdk, component }: Payable, s: Session): Promise<CashfreePayResult> {
+    const failed = (e: unknown): CashfreePayResult => ({ error: (e as { error?: { type?: string; message?: string } } | null)?.error ?? {} });
     try {
-      const s = await startSession();
-      if (!s) return;
-      const res = await fetch("/api/payments/upi-session", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ orderId: order.orderId, token: order.token, channel }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setMessage(data.error ?? "Could not start UPI payment.");
-        return;
-      }
-      if (channel === "qrcode") setQrImage(data.qrImage ?? null);
-      else setIntentLinks(data.intentLinks ?? {});
-      markAttempted();
-    } catch (err) {
-      setMessage(err instanceof Error ? err.message : "Could not start UPI payment.");
-    } finally {
-      setBusy(null);
+      return startPay(sdk, component, s).catch(failed);
+    } catch (e) {
+      return Promise.resolve(failed(e));
     }
   }
+
+  function startPay(sdk: Payable["sdk"], component: Payable["component"], s: Session) {
+    return sdk.pay({
+      paymentMethod: component,
+      paymentSessionId: s.sessionId,
+      returnUrl: `${window.location.origin}/track/${order.orderId}?k=${encodeURIComponent(order.token)}&new=1`,
+      redirect: "if_required",
+    });
+  }
+
+  /** Runs inside the tap, with nothing awaited before pay(): phones only open another app straight from a tap. */
+  async function payWithApp(payable: Payable, label: string) {
+    const s = sessionRef.current;
+    if (!s) return;
+    const attempt = ++appAttemptRef.current;
+    setMessage("");
+    setAppLabel(label);
+    setBusy("app");
+    const started = pay(payable, s);
+    markAttempted();
+    const result = await started;
+    if (attempt !== appAttemptRef.current) return; // the customer has moved on; polling decides
+    if (result?.error) {
+      const told = customerPayError(result.error);
+      setAttempted(false); // hides "do not pay again"; the frequent checks go on in case it was paid after all
+      setMessage(told ? `${told.replace(/[.\s]+$/, "")}. If money was deducted, do not pay again.` : `${label} could not be opened. Choose another way to pay.`);
+    }
+    setBusy("checking");
+    await verifyOnce();
+    if (attempt === appAttemptRef.current) setBusy(null);
+  }
+
+  // Cashfree may never report back (app not installed, customer returned by hand), so the buttons free themselves.
+  useEffect(() => {
+    if (busy !== "app") return;
+    const release = (note: string) => {
+      appAttemptRef.current += 1;
+      closeCashfreeOverlay();
+      setBusy(null);
+      setMessage(note);
+    };
+    let timer = setTimeout(() => {
+      if (document.visibilityState === "visible") release(`If ${appLabel} did not open, choose another way to pay.`);
+    }, APP_OPEN_TIMEOUT_MS);
+    const onVisible = () => {
+      clearTimeout(timer);
+      if (document.visibilityState === "visible") timer = setTimeout(() => release(""), APP_RETURN_GRACE_MS);
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [busy, appLabel]);
+
+  /** Puts the QR on screen; the promise ends when it is paid or runs out. */
+  async function showQr(payable: Payable) {
+    const s = sessionRef.current;
+    if (!s) return;
+    setQrState("shown");
+    qrAtRef.current = Date.now();
+    kickRef.current();
+    const result = await pay(payable, s);
+    if (result?.error && !customerPayError(result.error)) setUpiDown(true);
+    qrAtRef.current = null;
+    setQrState("ended");
+    await verifyOnce();
+  }
+  const showQrRef = useRef(showQr);
+  useEffect(() => {
+    showQrRef.current = showQr;
+  });
+  const sessionReady = !!session && !session.isSimulation && !blocked;
+  useEffect(() => {
+    if (qr && sessionReady && qrState === "loading") void showQrRef.current(qr);
+  }, [qr, sessionReady, qrState]);
 
   async function checkStatus() {
     setBusy("checking");
@@ -317,13 +425,14 @@ export function PaymentSheet({
   const gwPending = status?.gatewayPaymentStatus === "PENDING";
   const checking = state === "pending" && attempted && busy === null;
   const canPay = state === "pending" || state === "failed";
-  const links = UPI_APPS.filter((a) => intentLinks[a.key]);
+  const mode = status?.gatewayEnv ?? null;
+  const ownUpi = canPay && mode !== null && !upiDown;
   const closeDisabled = busy === "checkout";
 
   const busyText: Record<Exclude<Busy, null>, string> = {
     starting: "Preparing your secure payment…",
     checkout: "Complete the payment in the Cashfree window.",
-    upi: "Preparing UPI…",
+    app: `Finish the payment in ${appLabel}, then come back here.`,
     checking: "Checking your payment…",
   };
 
@@ -337,13 +446,10 @@ export function PaymentSheet({
         aria-labelledby="pay-title"
         className="flex max-h-[94svh] w-full max-w-lg animate-fade-up flex-col overflow-hidden rounded-t-[28px] bg-paper shadow-2xl outline-none sm:rounded-[28px]"
       >
-        <div className="flex items-center justify-between border-b border-line px-5 py-4">
-          <div>
-            <p className="text-[11.5px] font-semibold uppercase tracking-[0.14em] text-mute">PrintBar · Secure payment</p>
-            <h2 id="pay-title" className="text-lg font-bold tracking-tight text-ink">
-              {state === "success" ? "Payment received" : "Pay for your print"}
-            </h2>
-          </div>
+        <div className="flex items-center justify-between px-5 pb-1 pt-5">
+          <h2 id="pay-title" className="text-[24px] font-semibold tracking-tight text-ink">
+            {state === "success" ? "Payment received" : "Pay for your print"}
+          </h2>
           <button
             type="button"
             onClick={onClose}
@@ -355,7 +461,33 @@ export function PaymentSheet({
           </button>
         </div>
 
-        <div className="flex-1 space-y-4 overflow-y-auto px-5 py-5">
+        <div className="flex-1 space-y-4 overflow-y-auto px-5 pb-5 pt-3">
+          {ownUpi && !isMobile && (
+            <section className="flex flex-col items-center rounded-2xl border border-line bg-white p-5" aria-label="Pay by QR code">
+              <p className="text-[16px] font-semibold text-ink">Scan to pay {rupees(amount)}</p>
+              <div className="relative mt-3">
+                <UpiQr mode={mode} onReady={setQr} onUnavailable={() => setUpiDown(true)} />
+                {qrState !== "shown" && (
+                  <div className="absolute inset-0 flex items-center justify-center rounded-xl bg-paper-2">
+                    {qrState === "ended" ? (
+                      <button
+                        type="button"
+                        onClick={() => qr && void showQr(qr)}
+                        disabled={!sessionReady || busy !== null}
+                        className="h-12 rounded-full bg-ink px-5 text-[15px] font-semibold text-paper disabled:opacity-50"
+                      >
+                        Show a new code
+                      </button>
+                    ) : (
+                      <p className="text-[13px] text-mute">Preparing QR code…</p>
+                    )}
+                  </div>
+                )}
+              </div>
+              <p className="mt-3 text-center text-[13px] text-mute">Use any UPI app on your phone. This page updates by itself.</p>
+            </section>
+          )}
+
           <PaymentSummary orderId={order.orderId} amount={amount} quote={status?.quote ?? null} />
 
           {/* Live status region: every state below is real server state. */}
@@ -403,7 +535,7 @@ export function PaymentSheet({
                 {message}
               </p>
             )}
-            {busy && (
+            {busy && !terminal && (
               <div className="flex items-center gap-3 rounded-xl border border-line bg-white px-3.5 py-3 text-[13.5px] text-ink">
                 <span className="h-5 w-5 animate-spin-slow rounded-full border-2 border-ink/15 border-t-signal" aria-hidden="true" />
                 {busyText[busy]}
@@ -412,7 +544,7 @@ export function PaymentSheet({
           </div>
 
           {canPay && (
-            <div className="space-y-3">
+            <div className="space-y-3 empty:hidden">
               {remaining !== null && state === "pending" && (
                 <p className="flex items-center gap-2 text-[13px] text-ink/80">
                   <Icon name="clock" size={16} className="text-mute" />
@@ -421,87 +553,10 @@ export function PaymentSheet({
                 </p>
               )}
 
-              {status?.upiDirect && isMobile && (
-                <div className="space-y-2">
-                  <button
-                    type="button"
-                    onClick={() => startUpi("link")}
-                    disabled={busy !== null}
-                    className="flex h-14 w-full items-center justify-center gap-2 rounded-full bg-ink text-[16px] font-semibold text-paper shadow-md transition hover:bg-ink-2 active:scale-[0.98] disabled:opacity-50"
-                  >
-                    <Icon name="phone" size={18} />
-                    Pay with a UPI app
-                  </button>
-                  {links.length > 0 && (
-                    <ul className="grid grid-cols-2 gap-2" aria-label="Choose your UPI app">
-                      {links.map((a) => (
-                        <li key={a.key}>
-                          <a
-                            href={intentLinks[a.key]}
-                            onClick={markAttempted}
-                            className="flex h-12 items-center justify-center rounded-2xl border border-line bg-white text-[14px] font-semibold text-ink active:scale-[0.98]"
-                          >
-                            {a.label}
-                          </a>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
-              )}
-
-              {status?.upiDirect && !isMobile && (
-                <div className="space-y-2">
-                  <button
-                    type="button"
-                    onClick={() => startUpi("qrcode")}
-                    disabled={busy !== null}
-                    className="flex h-14 w-full items-center justify-center gap-2 rounded-full bg-ink text-[16px] font-semibold text-paper shadow-md transition hover:bg-ink-2 active:scale-[0.98] disabled:opacity-50"
-                  >
-                    <Icon name="qr" size={18} />
-                    Show UPI QR code
-                  </button>
-                  {qrImage && (
-                    <div className="flex flex-col items-center rounded-2xl border border-line bg-white p-4">
-                      {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img src={qrImage} alt={`UPI QR code to pay ${amount} rupees`} width={208} height={208} className="h-52 w-52" />
-                      <p className="mt-2 text-center text-[12.5px] text-mute">Open any UPI app, tap Scan, and pay exactly this amount.</p>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              <button
-                type="button"
-                onClick={payWithCheckout}
-                disabled={busy !== null}
-                className={`flex h-14 w-full items-center justify-center gap-2 rounded-full text-[16px] font-semibold transition active:scale-[0.98] disabled:opacity-50 ${
-                  status?.upiDirect ? "border border-line bg-white text-ink" : "bg-ink text-paper shadow-md hover:bg-ink-2"
-                }`}
-              >
-                <Icon name="lock" size={17} />
-                {state === "failed" ? "Try again with secure checkout" : "Pay securely with UPI or other methods"}
-              </button>
-              <p className="text-center text-[12px] text-mute">
-                Opens Cashfree Payments&apos; secure window. It shows the payment methods enabled for PrintBar. PrintBar never sees your card or UPI PIN.
-              </p>
-
               {session?.isSimulation && (
                 <p className="rounded-xl border border-dashed border-line px-3 py-2 text-[12px] text-mute">Test mode (development only): no real money is used.</p>
               )}
             </div>
-          )}
-
-          {!terminal && (
-            <button
-              type="button"
-              onClick={checkStatus}
-              disabled={busy !== null}
-              className="flex h-12 w-full items-center justify-center gap-2 rounded-full border border-line bg-white text-[14.5px] font-semibold text-ink transition active:scale-[0.98] disabled:opacity-50"
-            >
-              <Icon name="refresh" size={16} />
-              Check payment status
-            </button>
           )}
 
           {terminal && state !== "success" && (
@@ -514,6 +569,43 @@ export function PaymentSheet({
             </button>
           )}
         </div>
+
+        {/* Always in view, so nobody has to scroll to find the pay button. */}
+        {canPay && (
+          <div className="border-t border-line bg-white px-5 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-4">
+            {ownUpi && isMobile && (
+              <div className="mb-3">
+                <p className="mb-2.5 text-[16px] font-semibold text-ink">Pay {rupees(amount)} with</p>
+                <UpiApps mode={mode} disabled={busy !== null || !sessionReady} onPay={payWithApp} onUnavailable={() => setUpiDown(true)} />
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={payWithCheckout}
+              disabled={busy !== null}
+              className={`flex w-full items-center justify-center gap-2.5 rounded-2xl font-semibold transition active:scale-[0.98] disabled:opacity-50 ${
+                ownUpi
+                  ? "h-[52px] border border-line bg-white text-[16px] text-ink"
+                  : "h-[60px] bg-signal-strong text-[18px] text-white hover:bg-signal-strong/90"
+              }`}
+            >
+              <Icon name="lock" size={19} strokeWidth={2.1} />
+              {ownUpi ? "Card or another way" : state === "failed" ? `Try again, ${rupees(amount)}` : `Pay ${rupees(amount)}`}
+            </button>
+            <p className="mt-3 text-center text-[13px] leading-relaxed text-mute">
+              Payments are handled by Cashfree. PrintBar never sees your card or UPI PIN.
+            </p>
+            <button
+              type="button"
+              onClick={checkStatus}
+              disabled={busy !== null}
+              className="mx-auto mt-1 flex h-11 items-center gap-2 px-3 text-[14px] font-semibold text-ink underline decoration-line decoration-2 underline-offset-4 disabled:opacity-50"
+            >
+              <Icon name="refresh" size={15} />
+              Already paid? Check payment status
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

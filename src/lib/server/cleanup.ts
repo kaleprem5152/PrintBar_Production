@@ -685,8 +685,8 @@ export async function createDefaultDeps(): Promise<CleanupDeps> {
     async countHeld() {
       const r = await db.execute(sql`
         SELECT
-          count(*) FILTER (WHERE status::text = ANY(${[...ACTIVE_STATUSES]})) AS active,
-          count(*) FILTER (WHERE status::text = ANY(${[...REVIEW_STATUSES]})) AS review
+          count(*) FILTER (WHERE status::text = ANY(${sql.param([...ACTIVE_STATUSES])}::text[])) AS active,
+          count(*) FILTER (WHERE status::text = ANY(${sql.param([...REVIEW_STATUSES])}::text[])) AS review
         FROM orders WHERE files_deleted = false`);
       const row = (r.rows?.[0] ?? {}) as { active?: string; review?: string };
       return { active: Number(row.active ?? 0), review: Number(row.review ?? 0) };
@@ -759,9 +759,9 @@ export async function createDefaultDeps(): Promise<CleanupDeps> {
       const a = await db.execute(sql`
         SELECT DISTINCT d->>'id' AS id
         FROM orders o, jsonb_array_elements(o.docs) d
-        WHERE lower(d->>'id') = ANY(${lower})`);
+        WHERE lower(d->>'id') = ANY(${sql.param(lower)}::text[])`);
       // Throws if the uploads table is missing => orphan scan aborts and deletes nothing.
-      const b = await db.execute(sql`SELECT id FROM uploads WHERE lower(id) = ANY(${lower})`);
+      const b = await db.execute(sql`SELECT id FROM uploads WHERE lower(id) = ANY(${sql.param(lower)}::text[])`);
       return new Set([...(a.rows as { id: string }[]), ...(b.rows as { id: string }[])].map((x) => x.id.toLowerCase()));
     },
     async listStaleUploads(now, unattachedOlderThan, limit) {
@@ -783,8 +783,8 @@ export async function createDefaultDeps(): Promise<CleanupDeps> {
       const cutoff = iso(new Date(deps_now().getTime() - SIGNED_URL_WINDOW_MS));
       await db.execute(sql`
         UPDATE uploads SET status = 'rejected', reject_reason = 'tombstone', name = 'deleted'
-        WHERE id = ANY(${ids}) AND created_at >= ${cutoff}::timestamptz AND reject_reason IS DISTINCT FROM 'tombstone'`);
-      await db.execute(sql`DELETE FROM uploads WHERE id = ANY(${ids}) AND created_at < ${cutoff}::timestamptz`);
+        WHERE id = ANY(${sql.param(ids)}::text[]) AND created_at >= ${cutoff}::timestamptz AND reject_reason IS DISTINCT FROM 'tombstone'`);
+      await db.execute(sql`DELETE FROM uploads WHERE id = ANY(${sql.param(ids)}::text[]) AND created_at < ${cutoff}::timestamptz`);
     },
     async docIdsHeldByOtherOrders(orderId, ids) {
       if (!ids.length) return new Set();
@@ -792,7 +792,7 @@ export async function createDefaultDeps(): Promise<CleanupDeps> {
       const r = await db.execute(sql`
         SELECT DISTINCT d->>'id' AS id
         FROM orders o, jsonb_array_elements(o.docs) d
-        WHERE o.order_id <> ${orderId} AND o.files_deleted = false AND lower(d->>'id') = ANY(${lower})`);
+        WHERE o.order_id <> ${orderId} AND o.files_deleted = false AND lower(d->>'id') = ANY(${sql.param(lower)}::text[])`);
       return new Set((r.rows as { id: string }[]).map((x) => x.id.toLowerCase()));
     },
     async purgeDeviceNonces(olderThan, limit) {
@@ -806,9 +806,18 @@ export async function createDefaultDeps(): Promise<CleanupDeps> {
   const ordersMod = (await import("@/lib/server/orders")) as unknown as Record<string, unknown>;
   const sweepStuckOrders = typeof ordersMod.sweepStuckOrders === "function" ? (ordersMod.sweepStuckOrders as () => Promise<unknown>) : undefined;
 
+  const { printCache } = await import("./print-cache");
+  const storage = createSupabaseStorage();
+
   return {
     repo,
-    storage: createSupabaseStorage(),
+    storage: {
+      ...storage,
+      async remove(names) {
+        for (const n of names) printCache.dropDocument(n.split(".")[0]); // the copy prepared for the printer
+        await storage.remove(names);
+      },
+    },
     now: () => new Date(),
     log: (e) => console.log(JSON.stringify({ ts: new Date().toISOString(), svc: "cleanup", ...e })),
     reconcile: async () => {
@@ -846,11 +855,11 @@ export async function getCleanupSummary(): Promise<{
   const { sql } = await import("drizzle-orm");
   const r = await db.execute(sql`
     SELECT
-      count(*) FILTER (WHERE files_deleted = false AND status::text <> ALL(${[...ACTIVE_STATUSES, ...REVIEW_STATUSES]})) AS pending,
+      count(*) FILTER (WHERE files_deleted = false AND status::text <> ALL(${sql.param([...ACTIVE_STATUSES, ...REVIEW_STATUSES])}::text[])) AS pending,
       count(*) FILTER (WHERE files_deleted = true) AS cleaned,
       count(*) FILTER (WHERE files_deleted = false AND cleanup_status = 'CLEANUP_FAILED') AS failed,
-      count(*) FILTER (WHERE files_deleted = false AND status::text = ANY(${[...ACTIVE_STATUSES]})) AS held_active,
-      count(*) FILTER (WHERE files_deleted = false AND status::text = ANY(${[...REVIEW_STATUSES]})) AS held_review,
+      count(*) FILTER (WHERE files_deleted = false AND status::text = ANY(${sql.param([...ACTIVE_STATUSES])}::text[])) AS held_active,
+      count(*) FILTER (WHERE files_deleted = false AND status::text = ANY(${sql.param([...REVIEW_STATUSES])}::text[])) AS held_review,
       max(files_deleted_at) AS last_cleaned
     FROM orders`);
   const x = (r.rows?.[0] ?? {}) as Record<string, string | null>;

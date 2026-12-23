@@ -165,12 +165,15 @@ test("per-draft cap of 5 still holds and unknown client addresses are not lumped
   assert.ok([...rows.values()].every((r) => r.clientHash === null), "anon clients carry no hash and no shared cap");
 });
 
-test("doc/docx page estimates are flagged and rounded UP (never under-billed)", async () => {
-  assert.equal(core.estimatePages(1), 1);
-  assert.equal(core.estimatePages(28000), 1);
-  assert.equal(core.estimatePages(28001), 2);
+test("Word files are billed by the pages of the converted PDF, and refused when they cannot be converted", async () => {
   const DOC = Buffer.concat([Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]), Buffer.alloc(60000, 3)]);
-  const v = await core.verifyAndCount("doc", DOC);
-  assert.equal(v.estimated, true);
-  assert.equal(v.pages, Math.ceil(DOC.length / 28000));
+  const { PDFDocument } = await import("pdf-lib");
+  const d = await PDFDocument.create();
+  d.addPage([842, 595]);
+  d.addPage();
+  const v = await core.verifyAndCount("doc", DOC, { wordToPdf: async () => d.save() });
+  assert.equal(v.pages, 2);
+  assert.equal(v.estimated, false);
+  assert.equal(v.landscape, true);
+  await assert.rejects(core.verifyAndCount("doc", DOC), (e) => e.status === 422);
 });

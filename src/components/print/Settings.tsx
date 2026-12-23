@@ -101,6 +101,7 @@ export function SettingsPanel({
   cfg,
   settings,
   setSettings,
+  onOrientation,
   doc,
   updateDoc,
   multi,
@@ -108,6 +109,7 @@ export function SettingsPanel({
   cfg: Cfg;
   settings: Settings;
   setSettings: (s: Settings) => void;
+  onOrientation: (o: Orientation) => void;
   doc: UDoc;
   updateDoc: (patch: Partial<UDoc>) => void;
   multi: boolean;
@@ -252,11 +254,11 @@ export function SettingsPanel({
           </Group>
         )}
 
-        <Group title="Orientation">
+        <Group title="Orientation" hint="Direction of the sheet">
           <Seg<Orientation>
             label="Orientation"
             value={settings.orientation}
-            onChange={(v) => set("orientation", v)}
+            onChange={onOrientation}
             options={[
               { value: "portrait", label: "Portrait", icon: <Sheet /> },
               { value: "landscape", label: "Landscape", icon: <Sheet landscape /> },

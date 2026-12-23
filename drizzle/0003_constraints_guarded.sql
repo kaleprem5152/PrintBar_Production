@@ -234,6 +234,16 @@ EXCEPTION
 END $$;
 --> statement-breakpoint
 DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'order_ratings_order_id_orders_order_id_fk') THEN
+    ALTER TABLE "order_ratings" ADD CONSTRAINT "order_ratings_order_id_orders_order_id_fk" FOREIGN KEY ("order_id") REFERENCES "orders" ("order_id") ON DELETE NO ACTION ON UPDATE NO ACTION NOT VALID;
+  END IF;
+EXCEPTION
+  WHEN lock_not_available OR deadlock_detected OR query_canceled THEN RAISE;
+  WHEN others THEN
+    RAISE WARNING 'foreign key order_ratings_order_id_orders_order_id_fk NOT added: %', SQLERRM;
+END $$;
+--> statement-breakpoint
+DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'payment_transactions_order_id_orders_order_id_fk') THEN
     ALTER TABLE "payment_transactions" ADD CONSTRAINT "payment_transactions_order_id_orders_order_id_fk" FOREIGN KEY ("order_id") REFERENCES "orders" ("order_id") ON DELETE NO ACTION ON UPDATE NO ACTION NOT VALID;
   END IF;

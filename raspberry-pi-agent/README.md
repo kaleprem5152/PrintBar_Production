@@ -40,6 +40,11 @@ queues are still accepted by the agent.
    installer stops with the reason. It never invents a secret.
 5. `printbar status` and `sudo printbar diagnose`. Reboot once and confirm the kiosk comes back.
 
+   Printers that accept secure IPP only (Kyocera PA3500x: port 631 redirects to https) are set up as
+   `ipps://IP:443/ipp/print` automatically. If the printer hangs with TLS 1.3, setup adds
+   `SSLOptions MaxTLS1.2` to `/etc/cups/client.conf` and `/etc/cups/cupsd.conf`. The Kyocera queue takes
+   paper from the main tray. On the printer, keep IPP, IPP over TLS and HTTPS on.
+
 The installer is idempotent: re-running it keeps credentials, config and the database. Known limitation:
 re-running `install.sh` or `printbar repair` does not drain first (CUPS restart, queue changes and the agent
 restart can interrupt an active print): run them when no job is printing. On a legacy install
@@ -60,6 +65,7 @@ restart can interrupt an active print): run them when no job is printing. On a l
 | `KYOCERA_IP`, `CANON_IP` | printer addresses (else discovered from CUPS device URI) | no | `192.168.1.101` |
 | `KYOCERA_PORT`, `CANON_PORT` | raw port for reachability checks | no | `9100` |
 | `POLL_INTERVAL_SECONDS`, `HEARTBEAT_INTERVAL_SECONDS`, `COMMAND_POLL_INTERVAL` | loop timing | no | `3`, `30`, `10` |
+| `JOB_WAIT_SECONDS` | how long the cloud may hold the job request open; it answers at once when a PIN is accepted (1-25). `POLL_INTERVAL_SECONDS` only applies while that is unavailable | no | `20` |
 | `SHUTDOWN_JOB_WAIT_SECONDS` | wait for an active print on SIGTERM | no | `600` |
 | `OUTBOX_PARK_AFTER` | tries before a backend-rejected outbox event is parked | no | `5` |
 | `HISTORY_RETENTION_DAYS` | SQLite history retention | no | `30` |
@@ -212,7 +218,8 @@ fail handler already refunds this case; the extra fields are optional.
    (needs desktop autologin: `raspi-config` B4).
 10. `sudo -u printbar systemctl restart cups` works (polkit rule); dashboard "restart print service" works.
 11. `sudo printbar update` to a newer test release; then a deliberately broken release must roll back.
-12. Check the double N-up question: print a 2-up job and compare page count and orientation.
+12. Print a 2-up job and a portrait file set to Landscape: both must come out whole (nothing cut off). The server sends
+    finished upright A4 sheets, so the agent always prints "portrait" (see `src/lib/server/imposition.ts`).
 13. `systemctl show printbar-agent -p WatchdogUSec`; freeze the main loop in a test and confirm restart.
 14. Cooling: after the reboot that follows install, `sudo printbar diagnose` section "Cooling" shows one DS18B20 and a
     plausible cabinet temperature. Then follow `docs/FAN_CONTROL.md` section 5 before setting `FAN_CONTROL_ENABLED=true`.

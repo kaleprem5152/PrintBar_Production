@@ -5,7 +5,7 @@
 // Why a wrapper: the production database was built by 0000 + src/db/apply-*.js + drizzle/manual/*.sql, so it has NO
 // drizzle.__drizzle_migrations table. Running the stock migrator there would replay 0000 and fail on "type already exists".
 // When the schema already exists but the tracking table does not, this baselines 0000 (records it as applied WITHOUT
-// running it) and then applies 0001..0003, which are idempotent. A clean database simply runs everything from 0000.
+// running it) and then applies the later files, which are idempotent. A clean database simply runs everything from 0000.
 // Additive only. Take a backup first (docs/DEPLOYMENT_AND_ROLLBACK.md).
 //
 // Safety on a LIVE database (drizzle runs all pending migrations in ONE transaction):

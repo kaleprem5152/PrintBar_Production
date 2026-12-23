@@ -139,11 +139,15 @@ cmd_printers() {
   ATTR keyword requested-attributes all
 }
 IPP
-        local ip
+        local ip queue uri
         for who in KYOCERA CANON; do
             ip=$(env_get "${PB_ENV_FILE}" "${who}_IP")
-            echo "== ${who} ${ip:-<no ip configured>} =="
-            [[ -n "${ip}" ]] && ipptool -tv "ipp://${ip}:631/ipp/print" "${tmp}" 2>&1 | head -n 120
+            queue=$(env_get "${PB_ENV_FILE}" "${who}_QUEUE")
+            # Ask over the address the queue prints to (ipp or ipps); plain IPP when there is no queue.
+            uri=$(lpstat -v "${queue:-PRINTBAR_${who}}" 2>/dev/null | sed -n 's/^device for [^:]*: *//p')
+            [[ "${uri}" =~ ^ipps?:// ]] || uri="${ip:+ipp://${ip}:631/ipp/print}"
+            echo "== ${who} ${uri:-<no ip configured>} =="
+            [[ -n "${uri}" ]] && timeout -k 2 20 ipptool -tv "${uri}" "${tmp}" 2>&1 | head -n 120
         done
         rm -f "${tmp}"
         return 0

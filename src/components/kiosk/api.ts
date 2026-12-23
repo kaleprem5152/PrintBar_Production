@@ -77,11 +77,14 @@ export async function startJobRequest(orderId: string, action: "start" | "resume
   }
 }
 
-export async function statusRequest(): Promise<StatusResult & { unauthorized?: boolean }> {
+/** `build` is the deploy that answered, for update.ts. */
+export async function statusRequest(): Promise<StatusResult & { unauthorized?: boolean; build?: string | null }> {
   try {
     const r = await fetch("/api/kiosk/status", { cache: "no-store", signal: AbortSignal.timeout(5000) });
     if (r.status === 401) return { kind: "network", unauthorized: true };
-    return mapStatusResponse(r.status, await json(r));
+    const b = await json(r);
+    const build = b && typeof b === "object" ? (b as { build?: unknown }).build : null;
+    return { ...mapStatusResponse(r.status, b), build: typeof build === "string" ? build : null };
   } catch {
     return { kind: "network" };
   }
@@ -98,6 +101,36 @@ export async function pollJobRequest(orderId: string): Promise<JobPoll> {
     return isOrder(b) ? { kind: "order", order: b } : { kind: "network" };
   } catch {
     return { kind: "network" };
+  }
+}
+
+/** Statuses worth sending again: the network, a busy server or a database hiccup. Anything else will not change. */
+export function ratingShouldRetry(status: number | null): boolean {
+  return status === null || status === 429 || status >= 500;
+}
+
+const RATING_RETRY_MS = [1000, 3000];
+
+/** Saves a rating, trying up to three times. `wanted` turns false once the customer has picked other stars. */
+export async function rateOrderRequest(orderId: string, stars: number, wanted: () => boolean = () => true): Promise<boolean> {
+  for (let attempt = 0; ; attempt++) {
+    let status: number | null = null;
+    try {
+      const r = await fetch(`/api/kiosk/jobs/${encodeURIComponent(orderId)}/rating`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ stars }),
+        cache: "no-store",
+        signal: AbortSignal.timeout(TIMEOUT_MS),
+      });
+      if (r.ok) return true;
+      status = r.status;
+    } catch {
+      /* no answer: try again */
+    }
+    if (attempt >= RATING_RETRY_MS.length || !ratingShouldRetry(status) || !wanted()) return false;
+    await new Promise((done) => setTimeout(done, RATING_RETRY_MS[attempt]));
+    if (!wanted()) return false;
   }
 }
 

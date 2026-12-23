@@ -50,7 +50,7 @@ class HeartbeatThermalTests(FanAgent):
             return MagicMock(status_code=500, text="")
 
         a.last_heartbeat_time = 0.0
-        with patch("agent.requests.post", side_effect=post), \
+        with patch("agent.cloud_http.post", side_effect=post), \
              patch.object(a, "_get_printer_states", return_value={"kyocera": {}, "canon": {}}):
             a.send_heartbeat()
         return sent
@@ -173,11 +173,11 @@ class OutboxOrderingTests(th.AgentTestCase):
             calls.append(url)
             raise ConnectionError("network blip")
 
-        with patch("agent.requests.post", side_effect=failing):
+        with patch("agent.cloud_http.post", side_effect=failing):
             a._bind_attempt("ORD-F1", "ATT-1", "kyocera_pa3500x", "PRINTBAR_KYOCERA-9")
         self.assertEqual(len(calls), 1)
 
-        with patch("agent.requests.post", side_effect=failing) as post:
+        with patch("agent.cloud_http.post", side_effect=failing) as post:
             ok = a._report_complete("ORD-F1", 4, "PRINTBAR_KYOCERA-9", attempt_id="ATT-1", printer="kyocera_pa3500x")
             self.assertFalse(ok)
             post.assert_not_called()           # the complete event waited behind the bind
@@ -190,16 +190,16 @@ class OutboxOrderingTests(th.AgentTestCase):
             return ack_post(url, data)
 
         self._make_due()
-        with patch("agent.requests.post", side_effect=good):
+        with patch("agent.cloud_http.post", side_effect=good):
             a.flush_outbox(force=True)
         self.assertEqual(order, ["bind", "complete"])
         self.assertTrue(all(r["synced"] == 1 for r in self._all_rows()))
 
     def test_other_orders_are_not_blocked(self):
         a = self.make_agent()
-        with patch("agent.requests.post", side_effect=ConnectionError("down")):
+        with patch("agent.cloud_http.post", side_effect=ConnectionError("down")):
             a._bind_attempt("ORD-A", "ATT-A", "kyocera_pa3500x", "Q-1")
-        with patch("agent.requests.post", side_effect=ack_post) as post:
+        with patch("agent.cloud_http.post", side_effect=ack_post) as post:
             self.assertTrue(a._report_processing("ORD-B"))
             post.assert_called_once()
 
@@ -210,7 +210,7 @@ class OutboxOrderingTests(th.AgentTestCase):
             c.execute("UPDATE outbox_events SET backlog_status='parked' WHERE id=?", (row,))
             c.commit()
         self.assertFalse(db.has_older_blocking_outbox("ORD-P", row + 1))
-        with patch("agent.requests.post", side_effect=ack_post):
+        with patch("agent.cloud_http.post", side_effect=ack_post):
             self.assertTrue(a._report_processing("ORD-P"))
 
     def test_event_with_ten_failed_retries_stops_blocking(self):
@@ -231,14 +231,14 @@ class OutboxOrderingTests(th.AgentTestCase):
             c.commit()
 
     def _down_patch(self):
-        return patch("agent.requests.patch", side_effect=ConnectionError("down"))
+        return patch("agent.cloud_http.patch", side_effect=ConnectionError("down"))
 
     def test_complete_is_not_blocked_by_an_older_unsynced_progress(self):
         a = self.make_agent()
         with self._down_patch():
             a._report_progress("ORD-R", 1, "Q-1", attempt_id="ATT-1", printer="kyocera_pa3500x")
         self._backoff_all()                                    # progress sits in 30 min backoff
-        with patch("agent.requests.post", side_effect=ack_post) as post:
+        with patch("agent.cloud_http.post", side_effect=ack_post) as post:
             ok = a._report_complete("ORD-R", 4, "Q-1", attempt_id="ATT-1", printer="kyocera_pa3500x")
         self.assertTrue(ok)
         post.assert_called_once()                              # complete went out immediately
@@ -250,12 +250,12 @@ class OutboxOrderingTests(th.AgentTestCase):
         a = self.make_agent()
         with self._down_patch():
             a._report_progress("ORD-R2", 1, "Q-1", attempt_id="ATT-1", printer="kyocera_pa3500x")
-        with patch("agent.requests.post", side_effect=ack_post):
+        with patch("agent.cloud_http.post", side_effect=ack_post):
             self.assertTrue(a._report_failure("ORD-R2", 0, "jam", attempt_id="ATT-REAL1"))
 
     def test_bind_still_precedes_complete_even_with_progress_in_between(self):
         a = self.make_agent()
-        with patch("agent.requests.post", side_effect=ConnectionError("down")), self._down_patch():
+        with patch("agent.cloud_http.post", side_effect=ConnectionError("down")), self._down_patch():
             a._bind_attempt("ORD-B", "ATT-1", "kyocera_pa3500x", "Q-1")
             a._report_progress("ORD-B", 1, "Q-1", attempt_id="ATT-1", printer="kyocera_pa3500x")
             ok = a._report_complete("ORD-B", 4, "Q-1", attempt_id="ATT-1", printer="kyocera_pa3500x")
@@ -267,8 +267,8 @@ class OutboxOrderingTests(th.AgentTestCase):
             return ack_post(url, data)
 
         self._make_due()
-        with patch("agent.requests.post", side_effect=good), \
-             patch("agent.requests.patch", side_effect=lambda *x, **k: order.append("progress") or ack_post(*x, **k)):
+        with patch("agent.cloud_http.post", side_effect=good), \
+             patch("agent.cloud_http.patch", side_effect=lambda *x, **k: order.append("progress") or ack_post(*x, **k)):
             a.flush_outbox(force=True)
         self.assertEqual(order, ["bind", "complete"])          # stale progress was superseded, never sent
         self.assertTrue(all(r["synced"] == 1 for r in self._all_rows()))
@@ -285,7 +285,7 @@ class OutboxOrderingTests(th.AgentTestCase):
             return ack_post(url, data)
 
         self._make_due()
-        with patch("agent.requests.patch", side_effect=good):
+        with patch("agent.cloud_http.patch", side_effect=good):
             a.flush_outbox(force=True)
             a.flush_outbox(force=True)
         self.assertEqual(sent, [3])                            # only the latest progress reached the cloud
@@ -297,7 +297,7 @@ class OutboxOrderingTests(th.AgentTestCase):
             a._report_progress("ORD-W", 1, "Q-1", attempt_id="ATT-1", printer="kyocera_pa3500x")
         first = self._all_rows()[0]["id"]
         self.assertFalse(db.has_older_blocking_outbox("ORD-W", first + 1))
-        with patch("agent.requests.post", side_effect=ack_post):
+        with patch("agent.cloud_http.post", side_effect=ack_post):
             self.assertTrue(a._report_processing("ORD-W"))     # non-terminal event also passes an old progress
 
     def test_progress_parsing_is_conservative(self):
@@ -309,7 +309,7 @@ class OutboxOrderingTests(th.AgentTestCase):
     def test_heartbeat_names_the_order_while_its_events_wait_in_the_outbox(self):
         a = self.make_agent()
         self.assertIsNone(a._liveness_order())
-        with patch("agent.requests.post", side_effect=ConnectionError("down")):
+        with patch("agent.cloud_http.post", side_effect=ConnectionError("down")):
             a._report_complete("ORD-H", 4, "Q-1", attempt_id="ATT-1", printer="kyocera_pa3500x")
         self.assertEqual(a._liveness_order(), "ORD-H")         # no active print thread, but a complete is pending
         sent = {}
@@ -319,7 +319,7 @@ class OutboxOrderingTests(th.AgentTestCase):
             return MagicMock(status_code=500, text="")
 
         a.last_heartbeat_time = 0.0
-        with patch("agent.requests.post", side_effect=post), \
+        with patch("agent.cloud_http.post", side_effect=post), \
              patch.object(a, "_get_printer_states", return_value={"kyocera": {}, "canon": {}}):
             a.send_heartbeat()                                 # heartbeat is independent of outbox backoff
         self.assertEqual(sent["device/heartbeat"]["activeJob"], "ORD-H")

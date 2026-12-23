@@ -2,6 +2,7 @@
 import "server-only";
 import JSZip from "jszip";
 import { syncOrderToPrintJob } from "./orders";
+import { printCache } from "./print-cache";
 
 const BUCKET = "printbar-documents";
 const UUID = /^[0-9a-f-]{36}$/i;
@@ -145,7 +146,9 @@ export async function getStoredFile(
       ? ["jpg", "jpeg"]
       : meta.kind === "jpeg"
         ? ["jpeg", "jpg"]
-        : [meta.kind];
+        : meta.kind === "doc" || meta.kind === "docx"
+          ? ["pdf", meta.kind] // the PDF made at upload (word-convert.ts) is what gets printed
+          : [meta.kind];
 
   for (const ext of extensions) {
     const buffer = await readObject(id, `.${ext}`);
@@ -170,6 +173,7 @@ export async function deleteStoredFiles(
 
     for (const id of ids) {
       if (!UUID.test(id)) continue;
+      printCache.dropDocument(id);
 
       for (const ext of EXTENSIONS) {
         paths.push(`${id}.${ext}`);

@@ -9,6 +9,7 @@
   --color-line: #ddd8cc;
   --color-signal: #f2542d;
   --color-signal-soft: #fff0ea;
+  --color-signal-strong: #c93c17; /* signal dark enough for white text */
   --color-ok: #14925f;
   --color-ok-soft: #e6f6ee;
   --color-warn: #d98a00;
@@ -111,6 +112,45 @@
 .animate-shake { animation: shake 0.5s both; }
 .animate-spin-slow { animation: spin 1s linear infinite; }
 
+/* Progress bars: a highlight travels along the filled part while work is going on */
+@keyframes bar-sheen { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
+.bar-moving { position: relative; overflow: hidden; }
+.bar-moving::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.5), transparent);
+  animation: bar-sheen 1.6s ease-in-out infinite;
+}
+
+/* Upload: pages fly in an arc from the phone to the kiosk (x and y on separate groups make the arc) */
+@keyframes upload-x { from { transform: translateX(66px); } to { transform: translateX(250px); } }
+@keyframes upload-y {
+  0% { transform: translateY(84px) rotate(0deg); animation-timing-function: cubic-bezier(0.2, 0.7, 0.4, 1); }
+  45% { transform: translateY(26px) rotate(10deg); animation-timing-function: cubic-bezier(0.6, 0, 0.8, 0.4); }
+  100% { transform: translateY(92px) rotate(0deg); }
+}
+@keyframes upload-dot { 0%, 70%, 100% { opacity: 0.25; } 30% { opacity: 1; } }
+@keyframes upload-tick { 0%, 100% { transform: translateY(1.5px); } 50% { transform: translateY(-1.5px); } }
+.upload-x { animation: upload-x 2.4s cubic-bezier(0.45, 0.1, 0.55, 0.9) infinite; }
+.upload-y { animation: upload-y 2.4s infinite; }
+.upload-dot { animation: upload-dot 1s ease-in-out infinite; }
+.upload-tick { animation: upload-tick 0.8s ease-in-out infinite; }
+
+/* Ticket perforation: a dashed line with a notch punched out of each edge */
+.ticket-cut { position: relative; border-top: 2px dashed var(--color-line); margin: 0 18px; }
+.ticket-cut::before, .ticket-cut::after {
+  content: "";
+  position: absolute;
+  top: -11px;
+  width: 11px;
+  height: 20px;
+  background: var(--color-paper);
+  border: 1px solid var(--color-line);
+}
+.ticket-cut::before { left: -19px; border-left: 0; border-radius: 0 20px 20px 0; }
+.ticket-cut::after { right: -19px; border-right: 0; border-radius: 20px 0 0 20px; }
+
 html { scroll-behavior: smooth; scroll-padding-top: 76px; }
 body {
   background: var(--color-paper);
@@ -151,6 +191,8 @@ input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; }
     animation: none !important;
   }
   .animate-flow-label, .animate-flow-printed { opacity: 1; }
+  .bar-moving::after { animation: none !important; }
+  .upload-x { display: none; }
 }
 
 .pb-safe { padding-bottom: env(safe-area-inset-bottom); }

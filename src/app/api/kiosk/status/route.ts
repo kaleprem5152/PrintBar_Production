@@ -1,3 +1,4 @@
+import { buildId } from "@/lib/server/build-id";
 import { requireKioskSession } from "@/lib/server/kiosk-identity";
 import { ensureSeed, getKioskState, setDemoStateOverride } from "@/lib/server/orders";
 import { isProduction } from "@/lib/server/security";
@@ -11,7 +12,7 @@ export async function GET() {
   if (!gate.ok) return gate.res;
   await ensureSeed();
   const state = await getKioskState(gate.session.deviceId);
-  return Response.json({ state });
+  return Response.json({ state, build: buildId() });
 }
 
 /**

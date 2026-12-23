@@ -1,5 +1,6 @@
 /**
- * GET  /api/device/jobs   — List jobs available for this device to claim
+ * GET  /api/device/jobs   — List jobs available for this device to claim. `?wait=20` holds the answer for up to that
+ *                          many seconds until there is one, so the kiosk hears of a PIN at once.
  * POST /api/device/jobs   — Atomically claim a specific job
  */
 import "server-only";
@@ -9,6 +10,7 @@ import { db } from "@/db";
 import { orders, devicePrintJobs } from "@/db/schema";
 import { authenticateDevice } from "@/lib/server/device-auth";
 import { logAuditEvent, syncOrderToPrintJob, transitionOrder } from "@/lib/server/orders";
+import { MAX_WAIT_S, waitForJobs } from "@/lib/server/job-signal";
 import { sheetsForPages } from "@/lib/server/order-state";
 
 export const dynamic = "force-dynamic";
@@ -21,8 +23,16 @@ export async function GET(req: Request) {
     return Response.json({ error: auth.error }, { status: 401 });
   }
 
-    // Return PIN-verified orders available for this device
-  const availableOrders = await db
+  const wait = Number(new URL(req.url).searchParams.get("wait"));
+  const waitMs = Number.isFinite(wait) ? Math.min(MAX_WAIT_S, Math.max(0, wait)) * 1000 : 0;
+
+  // `longPoll` tells the agent that this server honours `wait`.
+  return Response.json({ jobs: await waitForJobs(() => listJobs(auth.deviceId!), waitMs, req.signal), longPoll: true });
+}
+
+/** PIN-verified orders available for this device. */
+function listJobs(deviceId: string) {
+  return db
     .select({
       orderId:      orders.orderId,
       colorMode:    orders.colorMode,
@@ -38,13 +48,11 @@ export async function GET(req: Request) {
     .where(
       and(
         eq(orders.status, "pin_accepted"),
-        or(isNull(orders.deviceId), eq(orders.deviceId, auth.deviceId!)),
+        or(isNull(orders.deviceId), eq(orders.deviceId, deviceId)),
         lte(orders.createdAt, new Date()),
       )
     )
     .limit(5); // Don't expose the full queue to the agent
-
-  return Response.json({ jobs: availableOrders });
 }
 
 // ─── POST: Atomically claim a job ─────────────────────────────────────────────
@@ -183,7 +191,9 @@ export async function POST(req: Request) {
       copies:        claimed.copies,
       paperSize:     claimed.paperSize,
       sides:         claimed.sides,
-      orientation:   claimed.orientation,
+      // The served PDF is always upright A4 with landscape already applied (imposition.ts). Passing "landscape" on
+      // makes CUPS rotate it a second time and crop it.
+      orientation:   "portrait",
       pagesPerSheet: claimed.pagesPerSheet,
     },
     pagesToPrint: claimed.pagesToPrint,
