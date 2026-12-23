@@ -589,36 +589,37 @@ export function CompletedScreen({
 }: Common & { order: KOrder; rating?: Rating | null; onRate?: (stars: number) => void; secondsLeft?: number }) {
   return (
     <Shell printer={printer} online={online} step={3}>
-      <div className="grid h-full grid-cols-[1fr_540px] gap-14 pb-10 pl-12 pr-10">
-        <div className="flex min-w-0 flex-col justify-center">
-          <div className="flex h-[108px] w-[108px] shrink-0 items-center justify-center rounded-full bg-[#14925f] text-white" style={{ animation: "pop .5s cubic-bezier(.2,1.4,.4,1) both, pulse-ring 1.6s ease-out 2" }}>
-            <Icon name="check" size={62} strokeWidth={2.8} />
+      <div className="flex h-full flex-col gap-5 px-12 pb-8">
+        <section className="shrink-0 rounded-[36px] bg-[#0f1217] px-11 pb-7 pt-8 text-white shadow-[0_24px_50px_-26px_rgba(15,18,23,0.7)]">
+          <div className="flex items-center gap-8">
+            <div className="flex h-[100px] w-[100px] shrink-0 items-center justify-center rounded-full bg-[#14925f]" style={{ animation: "pop .5s cubic-bezier(.2,1.4,.4,1) both, pulse-ring 1.6s ease-out 2" }}>
+              <Icon name="check" size={58} strokeWidth={2.8} />
+            </div>
+            <div>
+              <h1 className="text-[62px] font-semibold leading-none tracking-tight">Your documents are ready!</h1>
+              <p className="mt-3 text-[28px] leading-tight text-white/75">Please collect your prints from the output tray.</p>
+            </div>
           </div>
-          <h1 className="mt-8 text-[74px] font-semibold leading-none tracking-tight">Your documents are ready!</h1>
-          <p className="mt-6 text-[32px] leading-snug" style={{ color: MUTED }}>
-            Please collect your prints from the output tray.
-          </p>
-          <dl className="mt-10 flex gap-12 border-t-2 border-[#d4d7dc] pt-7">
+          <dl className="mt-7 flex gap-14 border-t-2 border-white/15 pt-5">
             {[
+              ["Document", order.docs.length > 1 ? `${order.docs.length} files` : (order.docs[0]?.name ?? "-")],
               ["Total pages", String(order.totalPages)],
               ["Copies", String(order.copies)],
               ["Order", order.orderId],
-            ].map(([k, v]) => (
-              <div key={k}>
-                <dt className="text-[22px]" style={{ color: MUTED }}>
-                  {k}
-                </dt>
-                <dd className="mt-1 whitespace-nowrap text-[34px] font-semibold leading-tight tabular-nums">{v}</dd>
+            ].map(([k, v], i) => (
+              <div key={k} className={i === 0 ? "min-w-0 flex-1" : "shrink-0"}>
+                <dt className="text-[22px] text-white/65">{k}</dt>
+                <dd className="mt-0.5 truncate text-[30px] font-semibold leading-tight tabular-nums">{v}</dd>
               </div>
             ))}
           </dl>
-        </div>
-        <div className="flex min-h-0 flex-col gap-5">
-          <RatingCard rating={rating ?? null} onRate={onRate} />
-          <Act id="home" actions={actions} onAction={onAction} look="ink" className="h-[100px] w-full text-[32px]" />
+        </section>
+        <RatingCard rating={rating ?? null} onRate={onRate} />
+        <div className="relative shrink-0">
+          <Act id="home" actions={actions} onAction={onAction} look="accent" className="h-[88px] w-full text-[32px]" />
           {secondsLeft != null && (
-            <p className="text-center text-[22px] tabular-nums" style={{ color: MUTED }}>
-              Returning to start in {secondsLeft}s
+            <p className="pointer-events-none absolute inset-y-0 right-10 flex items-center text-[24px] font-medium tabular-nums text-white">
+              Closes in {secondsLeft}s
             </p>
           )}
         </div>
@@ -630,12 +631,13 @@ export function CompletedScreen({
 /** Five stars, by touch or with the keys 1 to 5. One tap saves; tapping other stars changes it. */
 function RatingCard({ rating, onRate }: { rating: Rating | null; onRate?: (stars: number) => void }) {
   const stars = rating?.stars ?? 0;
+  const failed = rating?.status === "failed";
   return (
-    <section className={`flex min-h-0 flex-1 flex-col items-center justify-center px-8 text-center ${CARD}`} aria-labelledby="rating-title">
-      <h2 id="rating-title" className="text-[42px] font-semibold leading-tight tracking-tight">
+    <section className={`flex min-h-0 flex-1 flex-col items-center justify-center text-center ${CARD}`} aria-labelledby="rating-title">
+      <h2 id="rating-title" className="text-[36px] font-semibold leading-tight tracking-tight">
         How was your print?
       </h2>
-      <div className="mt-8 flex" role="group" aria-label="Rate from 1 to 5 stars">
+      <div className="mt-2 flex gap-7" role="group" aria-label="Rate from 1 to 5 stars">
         {RATING_LABELS.map((label, i) => {
           const n = i + 1;
           const on = n <= stars;
@@ -647,27 +649,27 @@ function RatingCard({ rating, onRate }: { rating: Rating | null; onRate?: (stars
               aria-label={`${n} ${n === 1 ? "star" : "stars"}, ${label}`}
               aria-pressed={n === stars}
               onClick={() => onRate?.(n)}
-              className={`flex h-[92px] w-[92px] items-center justify-center rounded-[22px] transition-transform active:scale-90 ${on ? "text-[#f2542d]" : "text-[#9aa0a9]"}`}
+              className={`flex h-[124px] w-[124px] items-center justify-center rounded-[28px] transition-transform active:scale-90 ${on ? "text-[#f5a312]" : "text-[#b3b8c0]"}`}
             >
-              <Icon name="star" size={72} strokeWidth={1.5} fill={on ? "currentColor" : "none"} />
+              <Icon name="star" size={118} strokeWidth={1.1} fill={on ? "currentColor" : "#f4f5f7"} />
             </button>
           );
         })}
       </div>
-      <div className="mt-7 flex h-[88px] flex-col items-center justify-start" role="status">
-        {rating ? (
+      <p className="mt-2 flex h-[40px] items-center gap-4 text-[26px]" style={{ color: failed ? "#c22d25" : MUTED }} role="status">
+        {!rating ? (
           <>
-            <p className="text-[32px] font-semibold leading-tight">{RATING_LABELS[stars - 1]}</p>
-            <p className={`mt-2 text-[24px] ${rating.status === "failed" ? "font-semibold text-[#c22d25]" : ""}`} style={rating.status === "failed" ? undefined : { color: MUTED }}>
-              {rating.status === "saved" ? "Thank you for your rating." : rating.status === "saving" ? "Saving your rating..." : "Not saved. Please choose your stars again."}
-            </p>
-          </>
-        ) : (
-          <p className="flex items-center gap-4 text-[26px]" style={{ color: MUTED }}>
             Choose 1 to 5 stars <Keycap>1 - 5</Keycap>
-          </p>
+          </>
+        ) : failed ? (
+          "Not saved. Please choose your stars again."
+        ) : (
+          <>
+            <span className="font-semibold text-[#0f1217]">{RATING_LABELS[stars - 1]}</span>
+            {rating.status === "saved" ? "Thank you for your rating." : "Saving your rating..."}
+          </>
         )}
-      </div>
+      </p>
     </section>
   );
 }
