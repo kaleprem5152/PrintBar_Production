@@ -23,7 +23,7 @@ function fullPolicy(frameAncestors: string): string {
     "default-src 'self'",
     `script-src 'self' 'unsafe-inline' ${isDev ? "'unsafe-eval' " : ""}https://sdk.cashfree.com`,
     "style-src 'self' 'unsafe-inline'",
-    `img-src 'self' data: blob: ${SUPABASE}`,
+    `img-src 'self' data: blob: ${SUPABASE} ${CASHFREE}`,
     "font-src 'self' data:",
     `connect-src 'self' ${SUPABASE} ${CASHFREE}${isDev ? " ws://localhost:* http://localhost:*" : ""}`,
     `frame-src 'self' ${CASHFREE}`,
