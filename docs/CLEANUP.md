@@ -72,6 +72,12 @@ The web service already runs on Railway. Add a second, tiny service that only ca
 
 Note: Railway skips a cron run if the previous one is still running; the run is idempotent, so a skipped or doubled run is harmless.
 
+## Selfies are not touched
+
+Landing-page selfies live in their own private bucket, `printbar-selfies`, which is created on the first upload. The cleanup worker only works on
+`printbar-documents`. Admins view, download and delete selfies in Admin -> Selfies. Together they may use 400 MB (`SELFIE_STORE_LIMIT` in
+`src/lib/server/selfie-core.ts`), because Supabase counts them in the same storage quota as print files; after that new selfies are refused.
+
 ## Metrics and logs
 
 Every run logs one JSON line per event (`cleanup.deleted`, `cleanup.failed`, `cleanup.hold`, `cleanup.orphan`, `cleanup.summary`, ...) with order ids, never PINs, tokens, file names or payment details. The endpoint returns the same summary:

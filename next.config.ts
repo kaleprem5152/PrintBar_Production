@@ -41,7 +41,9 @@ function fullPolicy(frameAncestors: string): string {
 const baseline = (frameAncestors: string) => `frame-ancestors ${frameAncestors}; base-uri 'self'; object-src 'none'`;
 const enforceFull = process.env.CSP_ENFORCE === "1";
 
-function securityHeaders(frameAncestors: "'none'" | "'self'", xfo: "DENY" | "SAMEORIGIN") {
+// The landing page's selfie box needs the camera. Pages that link to it client-side keep their own policy, so they
+// need it too; the kiosk screen never does.
+function securityHeaders(frameAncestors: "'none'" | "'self'", xfo: "DENY" | "SAMEORIGIN", camera: "(self)" | "()" = "(self)") {
   return [
     { key: "Content-Security-Policy", value: enforceFull ? fullPolicy(frameAncestors) : baseline(frameAncestors) },
     ...(enforceFull ? [] : [{ key: "Content-Security-Policy-Report-Only", value: fullPolicy(frameAncestors) }]),
@@ -49,7 +51,7 @@ function securityHeaders(frameAncestors: "'none'" | "'self'", xfo: "DENY" | "SAM
     { key: "X-Content-Type-Options", value: "nosniff" },
     { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
     { key: "Strict-Transport-Security", value: "max-age=31536000" },
-    { key: "Permissions-Policy", value: "camera=(), microphone=(), geolocation=(), usb=(), bluetooth=(), serial=(), payment=(self)" },
+    { key: "Permissions-Policy", value: `camera=${camera}, microphone=(), geolocation=(), usb=(), bluetooth=(), serial=(), payment=(self)` },
   ];
 }
 
@@ -63,7 +65,7 @@ const nextConfig: NextConfig = {
       // Everything except /kiosk and /track: never framable.
       { source: "/:path((?!(?:kiosk|track)(?:/|$)).*)", headers: securityHeaders("'none'", "DENY") },
       // The landing-page demo embeds /kiosk and /track/* from the same origin, so only same-origin framing is allowed there.
-      { source: "/kiosk/:path*", headers: securityHeaders("'self'", "SAMEORIGIN") },
+      { source: "/kiosk/:path*", headers: securityHeaders("'self'", "SAMEORIGIN", "()") },
       { source: "/track/:path*", headers: securityHeaders("'self'", "SAMEORIGIN") },
     ];
   },
