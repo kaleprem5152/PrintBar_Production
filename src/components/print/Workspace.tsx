@@ -9,6 +9,7 @@ import { calculatePrintQuote, parsePageRange } from "@/lib/pricing";
 import { suggestOrientation } from "@/lib/sheet-layout";
 import { createUploadClient, type UploadClient, type UploadHandle } from "@/lib/upload-client";
 import { DocPreview } from "./DocPreview";
+import { loadCashfreeSdk } from "@/lib/cashfree-sdk";
 import { PaymentSheet } from "./PaymentSheet";
 import { SettingsPanel } from "./Settings";
 import { UploadPanel } from "./UploadPanel";
@@ -180,6 +181,12 @@ export function Workspace({ cfg }: { cfg: Cfg }) {
 
   const signature = JSON.stringify([ready.map((d) => [d.serverId, d.useRange ? d.range : ""]), settings]);
   useEffect(() => setOrder(null), [signature]);
+
+  // Load the payment script while the customer picks settings, so the UPI buttons are ready when the sheet opens.
+  const hasDocs = ready.length > 0;
+  useEffect(() => {
+    if (hasDocs) void loadCashfreeSdk();
+  }, [hasDocs]);
 
   async function proceed() {
     if (!canContinue || isBlocked) return;

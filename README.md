@@ -44,7 +44,7 @@ Verified by: `npm test` 220/220, `tsc --noEmit` clean, `next build` OK, Pi unit 
 - Pilot rollout at SGU (internal, supervised, limited, then everyone).
 
 **Not built yet:**
-- Custom UPI Intent payment screen (the Cashfree checkout modal is still used). Needs a sandbox check of what the merchant account allows.
+- Real-phone check of the PrintBar payment screen (UPI app buttons and QR, Cashfree Elements) on Android and iPhone; so far it was only tested against a stand-in for Cashfree's script.
 - Fix `/demo`, which embeds the now-gated kiosk page.
 - Admin dashboard buttons for kiosk pairing, revoke and rotate (API routes exist).
 - Kiosk screen review (back and cancel behaviour, 10-inch scaling).

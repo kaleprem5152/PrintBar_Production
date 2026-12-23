@@ -29,7 +29,13 @@ endpoint in the dashboard; the latest version is 2026-01-01. Change both togethe
    gateway order exists per order. Refresh/retry/double-click: existing `cashfree_order_id` -> Get Order ->
    ACTIVE: reuse `payment_session_id`; PAID: verify+settle; EXPIRED/TERMINATED: `410 expired` (no second order).
    A 409 or a timeout on create also falls back to Get Order.
-4. The customer pays in the Cashfree modal (or, if enabled, UPI app/QR via `/api/payments/upi-session`).
+   The sheet does this as soon as it opens (and again every minute while it waits), so a tap pays at once.
+4. The customer pays on PrintBar's own screen, drawn with Cashfree Elements (`src/components/print/UpiPay.tsx`): UPI app
+   buttons on a phone, a UPI QR on a computer. `cashfree.pay()` is called directly inside the tap. Cards and other methods, or
+   a browser where Elements cannot load, use the Cashfree modal. Elements need the domain whitelisted like the modal does, but
+   not the S2S flag. `/api/payments/upi-session` (Order Pay) does need S2S approval and is not used by the sheet.
+   While a payment is open the sheet polls about every second (`src/lib/payment-poll.ts`); the server asks Cashfree at most
+   every 1.5 s per order.
 5. Confirmation, whichever arrives first, all through one guarded settle (`settleConfirmedPayment`):
    signed webhook, `POST /api/payments/verify` / status poll (server asks Cashfree), reconciliation worker.
    Each requires gateway state SUCCESS, `payment_amount` == server paise exactly, currency present and INR.

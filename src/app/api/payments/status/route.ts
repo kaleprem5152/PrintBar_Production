@@ -14,19 +14,24 @@
  */
 import "server-only";
 import { findByOrderId, toPublic } from "@/lib/server/orders";
-import { findCashfreeOrder, isCashfreeConfigured, isUpiDirectEnabled } from "@/lib/server/cashfree";
+import { cashfreeEnv, findCashfreeOrder, isCashfreeConfigured, isUpiDirectEnabled } from "@/lib/server/cashfree";
 import { confirmAndSettleOrder } from "@/lib/server/reconciliation";
 import { isProduction, orderTokenMatches } from "@/lib/server/security";
 import { derivePaymentUiState, expectedPaise, extractOrderToken, type GatewayOrderSnapshot } from "@/lib/server/payments-core";
 
 export const dynamic = "force-dynamic";
 
-const REFRESH_MIN_INTERVAL_MS = 3_000;
+const REFRESH_MIN_INTERVAL_MS = 1_500;
+/** Get Order only tells us about expiry, so it runs less often than the "is it paid?" check. */
+const ORDER_CHECK_INTERVAL_MS = 9_000;
 const lastRefresh = new Map<string, number>();
+const lastOrderCheck = new Map<string, number>();
 
 function pruneThrottle(now: number) {
-  if (lastRefresh.size < 500) return;
-  for (const [k, t] of lastRefresh) if (now - t > 60_000) lastRefresh.delete(k);
+  for (const m of [lastRefresh, lastOrderCheck]) {
+    if (m.size < 500) continue;
+    for (const [k, t] of m) if (now - t > 60_000) m.delete(k);
+  }
 }
 
 export async function GET(req: Request) {
@@ -61,7 +66,10 @@ export async function GET(req: Request) {
         const r = await confirmAndSettleOrder(order, "poll");
         if (r.state === "settled") order = r.order;
         else if (r.state === "pending") gatewayPaymentStatus = r.gatewayPaymentStatus;
-        if (derivePaymentUiState(order.status) !== "success") gateway = await findCashfreeOrder(order.orderId);
+        if (derivePaymentUiState(order.status) !== "success" && now - (lastOrderCheck.get(order.orderId) ?? 0) >= ORDER_CHECK_INTERVAL_MS) {
+          lastOrderCheck.set(order.orderId, now);
+          gateway = await findCashfreeOrder(order.orderId);
+        }
       } catch {
         gatewayUnreachable = true; // reported honestly; the webhook / reconciliation still settle it
       }
@@ -97,7 +105,9 @@ export async function GET(req: Request) {
       gatewayPaymentStatus,
       gatewayUnreachable,
       throttled,
-      // Capability flag only (no secrets): lets the sheet offer UPI app / QR when Order Pay is enabled.
+      // Which Cashfree mode the browser SDK must use, so the sheet can load its UPI buttons before the session exists.
+      gatewayEnv: isCashfreeConfigured() ? cashfreeEnv() : null,
+      // Whether /api/payments/upi-session (Order Pay, needs S2S approval) is on. The sheet does not use it.
       upiDirect: isUpiDirectEnabled() && isCashfreeConfigured(),
     },
     { headers: { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } },
