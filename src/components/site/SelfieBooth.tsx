@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { Icon } from "@/components/ui/Icon";
-import { fitSelfie, SELFIE_CONSENT } from "@/lib/selfie";
+import { FRAME, frameDots, frameFit, SELFIE_CONSENT } from "@/lib/selfie";
 import { SUPPORT } from "./site-config";
 
 type Photo = { blob: Blob; url: string };
@@ -26,15 +26,53 @@ function cameraProblem(err: unknown): string {
   return "The camera could not be opened. Close other apps that use it and try again, or choose a photo instead.";
 }
 
-/** Redraws the picture as a JPEG. This also removes hidden details such as the location a phone stores in its photos. */
-async function toJpeg(source: CanvasImageSource, width: number, height: number): Promise<Photo> {
-  const size = fitSelfie(width, height);
+const DOTS = frameDots();
+const { photo: HOLE } = FRAME;
+const pct = (part: number, whole: number) => `${(part / whole) * 100}%`;
+
+/** The same frame as the saved picture, laid over the live camera. */
+function FrameOverlay() {
+  const { x, y, width: w, height: h, radius: r } = HOLE;
+  const hole = `M${x + r} ${y}h${w - 2 * r}a${r} ${r} 0 0 1 ${r} ${r}v${h - 2 * r}a${r} ${r} 0 0 1 ${-r} ${r}h${2 * r - w}a${r} ${r} 0 0 1 ${-r} ${-r}v${2 * r - h}a${r} ${r} 0 0 1 ${r} ${-r}z`;
+  return (
+    <svg viewBox={`0 0 ${FRAME.width} ${FRAME.height}`} className="absolute inset-0 h-full w-full" aria-hidden="true">
+      <path d={`M0 0H${FRAME.width}V${FRAME.height}H0z${hole}`} fill="#000" fillRule="evenodd" />
+      {DOTS.map((d) => <circle key={`${d.x},${d.y}`} cx={d.x} cy={d.y} r={FRAME.dotRadius} fill="#fff" />)}
+    </svg>
+  );
+}
+
+/** Draws the picture into the frame as a JPEG. This also removes hidden details such as the location a phone stores in its photos. */
+async function framedJpeg(source: CanvasImageSource, width: number, height: number): Promise<Photo> {
+  const { crop, scale } = frameFit(width, height);
   const canvas = document.createElement("canvas");
-  canvas.width = size.width;
-  canvas.height = size.height;
+  canvas.width = Math.round(FRAME.width * scale);
+  canvas.height = Math.round(FRAME.height * scale);
   const ctx = canvas.getContext("2d");
   if (!ctx || !width || !height) throw new Error("no picture");
-  ctx.drawImage(source, 0, 0, size.width, size.height);
+  ctx.fillStyle = "#000";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.scale(scale, scale);
+  ctx.save();
+  // arcTo instead of roundRect: iPhones before iOS 16 do not have roundRect.
+  const { x, y, width: w, height: h, radius: r } = HOLE;
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+  ctx.clip();
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(source, crop.x, crop.y, crop.width, crop.height, x, y, w, h);
+  ctx.restore();
+  ctx.fillStyle = "#fff";
+  for (const d of DOTS) {
+    ctx.beginPath();
+    ctx.arc(d.x, d.y, FRAME.dotRadius, 0, Math.PI * 2);
+    ctx.fill();
+  }
   const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.88));
   if (!blob) throw new Error("no picture");
   return { blob, url: URL.createObjectURL(blob) };
@@ -123,7 +161,7 @@ export function SelfieBooth() {
   const capture = () => {
     const v = video.current;
     // The live view is mirrored like a mirror; the saved photo is not, so the PrintBar name reads correctly.
-    if (v) void review(() => toJpeg(v, v.videoWidth, v.videoHeight));
+    if (v) void review(() => framedJpeg(v, v.videoWidth, v.videoHeight));
   };
 
   const choose = (picked: File) =>
@@ -133,7 +171,7 @@ export function SelfieBooth() {
         const img = new Image();
         img.src = url;
         await img.decode();
-        return await toJpeg(img, img.naturalWidth, img.naturalHeight);
+        return await framedJpeg(img, img.naturalWidth, img.naturalHeight);
       } finally {
         URL.revokeObjectURL(url);
       }
@@ -164,7 +202,7 @@ export function SelfieBooth() {
   return (
     <>
       <button type="button" onClick={open} className={`${PRIMARY} h-14 px-8 text-[16px]`}>
-        <Icon name="camera" size={20} /> Take a Selfie
+        <Icon name="camera" size={20} /> SnapShot
       </button>
 
       <dialog
@@ -176,7 +214,7 @@ export function SelfieBooth() {
       >
         <div className="flex items-center justify-between">
           <h3 id="selfie-title" className="text-[18px] font-semibold">
-            {step.name === "done" ? "Thank you!" : step.name === "review" ? "Happy with it?" : "Selfie with PrintBar"}
+            {step.name === "done" ? "Thank you!" : step.name === "review" ? "Happy with it?" : "PrintBar SnapShot"}
           </h3>
           <button type="button" onClick={() => dialog.current?.close()} disabled={sending} aria-label="Close" className="-mr-2 flex h-11 w-11 items-center justify-center rounded-full text-mute hover:text-ink disabled:opacity-40">
             <Icon name="x" size={20} />
@@ -184,10 +222,12 @@ export function SelfieBooth() {
         </div>
 
         <div className={camera ? "mt-3" : "hidden"}>
-          <div className="relative aspect-[4/5] max-h-[56dvh] w-full overflow-hidden rounded-2xl bg-paper-2">
-            <video ref={video} muted playsInline aria-label="Live camera" className={`h-full w-full -scale-x-100 object-contain ${step.name === "live" ? "" : "invisible"}`} />
+          <div className="relative mx-auto overflow-hidden rounded-xl bg-ink-2" style={{ aspectRatio: `${FRAME.width} / ${FRAME.height}`, width: `min(100%, calc(60dvh * ${FRAME.width / FRAME.height}))` }}>
+            <video ref={video} muted playsInline aria-label="Live camera" className={`absolute -scale-x-100 object-cover ${step.name === "live" ? "" : "invisible"}`}
+              style={{ left: pct(HOLE.x, FRAME.width), top: pct(HOLE.y, FRAME.height), width: pct(HOLE.width, FRAME.width), height: pct(HOLE.height, FRAME.height) }} />
+            <FrameOverlay />
             {step.name === "starting" && (
-              <p role="status" className="absolute inset-0 flex items-center justify-center p-6 text-center text-[15px] text-mute">
+              <p role="status" className="absolute inset-0 flex items-center justify-center p-10 text-center text-[15px] text-paper/80">
                 Opening the camera. Tap Allow if your phone asks.
               </p>
             )}
@@ -222,7 +262,7 @@ export function SelfieBooth() {
         {step.name === "review" && (
           <div className="mt-3">
             {/* eslint-disable-next-line @next/next/no-img-element -- a local blob, nothing for next/image to optimise */}
-            <img src={step.photo.url} alt="Your selfie" className="mx-auto max-h-[44dvh] rounded-2xl" />
+            <img src={step.photo.url} alt="Your selfie" className="mx-auto max-h-[50dvh] rounded-xl" />
             <label className="mt-4 flex cursor-pointer items-start gap-3 text-[14px] leading-relaxed">
               <input type="checkbox" checked={agreed} disabled={sending} onChange={(e) => setAgreed(e.target.checked)} className="mt-0.5 h-5 w-5 shrink-0 accent-ink" />
               <span>{SELFIE_CONSENT.text}</span>

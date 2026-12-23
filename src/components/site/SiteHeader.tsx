@@ -8,7 +8,7 @@ const LINKS = [
   { href: "/#how", label: "How It Works" },
   { href: "/#privacy", label: "Privacy" },
   { href: "/#kiosks", label: "Find a Kiosk" },
-  { href: "/#selfie", label: "Selfie" },
+  { href: "/#selfie", label: "SnapShot" },
   { href: "/#help", label: "Help" },
   { href: "/#contact", label: "Contact" },
 ];

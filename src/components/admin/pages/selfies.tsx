@@ -41,7 +41,7 @@ export default function Selfies() {
     <div className="space-y-4">
       <PageHeader title="Selfies" subtitle={data ? `${num(data.rows.length)} ${data.rows.length === 1 ? "photo" : "photos"}, ${mb(data.usedBytes)} of ${mb(data.limitBytes)} used` : "Photos sent from the landing page"}
         actions={<UpdatedAt updatedAt={updatedAt} refreshing={refreshing} onRefresh={reload} failed={!!error} />} />
-      <Notice tone="info" title="Everyone here agreed to advertising use">Each person confirmed they are 18 or older and that PrintBar may use the photo in advertisements. If someone sends their code and asks for removal, delete the photo here and stop using it.</Notice>
+      <Notice tone="info" title="Everyone here agreed to advertising use">Each person confirmed that everyone in the photo agrees to PrintBar using it in advertisements. If someone sends their code and asks for removal, delete the photo here and stop using it.</Notice>
       <Card>
         <SearchInput value={q} onChange={(v) => { setQ(v); setShown(STEP); }} placeholder="Search selfie code" />
         <div className="mt-4">
@@ -53,7 +53,7 @@ export default function Selfies() {
                 <li key={s.name}>
                   <a href={photoUrl(s)} target="_blank" rel="noreferrer" aria-label={`Open selfie ${s.code}`} className={cx("block rounded-lg", FOCUS)}>
                     {/* eslint-disable-next-line @next/next/no-img-element -- private photo behind the admin login */}
-                    <img src={photoUrl(s)} alt={`Selfie ${s.code}`} loading="lazy" className="aspect-[4/5] w-full rounded-lg bg-slate-100 object-cover" />
+                    <img src={photoUrl(s)} alt={`Selfie ${s.code}`} loading="lazy" className="aspect-[1296/1804] w-full rounded-lg bg-slate-100 object-contain" />
                   </a>
                   <p className="mt-2 font-mono text-[13px] font-medium text-slate-900">{s.code}</p>
                   <p className="text-xs text-slate-500">{dateTime(s.takenAt)}</p>

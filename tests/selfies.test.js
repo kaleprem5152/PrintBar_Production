@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { fitSelfie, SELFIE_MAX_EDGE } from "../src/lib/selfie.ts";
+import { FRAME, frameDots, frameFit, SELFIE_MAX_EDGE } from "../src/lib/selfie.ts";
 import { cleanJpeg, newSelfieName, parseSelfieName, SELFIE_STORE_LIMIT, storeIsFull } from "../src/lib/server/selfie-core.ts";
 
 const read = (p) => readFileSync(new URL(`../${p}`, import.meta.url), "utf8");
@@ -53,9 +53,20 @@ test("selfies stop before they fill the storage shared with print files", () => 
   assert.equal(storeIsFull(Array(SELFIE_STORE_LIMIT.files).fill({ size: 1 }), 1), true);
 });
 
-test("photos are scaled down but never up", () => {
-  assert.deepEqual(fitSelfie(4096, 3072), { width: SELFIE_MAX_EDGE, height: 1536 });
-  assert.deepEqual(fitSelfie(720, 1280), { width: 720, height: 1280 });
+test("the frame cuts a centred portrait and never enlarges the photo", () => {
+  const wide = frameFit(1920, 1440);
+  assert.deepEqual(wide.crop, { x: 420, y: 0, width: 1080, height: 1440 });
+  assert.equal(wide.scale, 0.9);
+  assert.deepEqual(frameFit(1200, 2000).crop, { x: 0, y: 200, width: 1200, height: 1600 });
+  assert.ok(FRAME.height * frameFit(6000, 8000).scale <= SELFIE_MAX_EDGE);
+});
+
+test("the lettering sits in the black strip under the photo", () => {
+  const dots = frameDots();
+  const bottom = FRAME.photo.y + FRAME.photo.height;
+  for (const d of dots) assert.ok(d.y > bottom && d.y < FRAME.height && d.x > 0 && d.x < FRAME.width);
+  const mid = FRAME.width / 2;
+  assert.ok(dots.some((d) => d.x < mid) && dots.some((d) => d.x > mid));
 });
 
 test("the document cleanup and the selfies use different buckets", () => {

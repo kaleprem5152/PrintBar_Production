@@ -246,7 +246,7 @@ export function Faq({ prices }: { prices: Prices }) {
 export function SelfieSection() {
   return (
     <section id="selfie" className="mx-auto max-w-3xl px-5 py-20 text-center lg:px-8 lg:py-24">
-      <p className="text-[13px] font-semibold uppercase tracking-[0.14em] text-signal">Selfie</p>
+      <p className="text-[13px] font-semibold uppercase tracking-[0.14em] text-signal">SnapShot</p>
       <h2 className="mt-3 text-4xl font-semibold tracking-tight md:text-5xl">
         Snap a selfie <span className="font-display italic font-normal">with PrintBar.</span>
       </h2>
