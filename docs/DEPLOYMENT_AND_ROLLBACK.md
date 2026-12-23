@@ -66,7 +66,11 @@ What the 30-minute rule does and does not guarantee:
 
 Files: `drizzle/0000_blue_boomerang.sql` (original), `0001_print_attempt_identity.sql` (now a no-op when `device_print_jobs` does not exist yet),
 `0002_schema_convergence.sql` and `0003_constraints_guarded.sql` (**generated** from `src/db/schema.ts` by `scripts/gen-schema-sql.mjs`; CI fails if they drift),
-`drizzle/manual/fk-validate-001.sql` (manual). All additive, idempotent, no DROP/DELETE/type change. The journal now lists all four.
+`drizzle/manual/fk-validate-001.sql` (manual). All additive, idempotent, no DROP/DELETE/type change. The journal lists every file.
+
+`0004_order_ratings.sql` (table for the kiosk star ratings) can also be pasted as it is into the Supabase SQL editor. Apply it **before** deploying the code
+that uses it: without the table everything else works, but customers who tap a star see "Not saved". `migrate.mjs` later finds it in place.
+Read the ratings with `SELECT stars, count(*) FROM order_ratings GROUP BY stars ORDER BY stars DESC;`
 
 1. **Back up first** (section 6). Run on **staging** with a copy of production data before production.
 2. Plan (read-only): `DATABASE_URL=... node --experimental-strip-types src/db/migrate.mjs --plan`

@@ -11,6 +11,10 @@ ALTER TABLE "device_events" VALIDATE CONSTRAINT "device_events_order_id_orders_o
 SELECT count(*) AS orphans FROM "device_print_jobs" c WHERE c."order_id" IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "orders" p WHERE p."order_id" = c."order_id");
 ALTER TABLE "device_print_jobs" VALIDATE CONSTRAINT "device_print_jobs_order_id_orders_order_id_fk";
 
+-- order_ratings.order_id -> orders.order_id
+SELECT count(*) AS orphans FROM "order_ratings" c WHERE c."order_id" IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "orders" p WHERE p."order_id" = c."order_id");
+ALTER TABLE "order_ratings" VALIDATE CONSTRAINT "order_ratings_order_id_orders_order_id_fk";
+
 -- payment_transactions.order_id -> orders.order_id
 SELECT count(*) AS orphans FROM "payment_transactions" c WHERE c."order_id" IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "orders" p WHERE p."order_id" = c."order_id");
 ALTER TABLE "payment_transactions" VALIDATE CONSTRAINT "payment_transactions_order_id_orders_order_id_fk";

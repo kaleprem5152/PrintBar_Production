@@ -1,9 +1,11 @@
 "use client";
 
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
-import { pollJobRequest, pricingRequest, startJobRequest, statusRequest, verifyPinRequest, type PriceCard } from "./api";
-import { COMPLETED_RETURN_S, idleDecision, secondsUntilReset } from "./idle";
+import { pollJobRequest, pricingRequest, rateOrderRequest, startJobRequest, statusRequest, verifyPinRequest, type PriceCard } from "./api";
+import { COMPLETED_RETURN_S, RATED_RETURN_S, idleDecision, secondsUntilReset } from "./idle";
 import { usePrintProgress } from "@/lib/use-print-progress";
+import { parseStars } from "@/lib/rating";
+import type { Rating } from "./types";
 import { KIOSK_KEY_EVENT, keyEventToInput, parseExternalKeyName, shouldPreventDefaultForInput, type KioskInput } from "./input";
 import {
   CompletedScreen,
@@ -57,6 +59,7 @@ export function KioskApp() {
   const [origin] = useState(() => (typeof window === "undefined" ? "https://printbar.example" : window.location.origin));
   const [prices, setPrices] = useState<PriceCard | null>(null);
   const [tick, setTick] = useState(0); // seconds on the Completed screen
+  const completedFor = useRef(0); // same seconds, readable by the timer and by a rating
   const [idleLeft, setIdleLeft] = useState(0);
   const stateRef = useRef(state);
   const lastActivity = useRef(0);
@@ -207,11 +210,11 @@ export function KioskApp() {
   const onCompleted = view === "completed";
   useEffect(() => {
     if (!onCompleted) return;
-    let n = 0;
+    completedFor.current = 0;
     const id = setInterval(() => {
-      n += 1;
-      setTick(n);
-      if (n >= COMPLETED_RETURN_S) dispatch({ type: "RESET" });
+      completedFor.current += 1;
+      setTick(completedFor.current);
+      if (completedFor.current >= COMPLETED_RETURN_S) dispatch({ type: "RESET" });
     }, 1000);
     return () => {
       clearInterval(id);
@@ -219,13 +222,42 @@ export function KioskApp() {
     };
   }, [onCompleted]);
 
+  /* ---------- star rating: saved on the first tap; tapping other stars replaces it ---------- */
+  const [rating, setRating] = useState<Rating | null>(null);
+  const picked = useRef<{ orderId: string; stars: number } | null>(null);
+  const ratingQueue = useRef<Promise<void>>(Promise.resolve());
+  const viewRef = useRef(view);
+  useEffect(() => {
+    viewRef.current = view;
+  });
+  const rate = useCallback((stars: number) => {
+    const orderId = stateRef.current.order?.orderId;
+    if (!orderId || viewRef.current !== "completed") return;
+    const pick = { orderId, stars };
+    picked.current = pick;
+    setRating({ ...pick, status: "saving" });
+    completedFor.current = Math.min(completedFor.current, COMPLETED_RETURN_S - RATED_RETURN_S);
+    setTick(completedFor.current);
+    // One request at a time, so an earlier pick can never overwrite a later one. The next customer's rating
+    // does not call off this one.
+    const wanted = () => picked.current === pick || picked.current?.orderId !== orderId;
+    ratingQueue.current = ratingQueue.current.then(async () => {
+      if (!wanted()) return;
+      const saved = await rateOrderRequest(orderId, stars, wanted);
+      if (picked.current === pick) setRating({ ...pick, status: saved ? "saved" : "failed" });
+    });
+  }, []);
+
   /* ---------- input: keyboard / keypad -> KioskInput -> events ---------- */
   const handleInput = useCallback((i: KioskInput, target: Element | null) => {
     const s = stateRef.current;
     const onButton = !!target && (target.tagName === "BUTTON" || target.tagName === "A");
     switch (i.kind) {
-      case "digit":
+      case "digit": {
+        const stars = parseStars(Number(i.digit));
+        if (viewRef.current === "completed" && stars) return rate(stars);
         return dispatch({ type: "INPUT_DIGIT", digit: i.digit });
+      }
       case "backspace":
         return dispatch({ type: "INPUT_BACKSPACE" });
       case "clear":
@@ -251,7 +283,7 @@ export function KioskApp() {
         return;
       }
     }
-  }, []);
+  }, [rate]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -361,7 +393,7 @@ export function KioskApp() {
       screen = order ? <PrintingScreen {...common} order={order} percent={percent} /> : <ProblemScreen {...common} kind="order_not_found" />;
       break;
     case "completed":
-      screen = order ? <CompletedScreen {...common} order={order} secondsLeft={Math.max(0, COMPLETED_RETURN_S - tick)} /> : <ProblemScreen {...common} kind="order_not_found" />;
+      screen = order ? <CompletedScreen {...common} order={order} rating={rating?.orderId === order.orderId ? rating : null} onRate={rate} secondsLeft={Math.max(0, COMPLETED_RETURN_S - tick)} /> : <ProblemScreen {...common} kind="order_not_found" />;
       break;
     default:
       screen = <ProblemScreen {...common} kind={state.reason ?? "needs_staff"} order={order} message={state.message} busy={state.pending === "retry"} />;

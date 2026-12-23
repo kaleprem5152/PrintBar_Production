@@ -424,6 +424,14 @@ CREATE TABLE IF NOT EXISTS "notifications" (
   "created_at" timestamp with time zone DEFAULT now() NOT NULL
 );
 --> statement-breakpoint
+CREATE TABLE IF NOT EXISTS "order_ratings" (
+  "order_id" text NOT NULL PRIMARY KEY,
+  "device_id" text NOT NULL,
+  "stars" integer NOT NULL,
+  "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+  "updated_at" timestamp with time zone DEFAULT now() NOT NULL
+);
+--> statement-breakpoint
 CREATE TABLE IF NOT EXISTS "orders" (
   "id" serial NOT NULL PRIMARY KEY,
   "order_id" text NOT NULL,
@@ -1092,6 +1100,14 @@ ALTER TABLE "notifications" ADD COLUMN IF NOT EXISTS "read_by" integer[] DEFAULT
 --> statement-breakpoint
 ALTER TABLE "notifications" ADD COLUMN IF NOT EXISTS "created_at" timestamp with time zone DEFAULT now() NOT NULL;
 --> statement-breakpoint
+ALTER TABLE "order_ratings" ADD COLUMN IF NOT EXISTS "device_id" text;
+--> statement-breakpoint
+ALTER TABLE "order_ratings" ADD COLUMN IF NOT EXISTS "stars" integer;
+--> statement-breakpoint
+ALTER TABLE "order_ratings" ADD COLUMN IF NOT EXISTS "created_at" timestamp with time zone DEFAULT now() NOT NULL;
+--> statement-breakpoint
+ALTER TABLE "order_ratings" ADD COLUMN IF NOT EXISTS "updated_at" timestamp with time zone DEFAULT now() NOT NULL;
+--> statement-breakpoint
 ALTER TABLE "orders" ADD COLUMN IF NOT EXISTS "order_id" text;
 --> statement-breakpoint
 ALTER TABLE "orders" ADD COLUMN IF NOT EXISTS "token" text;
@@ -1603,6 +1619,8 @@ CREATE INDEX IF NOT EXISTS "kiosk_sessions_device_idx" ON "kiosk_sessions" ("dev
 CREATE INDEX IF NOT EXISTS "maint_printer_idx" ON "maintenance_records" ("printer_id");
 --> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "notifications_created_idx" ON "notifications" ("created_at");
+--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS "order_ratings_created_idx" ON "order_ratings" ("created_at");
 --> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "orders_pin_idx" ON "orders" ("pin");
 --> statement-breakpoint

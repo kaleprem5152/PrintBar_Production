@@ -10,6 +10,7 @@
 export const IDLE_WARN_MS = 45_000; // show "Still there?" after this much inactivity
 export const IDLE_RESET_MS = 60_000; // clear customer state and go to welcome
 export const COMPLETED_RETURN_S = 25; // "Done" screen auto-returns after this many seconds
+export const RATED_RETURN_S = 8; // at least this long to read the thank-you after a rating
 export const MANUAL_HELP_RESET_MS = 60_000; // "ask staff" notice does not block the next customer forever
 
 /** Screens where inactivity triggers the warning and the reset. */

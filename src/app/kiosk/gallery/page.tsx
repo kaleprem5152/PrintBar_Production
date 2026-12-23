@@ -96,6 +96,14 @@ export default async function Gallery() {
           <Card n="09" title="Completed">
             <CompletedScreen order={{ ...ORDER, pagesPrinted: 30, progress: 100, pagesRemaining: 0 }} secondsLeft={25} actions={acts({ screen: "completed", order: ORDER })} />
           </Card>
+          <Card n="09b" title="Completed - rated">
+            <CompletedScreen
+              order={{ ...ORDER, pagesPrinted: 30, progress: 100, pagesRemaining: 0 }}
+              rating={{ orderId: ORDER.orderId, stars: 4, status: "saved" }}
+              secondsLeft={12}
+              actions={acts({ screen: "completed", order: ORDER })}
+            />
+          </Card>
           <Card n="10a" title="Failed - PIN attempts used">
             {problem("invalid_pin", "failed", { order: null })}
           </Card>
