@@ -160,7 +160,7 @@ export function SelfieBooth() {
 
   const capture = () => {
     const v = video.current;
-    // Neither the live view nor the photo is mirrored: nothing flips on capture, and the PrintBar name reads correctly.
+    // Only the live view is mirrored, like any selfie camera. The photo is the true view, so writing in it reads correctly.
     if (v) void review(() => framedJpeg(v, v.videoWidth, v.videoHeight));
   };
 
@@ -223,7 +223,7 @@ export function SelfieBooth() {
 
         <div className={camera ? "mt-3" : "hidden"}>
           <div className="relative mx-auto overflow-hidden rounded-xl bg-ink-2" style={{ aspectRatio: `${FRAME.width} / ${FRAME.height}`, width: `min(100%, calc(60dvh * ${FRAME.width / FRAME.height}))` }}>
-            <video ref={video} muted playsInline aria-label="Live camera" className={`absolute object-cover ${step.name === "live" ? "" : "invisible"}`}
+            <video ref={video} muted playsInline aria-label="Live camera" className={`absolute -scale-x-100 object-cover ${step.name === "live" ? "" : "invisible"}`}
               style={{ left: pct(HOLE.x, FRAME.width), top: pct(HOLE.y, FRAME.height), width: pct(HOLE.width, FRAME.width), height: pct(HOLE.height, FRAME.height) }} />
             <FrameOverlay />
             {step.name === "starting" && (
