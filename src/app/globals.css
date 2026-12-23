@@ -123,16 +123,19 @@
   animation: bar-sheen 1.6s ease-in-out infinite;
 }
 
-/* Upload: arrows rise through the page while sending, then a line scans it while it is checked */
-@keyframes upload-rise {
-  0% { transform: translateY(38px); opacity: 0; }
-  35%, 65% { opacity: 1; }
-  100% { transform: translateY(-38px); opacity: 0; }
+/* Upload: pages fly in an arc from the phone to the kiosk (x and y on separate groups make the arc) */
+@keyframes upload-x { from { transform: translateX(66px); } to { transform: translateX(250px); } }
+@keyframes upload-y {
+  0% { transform: translateY(84px) rotate(0deg); animation-timing-function: cubic-bezier(0.2, 0.7, 0.4, 1); }
+  45% { transform: translateY(26px) rotate(10deg); animation-timing-function: cubic-bezier(0.6, 0, 0.8, 0.4); }
+  100% { transform: translateY(92px) rotate(0deg); }
 }
-@keyframes upload-scan { from { transform: translateY(6px); } to { transform: translateY(68px); } }
-.upload-arrow { animation: upload-rise 1.8s linear infinite; }
-.upload-arrow-2 { animation-delay: -0.9s; }
-.upload-scan { animation: upload-scan 1s ease-in-out infinite alternate; }
+@keyframes upload-dot { 0%, 70%, 100% { opacity: 0.25; } 30% { opacity: 1; } }
+@keyframes upload-tick { 0%, 100% { transform: translateY(1.5px); } 50% { transform: translateY(-1.5px); } }
+.upload-x { animation: upload-x 2.4s cubic-bezier(0.45, 0.1, 0.55, 0.9) infinite; }
+.upload-y { animation: upload-y 2.4s infinite; }
+.upload-dot { animation: upload-dot 1s ease-in-out infinite; }
+.upload-tick { animation: upload-tick 0.8s ease-in-out infinite; }
 
 /* Ticket perforation: a dashed line with a notch punched out of each edge */
 .ticket-cut { position: relative; border-top: 2px dashed var(--color-line); margin: 0 18px; }
@@ -188,8 +191,8 @@ input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; }
     animation: none !important;
   }
   .animate-flow-label, .animate-flow-printed { opacity: 1; }
-  .upload-arrow, .bar-moving::after { animation: none !important; }
-  .upload-arrow-2 { display: none; }
+  .bar-moving::after { animation: none !important; }
+  .upload-x { display: none; }
 }
 
 .pb-safe { padding-bottom: env(safe-area-inset-bottom); }

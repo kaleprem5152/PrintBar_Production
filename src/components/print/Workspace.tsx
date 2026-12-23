@@ -11,7 +11,7 @@ import { createUploadClient, type UploadClient, type UploadHandle } from "@/lib/
 import { DocPreview } from "./DocPreview";
 import { PaymentSheet } from "./PaymentSheet";
 import { SettingsPanel } from "./Settings";
-import { UploadingRow } from "./UploadingRow";
+import { UploadPanel } from "./UploadPanel";
 import { fmtSize, type Cfg, type Settings, type UDoc } from "./types";
 
 const STEPS = ["Upload", "Preview", "Settings", "Summary", "Payment"];
@@ -344,16 +344,10 @@ export function Workspace({ cfg }: { cfg: Cfg }) {
                 }}
                 className={`rounded-[24px] border bg-white p-2 transition ${drag ? "border-signal bg-signal-soft" : "border-line"}`}
               >
+                {uploading && <UploadPanel docs={docs.filter((d) => d.status === "uploading")} onCancel={removeDoc} />}
                 <ul className="space-y-1">
-                  {docs.map((d) => {
+                  {docs.filter((d) => d.status !== "uploading").map((d) => {
                     const on = active?.localId === d.localId;
-                    if (d.status === "uploading") {
-                      return (
-                        <li key={d.localId}>
-                          <UploadingRow name={d.name} size={d.size} progress={d.progress} onCancel={() => removeDoc(d)} />
-                        </li>
-                      );
-                    }
                     return (
                       <li key={d.localId}>
                         <div
