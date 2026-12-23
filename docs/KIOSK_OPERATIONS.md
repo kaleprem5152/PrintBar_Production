@@ -86,3 +86,10 @@ F5 / Ctrl+R, Ctrl+L and Alt+Left, Ctrl+Shift+I / F12 (blocked by policy), Ctrl+P
 blocked by the URL blocklist), the Menu key / Shift+F10 (context menu: web app), Ctrl+Alt+T and Alt+F2 (desktop
 shortcuts of the compositor: configure in labwc/wayfire if present: unchecked), Ctrl+Alt+F1-F7 (VT switch). Anything that
 lets a customer reach a shell or another site must be removed from the compositor's keybindings.
+
+## Idle film
+After 2 minutes without a touch or key on the start screen, the kiosk loops a silent film (`public/media/kiosk-idle-v2.mp4`).
+Any touch, click or key only closes it and shows the start screen. It never plays over a customer's screen, a printer fault or
+a lost connection. The film shows the prices, so it stops playing when the active price card differs from
+`src/components/kiosk/idleFilm.ts`; it also shows a QR code to the Railway address. To change it, add a file with a **new
+name** (files in `/media` are cached for a year) and update `idleFilm.ts`. Playback is **unverified on a real unit**.
