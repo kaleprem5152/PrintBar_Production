@@ -92,7 +92,7 @@ def test_execute_remote_command_test_print(agent):
 
 
 def test_heartbeat_payload_generation(agent):
-    with patch("requests.post") as mock_post:
+    with patch("agent.cloud_http.post") as mock_post:
         mock_res = MagicMock()
         mock_res.status_code = 200
         mock_res.json.return_value = {

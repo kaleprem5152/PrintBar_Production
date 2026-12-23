@@ -212,7 +212,7 @@ def _run_pipeline(agent, fresh_db, progress_side_effect, order_id="PB-2026-00045
     dl = MagicMock(status_code=200, headers={"Content-Type": "application/pdf"})
     dl.iter_content.return_value = [b"%PDF-1.4"]
     with patch.object(agent.monitor, "is_printer_ready", return_value=(True, "ready")), \
-         patch("agent.requests.get", return_value=dl), \
+         patch("agent.cloud_http.get", return_value=dl), \
          patch.object(agent.cups, "print_file", return_value=(True, cups_job, None)), \
          patch.object(agent.cups, "get_job_progress", side_effect=progress_side_effect), \
          patch.object(agent, "_report_processing", return_value=True), \
@@ -276,7 +276,7 @@ def test_completed_job_is_marked_complete_even_if_ack_pending(agent, fresh_db):
     dl = MagicMock(status_code=200, headers={"Content-Type": "application/pdf"})
     dl.iter_content.return_value = [b"%PDF"]
     with patch.object(agent.monitor, "is_printer_ready", return_value=(True, "")), \
-         patch("agent.requests.get", return_value=dl), \
+         patch("agent.cloud_http.get", return_value=dl), \
          patch.object(agent.cups, "print_file", return_value=(True, "printbar-kyocera-9", None)), \
          patch.object(agent.cups, "get_job_progress", side_effect=progress), \
          patch.object(agent, "_report_processing", return_value=True), \
@@ -417,7 +417,7 @@ def test_duplicate_claim_is_never_reprinted(agent, fresh_db):
         "jobRef": "JOB-NEW", "settings": {"colorMode": "bw", "copies": 1}, "docs": [{"id": "d", "pages": 1}],
         "pagesToPrint": 1, "attempts": [{"attemptId": "ATT-NEW", "attemptNo": 2, "docId": "d"}],
     }
-    with patch("agent.requests.post", return_value=claim), \
+    with patch("agent.cloud_http.post", return_value=claim), \
          patch.object(agent, "_execute_print_pipeline") as pipeline, \
          patch.object(agent, "_report_failure") as fail:
         agent._claim_and_execute_job("PB-2026-00045")
@@ -436,7 +436,7 @@ def _ok(event_id):
 
 
 def test_completion_event_id_is_deterministic_and_deduplicated(agent, fresh_db):
-    with patch("requests.post", return_value=_ok("cmp_ATT-X")) as post:
+    with patch("agent.cloud_http.post", return_value=_ok("cmp_ATT-X")) as post:
         assert agent._report_complete("ORD-X", 1, "printbar-kyocera-1", attempt_id="ATT-X", printer="printbar-kyocera") is True
         assert agent._report_complete("ORD-X", 1, "printbar-kyocera-1", attempt_id="ATT-X", printer="printbar-kyocera") is True
     assert post.call_count == 1  # second call short-circuits on the synced outbox row
@@ -449,7 +449,7 @@ def test_completion_event_id_is_deterministic_and_deduplicated(agent, fresh_db):
 
 def test_permanent_rejection_is_parked(agent, fresh_db):
     r409 = MagicMock(status_code=409, text="Cannot complete order from state 'requires_manual_review'")
-    with patch("requests.post", return_value=r409):
+    with patch("agent.cloud_http.post", return_value=r409):
         assert agent._report_complete("ORD-409", 1, "printbar-kyocera-2", attempt_id="ATT-409", printer="printbar-kyocera") is False
     assert not any(e["event_id"] == "cmp_ATT-409" for e in fresh_db.get_pending_outbox())
     assert fresh_db.get_outbox_stats()["parked_events"] == 1
@@ -457,7 +457,7 @@ def test_permanent_rejection_is_parked(agent, fresh_db):
 
 def test_server_error_keeps_retrying(agent, fresh_db):
     r503 = MagicMock(status_code=503, text="Database unavailable")
-    with patch("requests.post", return_value=r503):
+    with patch("agent.cloud_http.post", return_value=r503):
         agent._report_complete("ORD-503", 1, "printbar-kyocera-3", attempt_id="ATT-503", printer="printbar-kyocera")
     with fresh_db.get_connection() as conn:
         row = conn.execute("SELECT backlog_status, last_status FROM outbox_events WHERE event_id = 'cmp_ATT-503'").fetchone()
@@ -500,7 +500,7 @@ def test_dry_run_sends_nothing(agent, fresh_db):
     _incident_state(fresh_db)
     att = fresh_db.get_manual_review_recheck_candidates(72)[0]
     with patch.object(agent.cups, "get_job_progress", return_value=dict(COMPLETED_PROGRESS)), \
-         patch("agent.requests.post") as post:
+         patch("agent.cloud_http.post") as post:
         out = agent.reconcile_attempt_from_history(att, dry_run=True)
     post.assert_not_called()
     assert out["action"] == "would_reconcile"
@@ -516,7 +516,7 @@ def test_apply_reconciles_when_cloud_acknowledges(agent, fresh_db):
     resp.json.return_value = {"ok": True, "acknowledged": True, "eventId": "rec_ATT-DB11DB6651DEC2C7", "status": "completed"}
     with patch.object(agent.cups, "get_job_progress", return_value=dict(COMPLETED_PROGRESS)), \
          patch.object(agent.cups, "print_file") as print_file, \
-         patch("agent.requests.post", return_value=resp) as post:
+         patch("agent.cloud_http.post", return_value=resp) as post:
         out = agent.reconcile_attempt_from_history(att, dry_run=False)
     print_file.assert_not_called()  # never a second physical print
     assert out["action"] == "reconciled"
@@ -542,7 +542,7 @@ def test_cloud_refusal_stops_and_changes_nothing(agent, fresh_db):
     resp = MagicMock(status_code=409, content=b"{}", text="Order has 1 refund record(s)")
     resp.json.return_value = {"error": "Order has 1 refund record(s) (REFUND_REQUESTED); reconcile refused."}
     with patch.object(agent.cups, "get_job_progress", return_value=dict(COMPLETED_PROGRESS)), \
-         patch("agent.requests.post", return_value=resp):
+         patch("agent.cloud_http.post", return_value=resp):
         out = agent.reconcile_attempt_from_history(att, dry_run=False)
     assert out["action"] == "rejected"
     a = _attempts(fresh_db, "PB-2026-00045")[0]
@@ -555,7 +555,7 @@ def test_not_completed_in_cups_is_left_for_staff(agent, fresh_db):
     _incident_state(fresh_db)
     att = fresh_db.get_manual_review_recheck_candidates(72)[0]
     with patch.object(agent.cups, "get_job_progress", return_value={"state": "canceled", "verified": True}), \
-         patch("agent.requests.post") as post:
+         patch("agent.cloud_http.post") as post:
         out = agent.reconcile_attempt_from_history(att, dry_run=False)
     post.assert_not_called()
     assert out["action"] == "not_completed"
@@ -566,7 +566,7 @@ def test_recovery_script_dry_run(dev_env, fresh_db, capsys):
     import reconcile_order
     _incident_state(fresh_db)
     with patch.object(CupsManager, "get_job_progress", return_value=dict(COMPLETED_PROGRESS)), \
-         patch("agent.requests.post") as post:
+         patch("agent.cloud_http.post") as post:
         rc = reconcile_order.main(["--order", "PB-2026-00045", "--expect-cups-job", "PRINTBAR_KYOCERA-38", "--env-file", ""])
     post.assert_not_called()
     assert rc == 0
@@ -576,7 +576,7 @@ def test_recovery_script_dry_run(dev_env, fresh_db, capsys):
 def test_recovery_script_refuses_wrong_cups_job(dev_env, fresh_db):
     import reconcile_order
     _incident_state(fresh_db)
-    with patch("agent.requests.post") as post:
+    with patch("agent.cloud_http.post") as post:
         rc = reconcile_order.main(["--order", "PB-2026-00045", "--expect-cups-job", "PRINTBAR_KYOCERA-39", "--env-file", "", "--apply"])
     post.assert_not_called()
     assert rc == 3
@@ -590,12 +590,12 @@ def test_complete_before_bind_is_retried_not_dropped(agent, fresh_db):
     import requests as _rq
 
     # 1. Bind fails on the network and waits in the outbox
-    with patch("requests.post", side_effect=_rq.ConnectionError("blip")):
+    with patch("agent.cloud_http.post", side_effect=_rq.ConnectionError("blip")):
         assert agent._bind_attempt("ORD-RACE", "ATT-RACE", "printbar-kyocera", "printbar-kyocera-5") is False
 
     # 2. Completion is rejected with 422 because the bind has not landed yet
     r422 = MagicMock(status_code=422, text="Attempt 'ATT-RACE' has no persisted CUPS job ID bound.")
-    with patch("requests.post", return_value=r422):
+    with patch("agent.cloud_http.post", return_value=r422):
         assert agent._report_complete("ORD-RACE", 1, "printbar-kyocera-5", attempt_id="ATT-RACE", printer="printbar-kyocera") is False
     with fresh_db.get_connection() as conn:
         row = conn.execute("SELECT backlog_status FROM outbox_events WHERE event_id = 'cmp_ATT-RACE'").fetchone()
@@ -613,7 +613,7 @@ def test_complete_before_bind_is_retried_not_dropped(agent, fresh_db):
         return _ok(body["eventId"])
 
     agent.last_outbox_flush_time = 0
-    with patch("requests.post", side_effect=ack):
+    with patch("agent.cloud_http.post", side_effect=ack):
         agent.flush_outbox()
     assert sent == ["action=bind", "action=complete"]
     with fresh_db.get_connection() as conn:

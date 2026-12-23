@@ -34,6 +34,7 @@ import {
 const RESUME_KEY = "pb_kiosk_resume_order";
 const HEARTBEAT_MS = 2500;
 const POLL_MS = 1000;
+const AUTO_SUBMIT_MS = 250;
 
 function safeSession(op: "get" | "set" | "remove", value?: string): string | null {
   try {
@@ -123,6 +124,14 @@ export function KioskApp() {
       void statusRequest().then((r) => dispatch({ type: "STATUS_RESULT", gen, seq, result: r.kind === "status" ? { kind: "status", printer: r.printer } : { kind: "network" } }));
     }
   }, [state]);
+
+  /* ---------- the fourth digit submits by itself; the short pause lets the last dot appear ---------- */
+  const pinComplete = state.screen === "pin" && enterAction(state)?.event.type === "SUBMIT_PIN";
+  useEffect(() => {
+    if (!pinComplete) return;
+    const id = setTimeout(() => dispatch({ type: "SUBMIT_PIN" }), AUTO_SUBMIT_MS);
+    return () => clearTimeout(id);
+  }, [pinComplete]);
 
   /* ---------- job polling: real progress only; errors are surfaced, never ignored ---------- */
   const polling = shouldPollOrder(state);

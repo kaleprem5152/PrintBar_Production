@@ -8,11 +8,13 @@
  */
 import "server-only";
 import { randomBytes } from "crypto";
+import { after } from "next/server";
 import type { OrderDoc } from "@/db/schema";
 import { HARDWARE } from "@/lib/config";
 import { calculatePrintQuote, limitErrors, type PagesPerSheet } from "@/lib/pricing";
 import { readChargePricing } from "@/lib/server/active-pricing";
 import { createOrderRecord, logAuditEvent } from "@/lib/server/orders";
+import { preparePrintFiles } from "@/lib/server/print-ready";
 import { readMeta, type FileMeta } from "@/lib/server/files";
 import { hashToken } from "@/lib/server/upload-core";
 import { attachUploadsToOrder, draftOwnsDocs } from "@/lib/server/upload-store";
@@ -75,8 +77,9 @@ export async function POST(req: Request) {
 
   // Page counts come from the server's own upload record — never trust client metadata
   const metas: FileMeta[] = [];
-  for (const d of b.docs) {
-    const meta = await readMeta(d.id);
+  const found = await Promise.all(b.docs.map((d) => readMeta(d.id)));
+  for (const [i, d] of b.docs.entries()) {
+    const meta = found[i];
     if (!meta) {
       return Response.json(
         { error: `${d.name} is no longer available. Please upload it again.` },
@@ -162,6 +165,9 @@ export async function POST(req: Request) {
       copies,
     },
   });
+
+  // Build the printer's file while the customer pays and walks to the kiosk.
+  after(() => preparePrintFiles({ orderId, docs, pagesPerSheet: quote.pagesPerSheet, orientation, sides }));
 
   return Response.json({
     orderId,

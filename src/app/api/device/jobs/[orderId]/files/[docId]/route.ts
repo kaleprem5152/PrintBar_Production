@@ -10,22 +10,12 @@ import { and, eq, inArray, isNull, or } from "drizzle-orm";
 import { db } from "@/db";
 import { devicePrintJobs, orders } from "@/db/schema";
 import { authenticateDevice } from "@/lib/server/device-auth";
-import { getStoredFile } from "@/lib/server/files";
-import { imposeFile } from "@/lib/server/imposition";
-import type { PagesPerSheet } from "@/lib/pricing";
+import type { PrintFile } from "@/lib/server/print-cache";
+import { PrintFileError, getPrintFile } from "@/lib/server/print-ready";
 
 export const dynamic = "force-dynamic";
 
 type Params = { params: Promise<{ orderId: string; docId: string }> };
-
-const MIME_MAP: Record<string, string> = {
-  pdf:  "application/pdf",
-  doc:  "application/msword",
-  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  jpg:  "image/jpeg",
-  jpeg: "image/jpeg",
-  png:  "image/png",
-};
 
 export async function GET(req: Request, ctx: Params) {
   const auth = await authenticateDevice(req);
@@ -73,57 +63,23 @@ export async function GET(req: Request, ctx: Params) {
     return Response.json({ error: "Document not found in order." }, { status: 404 });
   }
 
-  const stored = await getStoredFile(docId);
-  if (!stored) {
-    return Response.json({ error: "Document file no longer available on server." }, { status: 410 });
+  let file: PrintFile;
+  try {
+    file = await getPrintFile(order, docMeta);
+  } catch (e) {
+    if (e instanceof PrintFileError) return Response.json({ error: e.message }, { status: e.status });
+    throw e;
   }
 
-  const ext = stored.ext.toLowerCase();
-
-  // PDFs and pictures: serve the finished sheets (page range, pages per sheet, orientation applied).
-  if (ext === "pdf" || ext === "jpg" || ext === "jpeg" || ext === "png") {
-    try {
-      const imposed = await imposeFile(new Uint8Array(stored.buffer), ext, {
-        pagesPerSheet: (order.pagesPerSheet ?? 1) as PagesPerSheet,
-        pageRange: docMeta.range,
-        orientation: order.orientation,
-        sides: order.sides,
-      });
-
-      return new Response(Buffer.from(imposed.pdfBytes), {
-        status: 200,
-        headers: {
-          "Content-Type":        "application/pdf",
-          "Content-Disposition": `attachment; filename="${encodeURIComponent(stored.meta.name.replace(/\.[^/.]+$/, ""))}.pdf"`,
-          "Content-Length":       String(imposed.pdfBytes.length),
-          "Cache-Control":       "no-store, no-cache, must-revalidate",
-          // Tells the Pi agent the N-up layout is already applied (it must not apply it again).
-          "X-PrintBar-Imposed":  "1",
-        },
-      });
-    } catch (imposeErr) {
-      console.warn(`[files] Imposition failed for ${docId}:`, (imposeErr as Error).message);
-      // The original file is only a fair substitute when the customer changed nothing. With a page range, layout or
-      // landscape it would print something they did not order, so refuse: nothing was printed yet and the agent
-      // reports a pre-print failure, which refunds automatically.
-      const plain = ext === "pdf" && !docMeta.range && (order.pagesPerSheet ?? 1) === 1 && order.orientation === "portrait";
-      if (!plain) {
-        return Response.json({ error: "This document could not be prepared with the chosen print settings." }, { status: 422 });
-      }
-    }
-  }
-
-  const mimeType = MIME_MAP[stored.ext] ?? "application/octet-stream";
-
-  return new Response(new Uint8Array(stored.buffer), {
+  return new Response(new Uint8Array(file.bytes), {
     status: 200,
     headers: {
-      "Content-Type":        mimeType,
-      "Content-Disposition": `attachment; filename="${encodeURIComponent(stored.meta.name)}"`,
-      "Content-Length":       String(stored.buffer.length),
+      "Content-Type":        file.contentType,
+      "Content-Disposition": `attachment; filename="${encodeURIComponent(file.name)}"`,
+      "Content-Length":      String(file.bytes.byteLength),
       "Cache-Control":       "no-store, no-cache, must-revalidate",
-      // Original file, no imposition applied: the agent may apply N-up itself.
-      "X-PrintBar-Imposed":  "0",
+      // "1": the N-up layout is already applied and the Pi agent must not apply it again. "0": original file.
+      "X-PrintBar-Imposed":  file.imposed ? "1" : "0",
     },
   });
 }

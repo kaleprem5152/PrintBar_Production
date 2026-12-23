@@ -60,6 +60,7 @@ restart can interrupt an active print): run them when no job is printing. On a l
 | `KYOCERA_IP`, `CANON_IP` | printer addresses (else discovered from CUPS device URI) | no | `192.168.1.101` |
 | `KYOCERA_PORT`, `CANON_PORT` | raw port for reachability checks | no | `9100` |
 | `POLL_INTERVAL_SECONDS`, `HEARTBEAT_INTERVAL_SECONDS`, `COMMAND_POLL_INTERVAL` | loop timing | no | `3`, `30`, `10` |
+| `JOB_WAIT_SECONDS` | how long the cloud may hold the job request open; it answers at once when a PIN is accepted (1-25). `POLL_INTERVAL_SECONDS` only applies while that is unavailable | no | `20` |
 | `SHUTDOWN_JOB_WAIT_SECONDS` | wait for an active print on SIGTERM | no | `600` |
 | `OUTBOX_PARK_AFTER` | tries before a backend-rejected outbox event is parked | no | `5` |
 | `HISTORY_RETENTION_DAYS` | SQLite history retention | no | `30` |
