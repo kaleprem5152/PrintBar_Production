@@ -25,6 +25,8 @@ printbar $(release_version "${REL_DIR}")  -  PrintBar kiosk management
                                       versioned, checksum-verified update with automatic rollback
   printbar repair [--requeue-parked]  fix permissions/units/queues/venv, restart agent
   printbar test-print [kyocera|canon] print a test page through the real CUPS queue
+  printbar board COMMAND              control board: flash | status | watch | test | setup | cycle | on | off
+                                      (sudo printbar board  explains each)
   printbar pair [CODE] [--server URL] pair with an admin-issued pairing code
   printbar version                    installed releases and component versions
 
@@ -237,13 +239,13 @@ cmd_repair() {
     if [[ -e "${PB_DRAIN_FILE}" ]]; then rm -f "${PB_DRAIN_FILE}"; pass "removed stale drain flag"; fi
 
     # venv sanity
-    if ! "${PB_CURRENT}/venv/bin/python" -c 'import requests, dotenv, cups' 2>/dev/null; then
+    if ! "${PB_CURRENT}/venv/bin/python" -c 'import requests, dotenv, cups, serial' 2>/dev/null; then
         warn "venv is missing modules; rebuilding"
         python3 -m venv --system-site-packages "${PB_CURRENT}/venv" \
           && "${PB_CURRENT}/venv/bin/pip" install --disable-pip-version-check -q -r "${PB_CURRENT}/requirements.txt" \
           && pass "venv rebuilt" || { fail "venv rebuild failed (network?)"; ok=0; }
     else
-        pass "python modules import OK (requests, dotenv, cups)"
+        pass "python modules import OK (requests, dotenv, cups, serial)"
     fi
 
     # units
@@ -277,6 +279,8 @@ import sys, time
 from cups_manager import CupsManager
 from printer_monitor import PrinterMonitor
 from config import KYOCERA_IP, CANON_IP, KYOCERA_QUEUE, CANON_QUEUE
+import os
+from config import BOARD_REQUEST_FILE
 which = sys.argv[1]
 queue = KYOCERA_QUEUE if which == "kyocera" else CANON_QUEUE
 mon = PrinterMonitor(KYOCERA_IP, CANON_IP, KYOCERA_QUEUE, CANON_QUEUE)
@@ -286,6 +290,11 @@ if not ready:
     print("refusing to print: the printer is not verified ready. Run: printbar printers")
     sys.exit(2)
 cups = CupsManager()
+if os.getenv("BOARD_ENABLED", "").lower() in ("true", "1", "yes", "on"):
+    # The running agent owns the control board: ask it to open the flap (and run the roller).
+    BOARD_REQUEST_FILE.write_text(f"{which} {time.time() + 60:.0f}")
+    print("opening the flap...")
+    time.sleep(4)
 ok, job, err = cups.print_test_page(queue)
 if not ok:
     print(f"submission failed: {err}")
@@ -304,6 +313,146 @@ for _ in range(40):
 print("Now check the physical output tray. If impressions stayed 'None', this printer/CUPS does not report progress: the kiosk will show 'printing' without a percentage.")
 sys.exit(0 if (last and last[0] == "completed") else 3)
 PY
+}
+
+board_usage() {
+    cat <<EOF
+sudo printbar board flash              put the firmware on the board (hold its BOOT button while plugging it in the first time)
+sudo printbar board status             read everything once
+sudo printbar board watch              the same, live (Ctrl+C ends it)
+sudo printbar board test               guided test: sensors, paper sensor, fan relay, roller
+sudo printbar board setup              set the flap's open and closed position, then switch the board on for real prints
+sudo printbar board cycle [kyocera|canon] [SECONDS]
+                                       a whole flap and roller cycle without printing (default: kyocera 15)
+sudo printbar board on                 use the board for real prints without the flap (sensors, fans, roller)
+sudo printbar board off                stop using the board (settings are kept)
+EOF
+}
+
+board_python() {  # run board_tool.py as root; the agent must not be using the port
+    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${PB_CURRENT}" BOARD_PORT="$(env_get "${PB_ENV_FILE}" BOARD_PORT)" \
+        "${PB_CURRENT}/venv/bin/python" "${PB_CURRENT}/board_tool.py" "$@"
+}
+
+BOARD_AGENT_STOPPED=0
+board_release_port() {
+    local active; active=$(agent_active_job)
+    [[ -z "${active}" ]] || die "A print job (${active}) is in progress. Try again when it has finished."
+    if systemctl is-active --quiet printbar-agent; then
+        info "pausing the PrintBar agent (no prints until this ends)"
+        BOARD_AGENT_STOPPED=1
+        trap 'board_resume_agent' EXIT
+        systemctl stop printbar-agent
+    fi
+}
+board_resume_agent() {
+    [[ ${BOARD_AGENT_STOPPED} -eq 1 ]] || return 0
+    BOARD_AGENT_STOPPED=0
+    systemctl start printbar-agent && pass "agent running again" || fail "agent did not start: printbar logs agent"
+}
+
+board_flash() {
+    local uf2="${PB_CURRENT}/board/printbar-board.uf2" disk=/dev/disk/by-label/RPI-RP2 mnt own=0
+    [[ -r "${uf2}" ]] || die "firmware file missing: ${uf2}"
+    if [[ ! -e "${disk}" ]]; then
+        board_release_port
+        board_python boot >/dev/null 2>&1 || true
+        for _ in $(seq 1 20); do [[ -e "${disk}" ]] && break; sleep 0.5; done
+    fi
+    [[ -e "${disk}" ]] || die "The board is not in update mode. Unplug it, hold its BOOT button, plug it in, let go, then run this again."
+    sleep 1   # the desktop may be mounting it
+    mnt=$(findmnt -n -o TARGET --source "$(readlink -f "${disk}")" | head -n1)
+    if [[ -z "${mnt}" ]]; then
+        mnt=$(mktemp -d); own=1
+        mount "${disk}" "${mnt}" || die "could not open the board's update drive"
+    fi
+    cp "${uf2}" "${mnt}/" && sync || warn "the copy ended early (normal if the board restarted at once)"
+    if [[ ${own} -eq 1 ]]; then umount -l "${mnt}" 2>/dev/null || true; rmdir "${mnt}" 2>/dev/null || true; fi
+    for _ in $(seq 1 30); do
+        if compgen -G "/dev/serial/by-id/usb-PrintBar_Control_Board*" >/dev/null; then
+            sleep 1; pass "firmware installed"; board_python status; return
+        fi
+        sleep 0.5
+    done
+    die "The board did not come back on USB. Unplug it, plug it in again, then: sudo printbar board status"
+}
+
+board_enable() {
+    env_set "${PB_ENV_FILE}" BOARD_ENABLED true
+    env_set "${PB_ENV_FILE}" BOARD_ROLLER_ENABLED true
+    env_set "${PB_ENV_FILE}" FAN_CONTROL_ENABLED true
+    env_set "${PB_ENV_FILE}" FAN_GPIO_BACKEND board
+    env_set "${PB_ENV_FILE}" FAN_TEMP_SOURCE board
+    if getent group dialout >/dev/null 2>&1; then usermod -aG dialout "${PB_SERVICE_USER}"; fi
+}
+
+cmd_board() {
+    local what="${1:-}"; shift || true
+    case "${what}" in
+        flash|status|watch|test|setup|cycle|on|off) need_root board "${what}" ;;
+        *) board_usage; return ;;
+    esac
+    case "${what}" in
+        flash) board_flash ;;
+        status|watch|test) board_release_port; board_python "${what}" ;;
+        setup)
+            local out key val; out=$(mktemp)
+            board_release_port
+            board_python setup --out "${out}" || { rm -f "${out}"; return 1; }
+            while IFS='=' read -r key val; do env_set "${PB_ENV_FILE}" "${key}" "${val}"; done < "${out}"
+            rm -f "${out}"
+            env_set "${PB_ENV_FILE}" BOARD_FLAP_ENABLED true
+            board_enable
+            pass "saved. Fans, flap and roller now work with real prints."
+            BOARD_AGENT_STOPPED=1; board_resume_agent
+            info "Try it without printing: sudo printbar board cycle" ;;
+        on)
+            board_enable
+            systemctl restart printbar-agent && pass "the board now works with real prints" ;;
+        off)
+            env_set "${PB_ENV_FILE}" BOARD_ENABLED false
+            env_set "${PB_ENV_FILE}" FAN_CONTROL_ENABLED false
+            systemctl restart printbar-agent && pass "the board is no longer used; its fans keep running by themselves" ;;
+        cycle)
+            local printer="${1:-kyocera}" secs="${2:-15}"
+            [[ "${printer}" =~ ^(kyocera|canon)$ && "${secs}" =~ ^[0-9]+$ && ${secs} -ge 3 && ${secs} -le 300 ]] \
+                || die "usage: printbar board cycle [kyocera|canon] [SECONDS 3-300]"
+            [[ "$(env_get "${PB_ENV_FILE}" BOARD_ENABLED)" == true ]] || die "Set the board up first: sudo printbar board setup"
+            pb_python_user - "${printer}" "${secs}" <<'PY'
+import json, sys, time
+from config import AGENT_STATE_FILE, BOARD_REQUEST_FILE
+printer, secs = sys.argv[1], int(sys.argv[2])
+end = time.time() + secs
+BOARD_REQUEST_FILE.write_text(f"{printer} {end:.0f}")
+print(f"The board now behaves as if the {printer} prints for {secs} s. Put a sheet in the tray, then take it away.")
+print("(the line below follows about 5 s behind)")
+last, opened = None, False
+try:
+    while time.time() < end + 240:
+        try:
+            b = (json.load(open(AGENT_STATE_FILE)).get("thermal") or {}).get("board") or {}
+        except (OSError, ValueError):
+            b = {}
+        line = (f"flap {b.get('flap')} | roller {'ON' if b.get('rollerOn') else 'off'} | "
+                f"paper {'YES' if b.get('paper') else 'no'} | fault {b.get('fault') or 'none'}")
+        if line != last:
+            print("  " + line, flush=True)
+            last = line
+        opened = opened or b.get("flap") in ("opening", "open")
+        if opened and b.get("flap") == "closed":
+            print("Cycle finished.")
+            break
+        time.sleep(1)
+except KeyboardInterrupt:
+    print("stopped")
+finally:
+    try:
+        BOARD_REQUEST_FILE.unlink()
+    except OSError:
+        pass
+PY
+            ;;
+    esac
 }
 
 cmd_pair() {
@@ -345,6 +494,7 @@ case "${sub}" in
     repair)      cmd_repair "$@" ;;
     test-print)  cmd_test_print "$@" ;;
     pair)        cmd_pair "$@" ;;
+    board)       cmd_board "$@" ;;
     version|--version|-V) cmd_version ;;
     help|-h|--help) usage ;;
     *) usage; exit 2 ;;

@@ -2,6 +2,7 @@ requests>=2.31.0
 python-dotenv>=1.0.0
 urllib3>=2.0.0
 psutil>=5.9.0
+pyserial>=3.5   # control board on USB (board_link.py)
 # CUPS bindings. install.sh installs the OS package python3-cups and builds the venv with
 # --system-site-packages, which satisfies this line without a compiler. PyPI has no wheels.
 pycups>=2.0.1

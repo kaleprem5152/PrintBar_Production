@@ -1,0 +1,8 @@
+[package]
+name = "board-core"
+version = "1.0.0"
+edition = "2021"
+publish = false
+description = "Hardware-independent logic of the PrintBar control board. Runs and is tested on any computer."
+
+[lib]

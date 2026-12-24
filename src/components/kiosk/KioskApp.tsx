@@ -9,6 +9,8 @@ import type { Rating } from "./types";
 import { countNewer, shouldReload } from "./update";
 import { KIOSK_KEY_EVENT, keyEventToInput, parseExternalKeyName, shouldPreventDefaultForInput, type KioskInput } from "./input";
 import { BreakScreen } from "./BreakScreen";
+import { IdleFilm, useIdleFilm } from "./IdleFilm";
+import { FILM_CLOSE_MS, filmDue } from "./idleFilm";
 import {
   CompletedScreen,
   ConfirmScreen,
@@ -207,6 +209,41 @@ export function KioskApp({ build = null }: { build?: string | null }) {
     return () => clearInterval(id);
   }, []);
 
+  /* ---------- idle film: loops over an untouched start screen; the first touch or key only closes it ---------- */
+  const filmUrl = useIdleFilm();
+  const [film, setFilm] = useState<"off" | "on" | "closing">("off");
+  const filmRef = useRef(film);
+  useEffect(() => {
+    filmRef.current = film;
+  });
+  const onWelcome = state.screen === "welcome";
+  useEffect(() => {
+    if (!filmUrl || !onWelcome) return;
+    const id = setInterval(() => {
+      if (filmRef.current === "off" && filmDue(stateRef.current.screen, Date.now() - lastActivity.current, prices)) setFilm("on");
+    }, 1000);
+    return () => clearInterval(id);
+  }, [filmUrl, onWelcome, prices]);
+  useEffect(() => {
+    if (film !== "closing") return;
+    const id = setTimeout(() => setFilm("off"), FILM_CLOSE_MS);
+    return () => clearTimeout(id);
+  }, [film]);
+  /** True when the film was up, so this input must do nothing else. */
+  const closeFilm = useCallback(() => {
+    if (filmRef.current === "off") return false;
+    filmRef.current = "closing";
+    setFilm("closing");
+    return true;
+  }, []);
+  const filmFailed = useCallback(() => {
+    lastActivity.current = Date.now(); // try again after another quiet spell
+    setFilm("off");
+  }, []);
+  // A fault or a lost network leaves the start screen and must show at once.
+  const showFilm = film !== "off" && onWelcome && !!filmUrl;
+  if (film !== "off" && !onWelcome) setFilm("off");
+
   /* ---------- smooth progress: a finished job first runs its bar up to 100, then shows Completed ---------- */
   const { percent, filling } = usePrintProgress(state.order);
   // On a break the ready screen (and its countdown) also waits for the break to close, which it does by itself.
@@ -297,6 +334,10 @@ export function KioskApp({ build = null }: { build?: string | null }) {
     const onKey = (e: KeyboardEvent) => {
       lastActivity.current = Date.now();
       setInputMode(rootRef.current, "keys");
+      if (closeFilm()) {
+        e.preventDefault();
+        return;
+      }
       const s = stateRef.current;
       if (s.idleWarning) {
         // First key only dismisses the warning.
@@ -325,12 +366,14 @@ export function KioskApp({ build = null }: { build?: string | null }) {
     const onExternal = (e: Event) => {
       lastActivity.current = Date.now();
       setInputMode(rootRef.current, "keys");
+      if (closeFilm()) return;
       const input = parseExternalKeyName((e as CustomEvent).detail);
       if (input) handleInput(input, null);
     };
     const onPointer = (e: PointerEvent) => {
       lastActivity.current = Date.now();
       if (e.pointerType === "touch") setInputMode(rootRef.current, "touch");
+      if (closeFilm()) return;
       if (stateRef.current.idleWarning) dispatch({ type: "ACTIVITY" });
     };
     window.addEventListener("keydown", onKey);
@@ -341,7 +384,7 @@ export function KioskApp({ build = null }: { build?: string | null }) {
       window.removeEventListener(KIOSK_KEY_EVENT, onExternal);
       window.removeEventListener("pointerdown", onPointer);
     };
-  }, [handleInput]);
+  }, [handleInput, closeFilm]);
 
   /* ---------- focus management: a sensible target after every screen/modal change ---------- */
   useEffect(() => {
@@ -353,7 +396,7 @@ export function KioskApp({ build = null }: { build?: string | null }) {
       (modal ?? primary ?? root).focus({ preventScroll: true });
     });
     return () => cancelAnimationFrame(raf);
-  }, [view, state.modal, state.onBreak]);
+  }, [view, state.modal, state.onBreak, showFilm]);
 
   /* ---------- render ---------- */
   const onAction = (a: ActionSpec) => dispatch(a.event);
@@ -411,9 +454,10 @@ export function KioskApp({ build = null }: { build?: string | null }) {
 
   return (
     <div ref={rootRef} tabIndex={-1} className="relative h-[800px] w-[1280px] overflow-hidden" style={{ outline: "none" }}>
-      <div key={onBreak ? "break" : view === "verifying" ? "pin" : view} className="animate-fade-in h-full w-full" inert={!!state.modal}>
+      <div key={onBreak ? "break" : view === "verifying" ? "pin" : view} className="animate-fade-in h-full w-full" inert={!!state.modal || showFilm}>
         {screen}
       </div>
+      {showFilm && <IdleFilm url={filmUrl} closing={film === "closing"} onFail={filmFailed} />}
       {state.idleWarning && <IdleWarning seconds={idleLeft} />}
       {state.modal && <LeaveModal orderId={order?.orderId} actions={actionsFor(state)} onAction={onAction} />}
     </div>

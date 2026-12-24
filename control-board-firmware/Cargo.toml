@@ -1,0 +1,32 @@
+[workspace]
+members = ["core"]
+
+[package]
+name = "printbar-board"
+version = "1.0.0"
+edition = "2021"
+publish = false
+description = "Firmware of the PrintBar control board (RP2040-Zero): sensors, fan relay, flap servo, roller."
+
+[[bin]]
+name = "printbar-board"
+test = false
+bench = false
+
+[dependencies]
+board-core = { path = "core" }
+cortex-m = "0.7"
+cortex-m-rt = "0.7"
+critical-section = "1"
+embedded-hal = "1"
+heapless = "0.8"
+rp2040-boot2 = "0.3"
+rp2040-hal = { version = "0.12", features = ["critical-section-impl", "rt"] }
+usb-device = "0.3"
+usbd-serial = "0.2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+overflow-checks = false

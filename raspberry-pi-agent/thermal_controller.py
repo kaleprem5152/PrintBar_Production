@@ -6,6 +6,8 @@ Control temperature ("temp" below):
       The Pi CPU temperature is still read and reported separately (cpuTempC) and is a second ON demand
       at/above FAN_CPU_ON_TEMP_C (70 C). It is never used in place of the cabinet value.
   FAN_TEMP_SOURCE=dht11: CABINET AIR from a DHT11 (temp_sensors.Dht11Sensor), otherwise identical to ds18b20.
+  FAN_TEMP_SOURCE=board: kiosk air from the control board's DHT11, plus its DS18B20 touching the printer as a further
+      ON demand (FAN_PRINTER_ON_TEMP_C / FAN_PRINTER_OFF_TEMP_C). Either sensor failing turns the fans on.
   FAN_TEMP_SOURCE=cpu: the Pi CPU thermal zone (older behaviour, thresholds 65/55 C).
 
 Policy (fail-safe towards ventilation):
@@ -79,16 +81,20 @@ class ThermalController:
         driver: Optional[RelayDriver] = None,
         temp_reader: Optional[Callable[[], float]] = None,
         cpu_reader: Optional[Callable[[], float]] = None,
+        printer_reader: Optional[Callable[[], float]] = None,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], datetime] = _utcnow,
     ):
         self.cfg = config
         self._driver = driver
+        self.board_mode = config.temp_source == "board"
         self.cabinet_mode = config.temp_source in CABINET_TEMP_SOURCES
-        self.source_label = f"cabinet_{config.temp_source}" if self.cabinet_mode else "cpu"
         self.sensor: Optional[Union[CabinetSensor, Dht11Sensor]] = None
         if temp_reader is None:
-            if self.cabinet_mode:
+            if self.board_mode:
+                def temp_reader() -> float:
+                    raise SensorError("control_board_offline", "BOARD_ENABLED is false")
+            elif self.cabinet_mode:
                 if config.temp_source == "dht11":
                     self.sensor = Dht11Sensor(config.iio_devices_dir, clock=clock)
                 else:
@@ -101,6 +107,7 @@ class ThermalController:
         if self.cabinet_mode and cpu_reader is None:
             cpu_reader = lambda: read_cpu_temp_c(config.sensor_path)  # noqa: E731
         self._cpu_reader = cpu_reader if self.cabinet_mode else None
+        self._printer_reader = printer_reader
         self._clock = clock
         self._wall = wall_clock
         self._lock = threading.RLock()
@@ -113,6 +120,8 @@ class ThermalController:
         self._telemetry_wall: Optional[datetime] = None
         self._last_temp: Optional[float] = None
         self._last_cpu: Optional[float] = None
+        self._last_printer: Optional[float] = None
+        self._printer_fault: Optional[str] = None
         self._last_job_active = False
         self._temp_fault: Optional[str] = None       # fault code of the control temperature, None = good
         self._cpu_fault: Optional[str] = None        # cabinet modes only: 'cpu_temp_read_failed'
@@ -149,6 +158,10 @@ class ThermalController:
             if self.cfg.backend == "fake" and self.cfg.production and self._driver is None:
                 self._config_fault = "fake_backend_in_production"
                 self._log("config_fault", logging.CRITICAL, detail="fake GPIO backend refused in PRODUCTION_MODE")
+                return
+            if self._driver is None and self.cfg.backend == "board":
+                self._config_fault = "control_board_not_enabled"
+                self._log("config_fault", logging.ERROR, detail="FAN_GPIO_BACKEND=board needs BOARD_ENABLED=true")
                 return
             if self._driver is None:
                 backend = create_backend(self.cfg.backend, self.cfg.gpio_chip)
@@ -233,8 +246,25 @@ class ThermalController:
                 code = "cabinet_sensor_read_error" if self.cabinet_mode else "temp_read_failed"
             if self._temp_fault != code:
                 self._log("temp_read_failed", logging.ERROR, fault=code, error=str(exc),
-                          source=self.source_label)
+                          source=self._source_name())
             self._temp_fault = code
+            return None
+
+    def _source_name(self) -> str:
+        return "control_board" if self.board_mode else f"cabinet_{self.cfg.temp_source}" if self.cabinet_mode else "cpu"
+
+    def _read_printer(self) -> Optional[float]:
+        if self._printer_reader is None:
+            return None
+        try:
+            value = float(self._printer_reader())
+            self._printer_fault = None
+            return value
+        except Exception as exc:
+            code = exc.code if isinstance(exc, SensorError) else "printer_sensor_read_error"
+            if self._printer_fault != code:
+                self._log("printer_temp_read_failed", logging.ERROR, fault=code, error=str(exc))
+            self._printer_fault = code
             return None
 
     def _read_cpu(self) -> Optional[float]:
@@ -258,11 +288,14 @@ class ThermalController:
         return None
 
     def _decide(self, job_active: bool, temp: Optional[float], now: float,
-                cpu: Optional[float] = None) -> "tuple[bool, str]":
+                cpu: Optional[float] = None, printer: Optional[float] = None) -> "tuple[bool, str]":
         cfg = self.cfg
+        printer_lost = self._printer_reader is not None and printer is None
+        printer_high = printer is not None and printer >= cfg.printer_on_temp_c
+        printer_warm = printer is not None and printer >= cfg.printer_off_temp_c
         cpu_high = self.cabinet_mode and cpu is not None and cpu >= cfg.cpu_on_temp_c
         cpu_warm = self.cabinet_mode and cpu is not None and cpu >= cfg.cpu_on_temp_c - CPU_BLOCK_MARGIN_C
-        blocked = job_active or temp is None or temp >= cfg.off_temp_c or cpu_warm
+        blocked = job_active or temp is None or temp >= cfg.off_temp_c or cpu_warm or printer_lost or printer_warm
         if blocked:
             self._last_block_mono = now
 
@@ -283,6 +316,10 @@ class ThermalController:
                     why = "temp_high"
                 elif cpu_high:
                     why = "cpu_temp_high"
+                elif printer_lost:
+                    why = "printer_temp_read_failed"
+                elif printer_high:
+                    why = "printer_temp_high"
                 if why:
                     self._log("override_cancelled", logging.WARNING, state="off", reason=why)
                     self._override = None
@@ -298,8 +335,12 @@ class ThermalController:
             return True, "temp_high"
         if cpu_high:
             return True, "cpu_temp_high"
+        if printer_lost:
+            return True, "printer_temp_read_failed"
+        if printer_high:
+            return True, "printer_temp_high"
         current = self._current_on()
-        if temp >= cfg.off_temp_c:
+        if temp >= cfg.off_temp_c or printer_warm:
             return (current is not False), "hysteresis_band"
         # temp < off threshold, no job
         if current is False:
@@ -316,8 +357,9 @@ class ThermalController:
             with self._read_lock:
                 temp = self._read_temp()
                 cpu = self._read_cpu()
+                printer = self._read_printer()
             with self._lock:
-                self._tick_locked(bool(job_active), self._clock() if now is None else now, temp, cpu)
+                self._tick_locked(bool(job_active), self._clock() if now is None else now, temp, cpu, printer)
         except Exception as exc:  # last resort: a controller bug must not reach the print path
             logger.error("fan controller tick crashed: %s", exc, exc_info=True)
             try:
@@ -325,19 +367,21 @@ class ThermalController:
             except Exception:
                 pass
 
-    def _tick_locked(self, job_active: bool, now: float, temp: Optional[float], cpu: Optional[float]) -> None:
+    def _tick_locked(self, job_active: bool, now: float, temp: Optional[float], cpu: Optional[float],
+                     printer: Optional[float] = None) -> None:
         self._last_tick_mono = now
         self._telemetry_wall = self._wall()
         self._last_job_active = job_active
         self._last_temp = temp
         self._last_cpu = cpu
+        self._last_printer = printer
 
         if self._stopped or not self.cfg.enabled or self._config_fault or self._driver is None:
             # Temperature is still reported; no relay is driven.
             self._log_fault_change()
             return
 
-        want_on, reason = self._decide(job_active, temp, now, cpu)
+        want_on, reason = self._decide(job_active, temp, now, cpu, printer)
 
         if not self._driver.is_open:
             if now >= self._next_reopen_mono:
@@ -395,6 +439,8 @@ class ThermalController:
             faults.append(self._gpio_fault)
         if self._temp_fault:
             faults.append(self._temp_fault)
+        if self._printer_fault and self._printer_fault not in faults:
+            faults.append(self._printer_fault)
         if self._cpu_fault:
             faults.append(self._cpu_fault)
         if include_stall and self._started and self.cfg.enabled and not self._stopped:
@@ -413,10 +459,10 @@ class ThermalController:
                 return None if v is None else round(v, 1)
 
             return {
-                # cpuTempC is ALWAYS the Pi CPU; cabinetTempC is ALWAYS the cabinet sensor (null in cpu mode).
+                # cpuTempC is ALWAYS the Pi CPU; cabinetTempC is ALWAYS cabinet air (null in cpu mode).
                 "cpuTempC": r1(self._last_cpu) if self.cabinet_mode else r1(self._last_temp),
                 "cabinetTempC": r1(self._last_temp) if self.cabinet_mode else None,
-                "tempSource": self.source_label,
+                "tempSource": self._source_name(),
                 "fanState": fan_state,
                 "controlMode": "override" if self._override_active(now) else "auto",
                 "lastTransitionAt": _iso(self._last_transition_wall),

@@ -1,0 +1,7 @@
+{
+  "name": "printbar-board-emulator",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node run.mjs" },
+  "dependencies": { "rp2040js": "1.4.4" }
+}

@@ -160,7 +160,7 @@ export function SelfieBooth() {
 
   const capture = () => {
     const v = video.current;
-    // The live view is mirrored like a mirror; the saved photo is not, so the PrintBar name reads correctly.
+    // Only the live view is mirrored, like any selfie camera. The photo is the true view, so writing in it reads correctly.
     if (v) void review(() => framedJpeg(v, v.videoWidth, v.videoHeight));
   };
 

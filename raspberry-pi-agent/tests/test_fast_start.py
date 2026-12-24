@@ -216,3 +216,35 @@ class KeepAliveTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ControlBoardTests(AgentTestCase):
+    """The flap opens before anything is printed and may close only when the printer is done."""
+
+    def record(self, a):
+        calls = []
+        a.board = MagicMock()
+        a.board.snapshot.return_value = None
+        a.board.begin.side_effect = lambda p, for_s=None: calls.append(f"begin {p}")
+        a.board.wait_ready.side_effect = lambda: calls.append("wait")
+        a.board.end.side_effect = lambda: calls.append("end")
+        return calls
+
+    def test_flap_opens_before_the_print(self):
+        for ready, printer in ((lambda k: (True, "ready"), "kyocera"), (lambda k: (k == "canon", "x"), "canon")):
+            a = self.make_agent()
+            calls = self.record(a)
+            a.board.wait_ready.side_effect = lambda a=a: calls.append(f"wait, printed={a.cups.print_file.called}")
+            with patch.object(a, "_ensure_backend_attempt", return_value={"attemptId": "ATT-2", "attemptNo": 2}):
+                rec = self.run_pipeline(a, order=f"ORD-{printer}", ready=ready)
+            self.assertEqual(calls, [f"begin {printer}", "wait, printed=False"])
+            rec["print_file"].assert_called_once()
+
+    def test_flap_closes_only_when_no_print_is_unfinished(self):
+        a = self.make_agent()
+        calls = self.record(a)
+        with patch("agent.get_deferred_attempts", return_value=[{"printer_queue": K_Q}]):
+            a._sync_board()
+        with patch("agent.get_deferred_attempts", return_value=[]):
+            a._sync_board()
+        self.assertEqual(calls, ["begin kyocera", "end"])

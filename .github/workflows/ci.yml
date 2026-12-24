@@ -89,3 +89,32 @@ jobs:
             python -m pip install -r /tmp/req.txt || echo "::warning::some agent requirements failed to install"
           fi
           python -m pytest -q tests
+
+  control-board-firmware:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: control-board-firmware
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Test the logic and build the firmware
+        run: |
+          rustup target add thumbv6m-none-eabi
+          cargo test --locked -p board-core
+          cargo build --locked --release --target thumbv6m-none-eabi
+          python3 uf2.py target/thumbv6m-none-eabi/release/printbar-board /tmp/built.uf2
+
+      - name: Run the built and the shipped firmware on an emulated chip
+        working-directory: control-board-firmware/emulator
+        run: |
+          npm ci
+          node run.mjs /tmp/built.uf2
+          node run.mjs ../../raspberry-pi-agent/board/printbar-board.uf2

@@ -606,10 +606,10 @@ async function sweepOne<O extends SweepCandidate>(store: SweepStore<O>, orderId:
 export type ThermalReport = {
   /** Always the Raspberry Pi CPU temperature. */
   cpuTempC: number | null;
-  /** Always the cabinet-air sensor (DS18B20 or DHT11); null when absent/faulty or the agent controls on CPU (older agents omit it). */
+  /** Always cabinet air (DS18B20 probe or DHT11, wired to the Pi or to the control board); null when absent/faulty or the agent controls on CPU (older agents omit it). */
   cabinetTempC: number | null;
-  /** Which input the fan control follows: "cabinet_ds18b20" | "cabinet_dht11" | "cpu"; null for older agents. */
-  tempSource: "cabinet_ds18b20" | "cabinet_dht11" | "cpu" | null;
+  /** Which input the fan control follows; null for older agents. "control_board" = its kiosk-air and printer sensors. */
+  tempSource: "cabinet_ds18b20" | "cabinet_dht11" | "cpu" | "control_board" | null;
   fanState: "on" | "off" | "unknown";
   controlMode: "auto" | "override";
   lastTransitionAt: string | null;
@@ -617,6 +617,20 @@ export type ThermalReport = {
   activeJob: boolean;
   fault: string | null;
   telemetryAt: string;
+  /** The control board (flap, roller, sensors); null when the kiosk has none set up. */
+  board: BoardReport | null;
+};
+
+export type BoardReport = {
+  connected: boolean;
+  firmware: string | null;
+  printerTempC: number | null;
+  airTempC: number | null;
+  airHumidityPct: number | null;
+  flap: string | null;
+  paper: boolean | null;
+  rollerOn: boolean | null;
+  fault: string | null;
 };
 
 export const THERMAL_ALERT_TEMP_C = 75;
@@ -624,6 +638,21 @@ export const THERMAL_ALERT_TEMP_C = 75;
 export const THERMAL_CABINET_ALERT_TEMP_C = 45;
 
 const isIso = (v: unknown): v is string => typeof v === "string" && v.length <= 40 && !Number.isNaN(Date.parse(v));
+
+/** undefined = out of contract. */
+function parseBoard(raw: unknown): BoardReport | null | undefined {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const b = raw as Record<string, unknown>;
+  const num = (v: unknown, lo: number, hi: number) => v === null || (typeof v === "number" && Number.isFinite(v) && v >= lo && v <= hi);
+  const text = (v: unknown, max: number) => v === null || (typeof v === "string" && v.length <= max);
+  const flag = (v: unknown) => v === null || typeof v === "boolean";
+  if (typeof b.connected !== "boolean") return undefined;
+  if (!num(b.printerTempC, -40, 150) || !num(b.airTempC, -40, 150) || !num(b.airHumidityPct, 0, 100)) return undefined;
+  if (!text(b.firmware, 20) || !text(b.flap, 20) || !text(b.fault, 200) || !flag(b.paper) || !flag(b.rollerOn)) return undefined;
+  const { connected, firmware, printerTempC, airTempC, airHumidityPct, flap, paper, rollerOn, fault } = b as BoardReport;
+  return { connected, firmware, printerTempC, airTempC, airHumidityPct, flap, paper, rollerOn, fault };
+}
 
 /** Strict validation of the heartbeat `thermal` object. Returns null when anything is out of contract. */
 export function parseThermal(raw: unknown): ThermalReport | null {
@@ -634,7 +663,7 @@ export function parseThermal(raw: unknown): ThermalReport | null {
   const cab = t.cabinetTempC;
   if (!(cab === undefined || cab === null || (typeof cab === "number" && Number.isFinite(cab) && cab >= -40 && cab <= 150))) return null;
   const src = t.tempSource;
-  if (!(src === undefined || src === null || src === "cabinet_ds18b20" || src === "cabinet_dht11" || src === "cpu")) return null;
+  if (!(src === undefined || src === null || src === "cabinet_ds18b20" || src === "cabinet_dht11" || src === "cpu" || src === "control_board")) return null;
   if (t.fanState !== "on" && t.fanState !== "off" && t.fanState !== "unknown") return null;
   if (t.controlMode !== "auto" && t.controlMode !== "override") return null;
   if (!(t.lastTransitionAt === null || isIso(t.lastTransitionAt))) return null;
@@ -642,10 +671,12 @@ export function parseThermal(raw: unknown): ThermalReport | null {
   if (typeof t.activeJob !== "boolean") return null;
   if (!(t.fault === null || (typeof t.fault === "string" && t.fault.length <= 200))) return null;
   if (!isIso(t.telemetryAt)) return null;
+  const board = parseBoard(t.board);
+  if (board === undefined) return null;
   return {
     cpuTempC: temp === null ? null : Math.round((temp as number) * 10) / 10,
     cabinetTempC: typeof cab === "number" ? Math.round(cab * 10) / 10 : null,
-    tempSource: src === "cabinet_ds18b20" || src === "cabinet_dht11" || src === "cpu" ? src : null,
+    tempSource: src === "cabinet_ds18b20" || src === "cabinet_dht11" || src === "cpu" || src === "control_board" ? src : null,
     fanState: t.fanState,
     controlMode: t.controlMode,
     lastTransitionAt: t.lastTransitionAt as string | null,
@@ -653,17 +684,21 @@ export function parseThermal(raw: unknown): ThermalReport | null {
     activeJob: t.activeJob,
     fault: t.fault as string | null,
     telemetryAt: t.telemetryAt,
+    board,
   };
 }
 
 export function thermalNeedsAlert(t: ThermalReport): { alert: boolean; details: string } {
   const hot = t.cpuTempC !== null && t.cpuTempC >= THERMAL_ALERT_TEMP_C;
   const cabinetHot = t.cabinetTempC !== null && t.cabinetTempC >= THERMAL_CABINET_ALERT_TEMP_C;
-  if (!hot && !cabinetHot && !t.fault) return { alert: false, details: "" };
+  // Offline is already in t.fault when the board drives the fans.
+  const boardFault = t.board?.fault && !t.fault?.includes(t.board.fault) ? t.board.fault : null;
+  if (!hot && !cabinetHot && !t.fault && !boardFault) return { alert: false, details: "" };
   const parts: string[] = [];
   if (cabinetHot) parts.push(`cabinet ${t.cabinetTempC} C (limit ${THERMAL_CABINET_ALERT_TEMP_C} C)`);
   if (hot) parts.push(`CPU ${t.cpuTempC} C (limit ${THERMAL_ALERT_TEMP_C} C)`);
   if (t.fault) parts.push(`fan/thermal fault: ${t.fault}`);
+  if (boardFault) parts.push(`flap/roller fault: ${boardFault}`);
   parts.push(`fan ${t.fanState}, ${t.controlMode} mode`);
   return { alert: true, details: parts.join("; ") };
 }

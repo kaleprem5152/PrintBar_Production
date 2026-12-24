@@ -56,7 +56,7 @@ export const ALERT_TYPES: Record<string, { label: string; severity: Severity; ac
   kiosk_offline: { label: "Kiosk offline", severity: "critical", action: "No heartbeat received. Check mains power, router and mobile data. On-site visit may be needed." },
   power_warning: { label: "Power warning", severity: "warning", action: "UPS reports battery or mains issues. Verify mains supply and UPS battery health." },
   network_issue: { label: "Network issue", severity: "warning", action: "Kiosk reports unstable connectivity. Check Wi-Fi signal / router; consider switching to Ethernet or backup LTE." },
-  thermal_warning: { label: "Kiosk overheating / fan fault", severity: "warning", action: "Check the cabinet fans, the cabinet temperature sensor and enclosure airflow (the fault text names the problem). If cabinet temperature stays at 45 C or CPU at 75 C or above, power the kiosk down and inspect it on site." },
+  thermal_warning: { label: "Kiosk cooling or paper flap fault", severity: "warning", action: "Check the cabinet fans, the cabinet temperature sensor and enclosure airflow (the fault text names the problem). For a flap fault, look for paper or an object in the flap and check the paper sensor. If cabinet temperature stays at 45 C or CPU at 75 C or above, power the kiosk down and inspect it on site." },
   info: { label: "Information", severity: "info", action: "No action required." },
 };
 

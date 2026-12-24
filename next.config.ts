@@ -62,6 +62,8 @@ const nextConfig: NextConfig = {
   },
   async headers() {
     return [
+      // The kiosk's idle film is large and the kiosk may be on mobile data: keep it across page reloads. File names are versioned.
+      { source: "/media/:path*", headers: [{ key: "Cache-Control", value: "public, max-age=31536000, immutable" }] },
       // Everything except /kiosk and /track: never framable.
       { source: "/:path((?!(?:kiosk|track)(?:/|$)).*)", headers: securityHeaders("'none'", "DENY") },
       // The landing-page demo embeds /kiosk and /track/* from the same origin, so only same-origin framing is allowed there.

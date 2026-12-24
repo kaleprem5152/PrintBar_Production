@@ -121,10 +121,39 @@ export type ThermalView = {
   activeJob: boolean | string | null;
   fault: string | null;
   telemetryAt: string | null;
+  board: BoardView | null;
+};
+
+export type BoardView = {
+  connected: boolean;
+  firmware: string | null;
+  printerTempC: number | null;
+  airHumidityPct: number | null;
+  flap: string | null;
+  paper: boolean | null;
+  rollerOn: boolean | null;
+  fault: string | null;
 };
 
 const str = (v: unknown): string | null => (typeof v === "string" && v.trim() ? v : null);
 const numOrNull = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
+
+const boolOrNull = (v: unknown): boolean | null => (typeof v === "boolean" ? v : null);
+
+function extractBoard(raw: unknown): BoardView | null {
+  if (!raw || typeof raw !== "object") return null;
+  const b = raw as Record<string, unknown>;
+  return {
+    connected: b.connected === true,
+    firmware: str(b.firmware),
+    printerTempC: numOrNull(b.printerTempC),
+    airHumidityPct: numOrNull(b.airHumidityPct),
+    flap: str(b.flap),
+    paper: boolOrNull(b.paper),
+    rollerOn: boolOrNull(b.rollerOn),
+    fault: str(b.fault),
+  };
+}
 
 /**
  * Read the heartbeat `thermal` object (devices.thermal) if (and only if) the API returns it on the kiosk record
@@ -148,6 +177,7 @@ export function extractThermal(kiosk: unknown): ThermalView | null {
     activeJob: typeof t.activeJob === "boolean" ? t.activeJob : str(t.activeJob),
     fault: str(t.fault),
     telemetryAt: str(t.telemetryAt),
+    board: extractBoard(t.board),
   };
   const any = Object.values(view).some((v) => v !== null);
   return any ? view : null;

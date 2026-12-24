@@ -36,7 +36,7 @@ mkdir -p "${ROOT}" "${OUT}"
 # Runtime files only (explicit allow-list: a new file must be added here on purpose).
 PY_FILES=(agent.py auth.py cloud_http.py config.py cups_manager.py db.py ipp_query.py kiosk_session.py pair.py
           printer_monitor.py sdnotify.py version.py fan_config.py gpio_manager.py thermal_controller.py temp_sensors.py
-          reconcile_order.py)
+          reconcile_order.py board_link.py board_tool.py)
 SH_FILES=(install.sh upgrade.sh uninstall.sh doctor.sh configure-printers.sh mint-kiosk-url.sh start-kiosk.sh pi_checks.sh)
 [[ -f "${SRC}/setup.sh" ]] && SH_FILES+=(setup.sh)
 DATA_FILES=(VERSION requirements.txt printbar-agent.service printbar-kiosk.service printbar-kiosk-maintenance.path .env.example README.md)
@@ -55,6 +55,10 @@ find "${ROOT}" -type f -exec chmod 0644 {} +
 for f in "${SH_FILES[@]}" bin/printbar lib/common.sh pair.py kiosk_session.py; do chmod 0755 "${ROOT}/${f}"; done
 
 # Syntax gate: never ship a script that does not parse, or a python file that does not compile.
+# Binary: copied as it is.
+mkdir -p "${ROOT}/board"
+install -m 0644 "${SRC}/board/printbar-board.uf2" "${ROOT}/board/printbar-board.uf2"
+
 for f in "${SH_FILES[@]}" bin/printbar lib/common.sh; do bash -n "${ROOT}/${f}" || { echo "bash -n failed: ${f}" >&2; exit 1; }; done
 PYBIN=""
 for c in python3 python; do if "$c" -c "import ast" >/dev/null 2>&1; then PYBIN="$c"; break; fi; done

@@ -1,0 +1,3 @@
+# The board build is always asked for by name (see build.sh), so plain `cargo test -p board-core` runs on the host.
+[target.thumbv6m-none-eabi]
+rustflags = ["-C", "link-arg=--nmagic", "-C", "link-arg=-Tlink.x"]
