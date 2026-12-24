@@ -7,6 +7,9 @@ Code: `raspberry-pi-agent/thermal_controller.py` (policy), `temp_sensors.py` (DS
 `gpio_manager.py` (relay/GPIO), `fan_config.py` (env validation). It runs as a thread inside `agent.py`; there is no
 second service.
 
+> With the custom control board, the relay and the sensors are on that board instead of the Pi's pins: see
+> [CONTROL_BOARD.md](CONTROL_BOARD.md). The fan policy below stays the same; the wiring sections do not apply.
+
 ## 0. System at a glance
 
 ```text

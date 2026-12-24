@@ -49,6 +49,7 @@ from config import (
     JOB_WAIT_SECONDS,
     DOCUMENT_STORAGE_DIR,
     AGENT_STATE_FILE,
+    BOARD_REQUEST_FILE,
     DRAIN_FLAG_FILE,
     OUTBOX_PARK_AFTER,
     DEFERRED_MONITOR_DEADLINE_SECONDS,
@@ -97,6 +98,7 @@ from db import (
     set_attempt_reconcile_state,
 )
 import cloud_http
+from board_link import BoardFanDriver, BoardLink, load_board_config
 from cups_manager import CupsManager
 from fan_config import load_fan_config
 from thermal_controller import ThermalController
@@ -251,8 +253,17 @@ class PrintBarAgent:
         # known, safe state (ON) before the slower startup work below. It never raises into the print path.
         self._thermal_stop = threading.Event()
         self._thermal_thread: Optional[threading.Thread] = None
+        self.board = BoardLink(load_board_config(), request_file=BOARD_REQUEST_FILE)
+        self.board.start()
         try:
-            self.thermal = ThermalController(load_fan_config())
+            fan_cfg = load_fan_config()
+            on_board: Dict[str, Any] = {}
+            if self.board.cfg.enabled and fan_cfg.backend == "board":
+                on_board["driver"] = BoardFanDriver(self.board)
+            if self.board.cfg.enabled and fan_cfg.temp_source == "board":
+                on_board["temp_reader"] = lambda: self.board.read_temp("air")
+                on_board["printer_reader"] = lambda: self.board.read_temp("printer")
+            self.thermal = ThermalController(fan_cfg, **on_board)
         except Exception as exc:  # a fan-config/constructor bug must never stop the agent or prints
             logger.error("Fan controller could not be constructed: %s", exc, exc_info=True)
             self.thermal = _InertThermal(str(exc))
@@ -307,7 +318,9 @@ class PrintBarAgent:
     def thermal_telemetry(self) -> Dict[str, Any]:
         """The heartbeat `thermal` object. Never raises (a broken controller is itself a fault)."""
         try:
-            return self.thermal.snapshot()
+            snap = self.thermal.snapshot()
+            board = self.board.snapshot()
+            return snap if board is None else {**snap, "board": board}
         except Exception as exc:
             logger.error("Thermal snapshot failed: %s", exc)
             return {
@@ -1232,6 +1245,8 @@ class PrintBarAgent:
                 status = "failed"
                 result_msg = f"Refused '{action}': a print job ({self._active_order}) is in progress. Retry when idle."
             elif action == "test_print":
+                self.board.begin(printer_role_of_queue(target_queue) or "kyocera", for_s=60)
+                self.board.wait_ready()
                 ok, cups_id, err = self.cups.print_test_page(target_queue)
                 if ok:
                     result_msg = f"Test page sent to {target_queue} (CUPS: {cups_id})"
@@ -1512,6 +1527,7 @@ class PrintBarAgent:
             finally:
                 self._active_order = None
                 self._active_cups_job = None
+                self._sync_board()
 
         t = threading.Thread(target=_target, name=f"print-{order_id}", daemon=True)
         self._job_thread = t
@@ -1520,6 +1536,18 @@ class PrintBarAgent:
     # ------------------------------------------------------------------
     # Print Pipeline Execution (runs on the print thread)
     # ------------------------------------------------------------------
+
+    def _sync_board(self) -> None:
+        """No print thread is busy: the flap may close, unless the printer still holds an unfinished job."""
+        try:
+            waiting = get_deferred_attempts()
+        except Exception as exc:
+            logger.warning("Could not check for unfinished prints: %s", exc)
+            waiting = []
+        if waiting:
+            self.board.begin(printer_role_of_queue(waiting[0].get("printer_queue")) or "kyocera")
+        else:
+            self.board.end()
 
     def _recently_down(self, printer_id: str) -> bool:
         """The background status check (every 10-15 s) last saw this printer unable to print."""
@@ -1677,6 +1705,8 @@ class PrintBarAgent:
                 downloads = [pool.submit(self._download_document, order_id, doc, job_dir) for doc in docs]
                 primary_queue, preflight_rerouted = self._route_printer(color_mode, primary_queue)
                 t_printer = time.monotonic()
+                # The flap opens while the files are still arriving.
+                self.board.begin(printer_role_of_queue(primary_queue) or "kyocera")
             # Every download has ended here, so a failure below never races a file still being written.
             for done in downloads:
                 doc_id, file_path, doc_pages, imposed = done.result()
@@ -1687,6 +1717,7 @@ class PrintBarAgent:
                 order_id, t_printer - t_start, len(downloaded_files), time.monotonic() - t_start,
             )
 
+            self.board.wait_ready()
             canonical_printer = self._canonical_printer(primary_queue)
             attempts_pool = list(claim_attempts or [])
             all_acked = True
@@ -2242,6 +2273,8 @@ class PrintBarAgent:
             self.poll_and_execute_commands()
             self._pet_watchdog()
             self.reconcile_deferred_attempts()
+            if not self.job_active():
+                self._sync_board()
             self._pet_watchdog()
             self.recheck_manual_review_attempts()
             self._pet_watchdog()
@@ -2308,6 +2341,7 @@ class PrintBarAgent:
             self.thermal.shutdown()
         except Exception as exc:
             logger.error("Fan controller shutdown error: %s", exc)
+        self.board.stop()
         self.write_state_file()
         logger.info("PrintBar agent stopped.")
 

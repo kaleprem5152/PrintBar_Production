@@ -153,6 +153,7 @@ pb_python_user() {
         LOCAL_DATA_DIR="${PB_DATA_DIR}" DOCUMENT_STORAGE_DIR="${PB_DATA_DIR}/jobs" \
         KYOCERA_QUEUE="${kq:-${PB_KYOCERA_QUEUE_DEFAULT}}" CANON_QUEUE="${cq:-${PB_CANON_QUEUE_DEFAULT}}" \
         KYOCERA_IP="${kip}" CANON_IP="${cip}" \
+        BOARD_ENABLED="$(env_get "${PB_ENV_FILE}" BOARD_ENABLED)" \
         "${py}" "$@" )
 }
 

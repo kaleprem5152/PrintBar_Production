@@ -117,6 +117,8 @@ PY
         if grep -q '^OK ' <<<"${W1_OUT}"; then ok "$(grep '^OK ' <<<"${W1_OUT}" | sed 's/^OK //')"
         else cool_bad "cabinet sensor: $(tail -n1 <<<"${W1_OUT}" | sed 's/^FAULT //') (fans are forced ON while this persists, once fan control is enabled)"; fi
     fi
+elif [[ "${FAN_SRC,,}" == "board" ]]; then
+    info "fans follow the control board's sensors (see Control board below)"
 else
     wn "FAN_TEMP_SOURCE=${FAN_SRC}: fans follow the Pi CPU temperature, not cabinet air"
 fi
@@ -130,6 +132,17 @@ if [[ "${FAN_EN,,}" =~ ^(1|true|yes|on)$ ]]; then
     ok "fan control ENABLED (only correct after commissioning, docs/FAN_CONTROL.md section 5)"
 else
     info "fan control disabled: relay not driven (expected until commissioning)"
+fi
+
+section "Control board (flap, roller, sensors)"
+if [[ "$(env_get "${PB_ENV_FILE}" BOARD_ENABLED)" =~ ^([Tt]rue|1|yes|on)$ ]]; then
+    compgen -G "/dev/serial/by-id/usb-PrintBar_Control_Board*" >/dev/null && ok "control board on USB" \
+        || bad "control board not found on USB: check the cable (it must carry data), then: sudo printbar board flash"
+    id -nG "${PB_SERVICE_USER}" 2>/dev/null | grep -qw dialout && ok "service user in group dialout" \
+        || bad "service user '${PB_SERVICE_USER}' not in group dialout: re-run install.sh"
+    info "last report: $(python3 -c 'import json,sys; print((json.load(open(sys.argv[1])).get("thermal") or {}).get("board"))' "${PB_STATE_FILE}" 2>/dev/null || echo none)"
+else
+    info "no control board set up (sudo printbar board setup)"
 fi
 
 section "Summary"

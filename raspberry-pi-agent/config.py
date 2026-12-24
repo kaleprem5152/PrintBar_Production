@@ -125,6 +125,7 @@ LOCAL_DATA_DIR        = Path(os.getenv("LOCAL_DATA_DIR", str(BASE_DIR / "data"))
 SQLITE_DB_PATH        = LOCAL_DATA_DIR / "agent.db"
 JOB_DOWNLOAD_DIR      = DOCUMENT_STORAGE_DIR   # alias for compatibility
 AGENT_STATE_FILE      = LOCAL_DATA_DIR / "agent.state.json"   # read by `printbar status` / update.sh
+BOARD_REQUEST_FILE    = LOCAL_DATA_DIR / "board.request"      # printbar test-print / board cycle: open the flap
 DRAIN_FLAG_FILE       = LOCAL_DATA_DIR / "drain"              # created by update.sh: stop claiming jobs
 
 # Create directories on import (idempotent). Never fatal: CLI tools run as other users.

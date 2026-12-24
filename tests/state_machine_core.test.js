@@ -411,3 +411,19 @@ test("[source] settleOnce keeps its single guarded UPDATE and audits in the same
   assert.doesNotMatch(exp, /\.update\(orders\)/);
   assert.match(o, /attempt_reserved/); // countRecentPinFailures counts crashed (stale) reservations
 });
+
+test("thermal: control board part is optional, validated, stored and alerted on", () => {
+  const good = { cpuTempC: 50, cabinetTempC: 27, tempSource: "control_board", fanState: "off", controlMode: "auto", lastTransitionAt: null,
+    lastTransitionReason: null, activeJob: false, fault: null, telemetryAt: new Date().toISOString() };
+  const board = { connected: true, firmware: "1.0.0", printerTempC: 31.25, airTempC: 27, airHumidityPct: 50, flap: "closed", paper: false, rollerOn: false, fault: null };
+  assert.equal(parseThermal(good).board, null);
+  const t = parseThermal({ ...good, board: { ...board, extra: "x" } });
+  assert.deepEqual(t.board, board);
+  assert.equal(t.tempSource, "control_board");
+  for (const bad of ["x", [], { ...board, connected: 1 }, { ...board, printerTempC: "31" }, { ...board, flap: "x".repeat(21) }, { ...board, paper: undefined }])
+    assert.equal(parseThermal({ ...good, board: bad }), null);
+  assert.equal(thermalNeedsAlert(t).alert, false);
+  const stuck = thermalNeedsAlert(parseThermal({ ...good, board: { ...board, fault: "flap_blocked" } }));
+  assert.equal(stuck.alert, true);
+  assert.match(stuck.details, /flap_blocked/);
+});
