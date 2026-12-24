@@ -7,3 +7,4 @@
 bin/printbar text eol=lf
 VERSION text eol=lf
 release/out/* binary
+board/*.uf2 binary

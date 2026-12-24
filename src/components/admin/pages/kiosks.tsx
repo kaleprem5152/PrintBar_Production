@@ -171,7 +171,7 @@ function KioskDetail({ id, listRow, onClose, onChanged }: { id: string | null; l
                     <dl className="grid grid-cols-2 gap-x-4 gap-y-3 rounded-lg border border-slate-200 p-3 md:grid-cols-3">
                       <KV label="Cabinet temperature">{thermal.cabinetTempC != null ? `${thermal.cabinetTempC}°C` : UNAVAILABLE}</KV>
                       <KV label="CPU temperature">{thermal.cpuTempC != null ? `${thermal.cpuTempC}°C` : UNAVAILABLE}</KV>
-                      <KV label="Fan follows">{thermal.tempSource === "cabinet_ds18b20" ? "Cabinet sensor (DS18B20)" : thermal.tempSource === "cpu" ? "CPU temperature" : UNAVAILABLE}</KV>
+                      <KV label="Fan follows">{thermal.tempSource === "cabinet_ds18b20" ? "Cabinet sensor (DS18B20)" : thermal.tempSource === "control_board" ? "Control board (kiosk air and printer)" : thermal.tempSource === "cpu" ? "CPU temperature" : UNAVAILABLE}</KV>
                       <KV label="Fan state">{thermal.fanState ?? UNAVAILABLE}</KV>
                       <KV label="Control mode">{thermal.controlMode === "override" ? <Badge tone="warn">Override (manual)</Badge> : thermal.controlMode ?? UNAVAILABLE}</KV>
                       <KV label="Last transition">{thermal.lastTransitionAt ? `${dateTime(thermal.lastTransitionAt)}${thermal.lastTransitionReason ? `: ${thermal.lastTransitionReason}` : ""}` : UNAVAILABLE}</KV>
@@ -179,6 +179,19 @@ function KioskDetail({ id, listRow, onClose, onChanged }: { id: string | null; l
                       <KV label="Cooling fault">{thermal.fault ?? "None reported"}</KV>
                       <KV label="Thermal telemetry time">{thermal.telemetryAt ? `${dateTime(thermal.telemetryAt)} (${relTime(thermal.telemetryAt)})` : UNAVAILABLE}</KV>
                     </dl>
+                    {thermal.board && (
+                      <>
+                        {thermal.board.fault && thermal.board.fault !== thermal.fault && <Notice tone="bad" title="Flap or roller fault reported">{thermal.board.fault.replace(/_/g, " ")}</Notice>}
+                        <dl aria-label="Control board" className="grid grid-cols-2 gap-x-4 gap-y-3 rounded-lg border border-slate-200 p-3 md:grid-cols-3">
+                          <KV label="Control board">{thermal.board.connected ? `Connected${thermal.board.firmware ? ` (firmware ${thermal.board.firmware})` : ""}` : "Not connected"}</KV>
+                          <KV label="Printer temperature">{thermal.board.printerTempC != null ? `${thermal.board.printerTempC}°C` : UNAVAILABLE}</KV>
+                          <KV label="Kiosk humidity">{thermal.board.airHumidityPct != null ? `${thermal.board.airHumidityPct}%` : UNAVAILABLE}</KV>
+                          <KV label="Paper flap">{thermal.board.flap ? (thermal.board.flap === "off" ? "Not set up" : thermal.board.flap.replace(/_/g, " ")) : UNAVAILABLE}</KV>
+                          <KV label="Paper in the tray">{thermal.board.paper == null ? UNAVAILABLE : thermal.board.paper ? "Yes" : "No"}</KV>
+                          <KV label="Roller">{thermal.board.rollerOn == null ? UNAVAILABLE : thermal.board.rollerOn ? "Running" : "Stopped"}</KV>
+                        </dl>
+                      </>
+                    )}
                     <p className="text-xs text-slate-500">Fan state is the relay command, not measured airflow. Fan override and return-to-automatic are on the Controls tab.</p>
                     </div>
                   ) : (

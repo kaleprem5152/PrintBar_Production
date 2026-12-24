@@ -441,6 +441,10 @@ fi
 if getent group gpio >/dev/null 2>&1; then
     usermod -aG gpio "${PB_SERVICE_USER}" 2>/dev/null || warn "could not add ${PB_SERVICE_USER} to group gpio (fan relay control needs it)"
 fi
+# Control board on USB (/dev/ttyACM*): owned by group dialout.
+if getent group dialout >/dev/null 2>&1; then
+    usermod -aG dialout "${PB_SERVICE_USER}" 2>/dev/null || warn "could not add ${PB_SERVICE_USER} to group dialout (the control board needs it)"
+fi
 install_units
 systemctl enable printbar-agent.service >/dev/null
 START_TS="$(date +%s)"

@@ -40,6 +40,9 @@ DEFAULT_ON_TEMP_C = 65.0
 DEFAULT_OFF_TEMP_C = 55.0
 # With the cabinet probe as control input the CPU is still watched: at/above this the fans run anyway.
 DEFAULT_CPU_ON_TEMP_C = 70.0
+# Control board only: the probe touching the printer's case. PROVISIONAL, like the cabinet values above.
+DEFAULT_PRINTER_ON_TEMP_C = 45.0
+DEFAULT_PRINTER_OFF_TEMP_C = 40.0
 DEFAULT_W1_DEVICES_DIR = "/sys/bus/w1/devices"
 DEFAULT_COOLDOWN_S = 120
 DEFAULT_INTERVAL_S = 5
@@ -55,9 +58,9 @@ INTERVAL_MIN_S, INTERVAL_MAX_S = 1, 60
 OVERRIDE_MAX_CAP_S = 3600               # an override can never be configured longer than 1 hour
 OVERRIDE_MIN_S = 30
 GPIO_PIN_MIN, GPIO_PIN_MAX = 2, 27      # usable BCM GPIOs on the 40-pin header (0/1 are the ID EEPROM)
-VALID_BACKENDS = ("lgpio", "fake")
+VALID_BACKENDS = ("lgpio", "fake", "board")   # board: the relay on the control board (board_link.py)
 VALID_WIRING = ("nc", "no")
-VALID_TEMP_SOURCES = ("ds18b20", "cpu")
+VALID_TEMP_SOURCES = ("ds18b20", "cpu", "board")   # board: kiosk air AND the probe touching the printer
 DS18B20_ID_RE = re.compile(r"^28-[0-9a-f]{12}$")
 
 
@@ -81,6 +84,8 @@ class FanConfig:
     ds18b20_id: Optional[str] = None
     w1_devices_dir: str = DEFAULT_W1_DEVICES_DIR
     cpu_on_temp_c: float = DEFAULT_CPU_ON_TEMP_C
+    printer_on_temp_c: float = DEFAULT_PRINTER_ON_TEMP_C
+    printer_off_temp_c: float = DEFAULT_PRINTER_OFF_TEMP_C
     production: bool = False
     warnings: List[str] = field(default_factory=list, compare=False)
 
@@ -140,7 +145,7 @@ def load_fan_config(env: Optional[Mapping[str, str]] = None) -> FanConfig:
     wiring = _choice(e, "FAN_RELAY_WIRING", DEFAULT_WIRING, VALID_WIRING, w)
 
     source = _choice(e, "FAN_TEMP_SOURCE", DEFAULT_TEMP_SOURCE, VALID_TEMP_SOURCES, w)
-    if source == "ds18b20":
+    if source in ("ds18b20", "board"):
         d_on, d_off = DEFAULT_CABINET_ON_TEMP_C, DEFAULT_CABINET_OFF_TEMP_C
     else:
         d_on, d_off = DEFAULT_ON_TEMP_C, DEFAULT_OFF_TEMP_C
@@ -153,6 +158,14 @@ def load_fan_config(env: Optional[Mapping[str, str]] = None) -> FanConfig:
             f"using defaults {d_on}/{d_off}"
         )
         on_t, off_t = d_on, d_off
+    p_on = _num(e, "FAN_PRINTER_ON_TEMP_C", DEFAULT_PRINTER_ON_TEMP_C, TEMP_MIN_C, TEMP_MAX_C, w, False)
+    p_off = _num(e, "FAN_PRINTER_OFF_TEMP_C", DEFAULT_PRINTER_OFF_TEMP_C, TEMP_MIN_C, TEMP_MAX_C, w, False)
+    if p_on - p_off < MIN_HYSTERESIS_C:
+        w.append(f"FAN_PRINTER_ON_TEMP_C={p_on} must exceed FAN_PRINTER_OFF_TEMP_C={p_off} by at least "
+                 f"{MIN_HYSTERESIS_C}; using defaults {DEFAULT_PRINTER_ON_TEMP_C}/{DEFAULT_PRINTER_OFF_TEMP_C}")
+        p_on, p_off = DEFAULT_PRINTER_ON_TEMP_C, DEFAULT_PRINTER_OFF_TEMP_C
+    if (source == "board" or backend == "board") and not _bool(e, "BOARD_ENABLED", False, []):
+        w.append("FAN_TEMP_SOURCE / FAN_GPIO_BACKEND is 'board' but BOARD_ENABLED is false: run sudo printbar board setup")
     cpu_on = _num(e, "FAN_CPU_ON_TEMP_C", DEFAULT_CPU_ON_TEMP_C, CPU_ON_MIN_C, CPU_ON_MAX_C, w, False)
 
     ds_id_raw = (e.get("FAN_DS18B20_ID") or "").strip().lower()
@@ -188,6 +201,8 @@ def load_fan_config(env: Optional[Mapping[str, str]] = None) -> FanConfig:
         ds18b20_id=ds_id,
         w1_devices_dir=w1_dir,
         cpu_on_temp_c=float(cpu_on),
+        printer_on_temp_c=float(p_on),
+        printer_off_temp_c=float(p_off),
         production=production,
         warnings=w,
     )
