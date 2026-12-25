@@ -16,6 +16,7 @@ export type KOrder = {
   progress: number;
   pagesPerSheet?: number;
   printingForMs?: number | null;
+  expectedPrintMs?: number;
   currentDocument: string | null;
   failureReason: string | null;
 };

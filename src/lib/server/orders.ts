@@ -1,6 +1,7 @@
 import "server-only";
 import { createHash, createHmac, randomBytes } from "crypto";
 import { and, desc, eq, gt, inArray, lt, notInArray, or, sql } from "drizzle-orm";
+import { expectedPrintMs } from "./print-pace";
 import { db } from "@/db";
 import { auditEvents, devicePrintJobs, devices, orders, payments, paymentTransactions, printJobs, type OrderDoc } from "@/db/schema";
 import { PIN_TTL_HOURS } from "@/lib/config";
@@ -1413,6 +1414,7 @@ export function toPublic(o: OrderRow, withPin: boolean) {
     progress,
     // Server-side age of the print, so every screen estimates from the same clock (src/lib/print-progress.ts).
     printingForMs:    o.printStartedAt ? Math.max(0, Date.now() - new Date(o.printStartedAt).getTime()) : null,
+    expectedPrintMs:  expectedPrintMs({ totalPages: o.pagesToPrint, pagesPerSheet: o.pagesPerSheet ?? 1, colorMode: o.colorMode }),
     currentDocument:  currentDocument(o),
     failureReason:    o.failureReason,
     refundStatus:     o.refundStatus ?? "NOT_REQUIRED",

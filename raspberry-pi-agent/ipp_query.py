@@ -72,7 +72,8 @@ def parse_ipptool_output(text: str) -> Dict[str, Dict[str, Any]]:
     return attrs
 
 
-def _run_ipptool(uri: str, test_body: str, timeout: float) -> Optional[Dict[str, Dict[str, Any]]]:
+def run_ipptool_text(uri: str, test_body: str, timeout: float) -> Optional[str]:
+    """Raw `ipptool -tv` output, or None when ipptool is missing, times out or prints nothing."""
     tool = ipptool_path()
     if not tool:
         return None
@@ -84,11 +85,9 @@ def _run_ipptool(uri: str, test_body: str, timeout: float) -> Optional[Dict[str,
         res = subprocess.run(
             [tool, "-tv", uri, path], capture_output=True, text=True, timeout=timeout
         )
-        attrs = parse_ipptool_output(res.stdout)
-        if res.returncode != 0 and not attrs:
-            logger.debug("ipptool %s failed rc=%s: %s", uri, res.returncode, (res.stderr or res.stdout)[:200])
-            return None
-        return attrs or None
+        if res.returncode != 0:
+            logger.debug("ipptool %s rc=%s: %s", uri, res.returncode, (res.stderr or res.stdout)[:200])
+        return res.stdout or None
     except (subprocess.TimeoutExpired, OSError) as exc:
         logger.debug("ipptool error for %s: %s", uri, exc)
         return None
@@ -98,6 +97,11 @@ def _run_ipptool(uri: str, test_body: str, timeout: float) -> Optional[Dict[str,
                 os.unlink(path)
             except OSError:
                 pass
+
+
+def _run_ipptool(uri: str, test_body: str, timeout: float) -> Optional[Dict[str, Dict[str, Any]]]:
+    text = run_ipptool_text(uri, test_body, timeout)
+    return (parse_ipptool_output(text) or None) if text else None
 
 
 # ---------------------------------------------------------------------------

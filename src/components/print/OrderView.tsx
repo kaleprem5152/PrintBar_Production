@@ -294,7 +294,7 @@ function PrintOutput({ o, status, percent }: { o: O; status: string; percent: nu
               <span className="ml-0.5 text-[28px] text-paper/60">%</span>
             </p>
             <p className="text-right text-[14.5px] tabular-nums text-paper/70">
-              {o.pagesPrinted > 0 ? `${o.pagesPrinted} of ${plural(o.totalPages, "page")} printed` : `${plural(o.totalPages, "page")} to print`}
+              {o.pagesPrinted > 0 && (o.pagesPrinted < o.totalPages || o.status === "completed") ? `${o.pagesPrinted} of ${plural(o.totalPages, "page")} printed` : `${plural(o.totalPages, "page")} to print`}
             </p>
           </div>
           <div className="mt-5 h-2.5 overflow-hidden rounded-full bg-paper/15" role="progressbar" aria-label="Print progress" aria-valuenow={shown} aria-valuemin={0} aria-valuemax={100}>
