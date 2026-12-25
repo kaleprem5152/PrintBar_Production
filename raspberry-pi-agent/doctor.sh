@@ -64,6 +64,7 @@ for pair in "Kyocera:${KQ}:${K_IP}" "Canon:${CQ}:${C_IP}"; do
     else
         ok "${label}: queue '${queue}' exists (a queue alone does not mean the printer is ready: see 'printbar printers')"
     fi
+    qhost="$(queue_host "${queue}")"; ip="${qhost:-${ip}}"   # the queue can have followed the printer
     if [[ -n "${ip}" ]]; then
         if tcp_ok "${ip}" 631; then ok "${label} ${ip}:631 reachable"
         elif tcp_ok "${ip}" 443; then ok "${label} ${ip}:443 reachable (secure IPP)"

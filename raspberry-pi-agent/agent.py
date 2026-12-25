@@ -51,6 +51,7 @@ from config import (
     AGENT_STATE_FILE,
     BOARD_REQUEST_FILE,
     DRAIN_FLAG_FILE,
+    PRINTER_IDENTITY_FILE,
     OUTBOX_PARK_AFTER,
     DEFERRED_MONITOR_DEADLINE_SECONDS,
     RECONCILE_INTERVAL_SECONDS,
@@ -102,6 +103,7 @@ from board_link import BoardFanDriver, BoardLink, load_board_config
 from cups_manager import CupsManager
 from fan_config import load_fan_config
 from thermal_controller import ThermalController
+from printer_finder import PrinterFinder
 from printer_job import PrinterJob
 from printer_monitor import (
     PrinterMonitor,
@@ -212,6 +214,8 @@ class PrintBarAgent:
             kyocera_queue=KYOCERA_QUEUE,
             canon_queue=CANON_QUEUE,
         )
+        # Canon only: the Kyocera's secure connection has its own setup (configure-printers.sh).
+        self.canon_finder = PrinterFinder("canon", r"GX6\d{3}", PRINTER_IDENTITY_FILE)
 
         self.last_heartbeat_time = 0.0
         self.last_command_poll_time = 0.0
@@ -927,6 +931,8 @@ class PrintBarAgent:
                 data = self.monitor.get_all_printer_status()
                 with self._status_lock:
                     self._status_snapshot = data
+                if self.canon_finder.observe(data["canon"], self._fan_job_active()):
+                    continue   # moved to its new address: look again at once
             except Exception as exc:
                 logger.warning("Printer status probe failed: %s", exc)
             self._stop_event.wait(interval)

@@ -81,6 +81,11 @@ env_set_default() {
     fi
 }
 
+# queue_host QUEUE -> host in the address a CUPS queue prints to (empty if none or USB).
+queue_host() {
+    lpstat -v "$1" 2>/dev/null | sed -n -E 's#^device for [^:]*: *(ipps?|socket|https?|lpd)://([^/:]+).*#\2#p' | head -n1
+}
+
 # --- validation helpers -------------------------------------------------------
 
 valid_version() { [[ "${1:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; }

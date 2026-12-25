@@ -62,7 +62,7 @@ restart can interrupt an active print): run them when no job is printing. On a l
 | `DEVICE_AUTH_SECRET` | per-device secret (written by pairing, never by hand) | yes | (hidden) |
 | `PRINTBAR_AUTH_VERSION` | `2` = per-device pairing auth | yes | `2` |
 | `KYOCERA_QUEUE`, `CANON_QUEUE` | CUPS queue names | no | `PRINTBAR_KYOCERA` |
-| `KYOCERA_IP`, `CANON_IP` | printer addresses (else discovered from CUPS device URI) | no | `192.168.1.101` |
+| `KYOCERA_IP`, `CANON_IP` | printer addresses used by setup; at run time the address in the CUPS queue counts | no | `192.168.1.101` |
 | `KYOCERA_PORT`, `CANON_PORT` | raw port for reachability checks | no | `9100` |
 | `POLL_INTERVAL_SECONDS`, `HEARTBEAT_INTERVAL_SECONDS`, `COMMAND_POLL_INTERVAL` | loop timing | no | `3`, `30`, `10` |
 | `JOB_WAIT_SECONDS` | how long the cloud may hold the job request open; it answers at once when a PIN is accepted (1-25). `POLL_INTERVAL_SECONDS` only applies while that is unavailable | no | `20` |
@@ -196,6 +196,10 @@ Build a release (maintainers): `release/build-release.sh` creates `printbar-pi-<
 - Failures before any print command was accepted use the pre-print refund contract below.
 - Printer status uses lpstat, IPP (ipptool or raw), TCP 631/9100 and lsusb. A queue that exists is not
   "ready". Measured paper and estimated paper are reported separately.
+- When the Canon gets a new IP address, the agent finds it again within about a minute and updates its queue
+  (`printer_finder.py`). It recognises the machine by its UUID or serial number, never moves a queue that has a
+  job, and leaves the Kyocera alone. Log: `printbar logs agent | grep canon`. A DHCP reservation in the router
+  is still recommended.
 
 ### Pre-print failure event (auto-refund contract)
 

@@ -1,0 +1,213 @@
+"""
+Finds a network printer again after its address changed (router restart, new DHCP lease, other Wi-Fi/cable)
+and points its CUPS queue at the new address.
+
+The queue stores a fixed IP, so a printer that comes back on another IP stays "offline" for ever. When the
+saved address has stopped working, this module lists the printers on the network (ippfind, i.e. mDNS), asks
+each one who it is, and moves the queue only to the SAME machine: same printer-uuid or serial number as last
+seen. Until an identity was stored, the only printer of the expected model is accepted. Customer documents
+must never go to somebody else's printer, so anything ambiguous is logged and left alone.
+
+Only the queue's address changes (`lpadmin -p QUEUE -v URI`): options, PPD and other queues are untouched and
+CUPS is not restarted. The queue must be idle: CUPS restarts a running job when the address changes, which
+could print pages twice.
+"""
+import json
+import logging
+import os
+import re
+import socket
+import subprocess
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set
+from urllib.parse import urlparse
+
+import ipp_query
+from printer_monitor import PRINTABLE_STATES, STATE_OFFLINE, STATE_ONLINE, STATE_UNKNOWN
+
+logger = logging.getLogger("printbar.finder")
+
+FAILED_CHECKS_BEFORE_SEARCH = 2      # one missed check is not a moved printer
+SEARCH_INTERVALS = (30, 60, 120, 300)  # seconds between searches while it stays away; the last one repeats
+IDENTITY_REFRESH_SECONDS = 24 * 3600
+
+_IDENTITY_TEST = """{
+  NAME "printbar identity"
+  OPERATION Get-Printer-Attributes
+  GROUP operation-attributes-tag
+  ATTR charset attributes-charset utf-8
+  ATTR language attributes-natural-language en
+  ATTR uri printer-uri $uri
+  ATTR name requesting-user-name printbar
+  ATTR keyword requested-attributes printer-uuid,printer-device-id,printer-make-and-model
+}
+"""
+
+
+def read_identity(uri: str) -> Optional[Dict[str, str]]:
+    """Who answers at this address: {"uuid", "serial", "model"} (empty when not reported), None if nobody."""
+    text = ipp_query.run_ipptool_text(uri, _IDENTITY_TEST, 8.0)
+    attrs = ipp_query.parse_ipptool_output(text or "")
+    raw = {k: str(v.get("raw", "")) for k, v in attrs.items()}
+    serial = re.search(r"(?:^|;)\s*(?:SN|SERN|SERIALNUMBER):([^;]+)", raw.get("printer-device-id", ""), re.I)
+    found = {
+        "uuid": raw.get("printer-uuid", "").strip().lower(),
+        "serial": serial.group(1).strip() if serial else "",
+        "model": raw.get("printer-make-and-model", "").strip(),
+    }
+    return found if any(found.values()) else None
+
+
+def discover_addresses(scheme: str) -> List[str]:
+    """IPv4 addresses of the IPP printers that announce themselves on the network."""
+    cmd = ["ippfind", "-T", "6", f"_{scheme}._tcp", "--exec", "printf", "%s\\n", "{service_hostname}", ";"]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("Printer search failed: %s", exc)
+        return []
+    found: List[str] = []
+    for host in dict.fromkeys(h.strip() for h in (res.stdout or "").splitlines() if h.strip()):
+        try:
+            infos = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)
+        except OSError as exc:
+            logger.warning("Printer %s is announced on the network, but its address is unknown: %s", host, exc)
+            continue
+        found += [i[4][0] for i in infos if i[4][0] not in found]
+    return found
+
+
+class PrinterFinder:
+    """Watches the status of one printer; see the module text. Never raises."""
+
+    def __init__(self, printer_id: str, model_pattern: str, state_file: Path):
+        self.printer_id = printer_id
+        self.model = re.compile(model_pattern, re.I)
+        self.state_file = Path(state_file)
+        self._failed = 0
+        self._searches = 0
+        self._next_search = 0.0
+        self._identity_read_at = 0.0
+        self._identity_uri = ""
+
+    def observe(self, status: Dict[str, Any], job_active: bool) -> bool:
+        """Call after every status check. True when the queue was moved to a new address."""
+        try:
+            return self._observe(status, job_active)
+        except Exception as exc:
+            logger.error("Printer finder (%s) failed: %s", self.printer_id, exc, exc_info=True)
+            return False
+
+    def _observe(self, status: Dict[str, Any], job_active: bool) -> bool:
+        uri = status.get("device_uri") or ""
+        if not uri.startswith(("ipp://", "ipps://")):
+            return False   # USB or not set up
+        state = status.get("state")
+        if state in PRINTABLE_STATES:
+            if job_active or self._remember(uri):
+                self._failed = self._searches = 0
+                self._next_search = 0.0
+                return False
+            # A different printer took over the old address: look for ours, as if this one were silent.
+        elif state in (STATE_OFFLINE, STATE_ONLINE, STATE_UNKNOWN):
+            self._identity_uri = ""   # whoever answers here next has to show its identity again
+        else:
+            self._failed = 0   # paper, jam, door: the printer itself answered
+            return False
+        self._failed += 1
+        now = time.monotonic()
+        if self._failed < FAILED_CHECKS_BEFORE_SEARCH or now < self._next_search:
+            return False
+        if job_active or status.get("cups_state") != "idle":
+            return False
+        moved = self._search(uri, str(status.get("queue") or ""))
+        self._next_search = time.monotonic() + SEARCH_INTERVALS[min(self._searches, len(SEARCH_INTERVALS) - 1)]
+        self._searches += 1
+        return moved
+
+    # --- identity ---------------------------------------------------------------------------------
+
+    def _load(self) -> Dict[str, str]:
+        try:
+            data = json.loads(self.state_file.read_text(encoding="utf-8")).get(self.printer_id)
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError, AttributeError):
+            return {}
+
+    def _save(self, identity: Dict[str, str]) -> None:
+        try:
+            data = json.loads(self.state_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        data[self.printer_id] = identity
+        tmp = Path(str(self.state_file) + ".tmp")
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        os.replace(tmp, self.state_file)
+
+    def _remember(self, uri: str) -> bool:
+        """
+        A printer answers at the queue's address: store who it is, so it can be recognised elsewhere.
+        False only when it is certainly not ours: another model, with another identity than the stored one.
+        A different unit of the same model is a replacement that staff set up, and is accepted.
+        """
+        now = time.monotonic()
+        if uri == self._identity_uri and now - self._identity_read_at < IDENTITY_REFRESH_SECONDS:
+            return True
+        who = read_identity(uri)
+        known = self._load()
+        if who and who["model"] and known and not self._is_same(who, known) and not self.model.search(who["model"]):
+            logger.warning("%s: the printer at %s is another one (%s)", self.printer_id, uri, who["model"])
+            return False
+        self._identity_uri, self._identity_read_at = uri, now
+        if who and (who["uuid"] or who["serial"]) and self.model.search(who["model"]) and who != known:
+            self._save(who)
+            logger.info("%s identity stored: %s at %s", self.printer_id, who["model"], uri)
+        return True
+
+    def _is_same(self, who: Dict[str, str], known: Dict[str, str]) -> bool:
+        return any(known.get(k) and known.get(k) == who.get(k) for k in ("uuid", "serial"))
+
+    # --- search -----------------------------------------------------------------------------------
+
+    def _search(self, uri: str, queue: str) -> bool:
+        parsed = urlparse(uri)
+        known = self._load()
+        logger.warning("%s does not answer at %s: searching the network for it", self.printer_id, parsed.hostname)
+        matches: Dict[str, Dict[str, str]] = {}
+        others: Set[str] = set()
+        for ip in discover_addresses(parsed.scheme):
+            if ip == parsed.hostname:
+                continue
+            candidate = parsed._replace(netloc=f"{ip}:{parsed.port}" if parsed.port else ip).geturl()
+            who = read_identity(candidate)
+            if not who:
+                continue
+            if self._is_same(who, known) if known else self.model.search(who["model"]):
+                matches[candidate] = who
+            else:
+                others.add(f"{who['model'] or 'unknown model'} at {ip}")
+        # The same printer can answer twice (Wi-Fi and cable); two different ones are a guess.
+        if len(matches) > 1 and len({w["uuid"] or w["serial"] or c for c, w in matches.items()}) > 1:
+            logger.warning("%s: several possible printers (%s), none chosen", self.printer_id, ", ".join(matches))
+            return False
+        if not matches:
+            logger.warning("%s not found on the network (switched off, asleep or on another network?)%s",
+                           self.printer_id, f". Other printers: {', '.join(sorted(others))}" if others else "")
+            return False
+        new_uri, who = next(iter(matches.items()))
+        try:
+            res = subprocess.run(["lpadmin", "-p", queue, "-v", new_uri],
+                                 capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.error("%s found at %s, but its queue could not be changed: %s", self.printer_id, new_uri, exc)
+            return False
+        if res.returncode != 0:
+            logger.error("%s found at %s, but its queue could not be changed: %s",
+                         self.printer_id, new_uri, (res.stderr or res.stdout or "").strip()[:300])
+            return False
+        logger.warning("%s moved from %s to %s: queue %s updated", self.printer_id, uri, new_uri, queue)
+        self._failed = self._searches = 0
+        return True
