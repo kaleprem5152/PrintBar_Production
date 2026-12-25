@@ -148,3 +148,21 @@ export function evaluateReconcile(input: ReconcileInput): ReconcileDecision {
 
   return { ok: true, evidence, pagesPrinted: request.pagesPrinted };
 }
+
+/** A CUPS job number this old, on an order that is settled, can only come back because CUPS started counting again. */
+export const CUPS_NUMBER_REUSE_AFTER_MS = 60 * 60_000;
+
+/**
+ * May a new attempt take a CUPS job id that an earlier attempt of the same device still holds?
+ *
+ * CUPS numbers its jobs from 1 again after the Pi is set up anew, so "PRINTBAR_KYOCERA-37" can be a different print than
+ * the "PRINTBAR_KYOCERA-37" of last month. That is only assumed for another, settled order whose attempt began over an
+ * hour ago; anything closer is treated as one job claimed twice, and refused.
+ */
+export function cupsNumberWasReused(
+  earlier: { orderId: string; orderIsLive: boolean; startedAt: Date | string | null },
+  claiming: { orderId: string; now: Date },
+): boolean {
+  if (earlier.orderId === claiming.orderId || earlier.orderIsLive || !earlier.startedAt) return false;
+  return claiming.now.getTime() - new Date(earlier.startedAt).getTime() > CUPS_NUMBER_REUSE_AFTER_MS;
+}

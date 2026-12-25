@@ -4,7 +4,7 @@
 // (default on Node >= 23.6, or --experimental-strip-types on Node 22.6+).
 import test from "node:test";
 import assert from "node:assert/strict";
-import { evaluateReconcile, parseCupsEvidence } from "../src/lib/server/print-reconcile.ts";
+import { cupsNumberWasReused, evaluateReconcile, parseCupsEvidence } from "../src/lib/server/print-reconcile.ts";
 
 const GOOD_EVIDENCE = { source: "lpstat", state: "completed", reason: "job-completed-successfully", raw: "PRINTBAR_KYOCERA-38 ..." };
 
@@ -100,4 +100,15 @@ test("request fields are required", () => {
   assert.equal(evaluateReconcile(input({ request: { printer: null } })).status, 400);
   assert.equal(evaluateReconcile(input({ request: { pagesPrinted: 0 } })).status, 400);
   assert.equal(evaluateReconcile(input({ request: { pagesPrinted: "1" } })).status, 400);
+});
+
+test("a CUPS job number is given up only by an old, settled, different order", () => {
+  const now = new Date("2026-12-26T02:26:12Z");
+  const earlier = { orderId: "PB-OLD", orderIsLive: false, startedAt: new Date("2026-12-20T10:00:00Z") };
+  const claiming = { orderId: "PB-NEW", now };
+  assert.equal(cupsNumberWasReused(earlier, claiming), true);
+  assert.equal(cupsNumberWasReused({ ...earlier, orderId: "PB-NEW" }, claiming), false);
+  assert.equal(cupsNumberWasReused({ ...earlier, orderIsLive: true }, claiming), false);
+  assert.equal(cupsNumberWasReused({ ...earlier, startedAt: new Date("2026-12-26T01:40:00Z") }, claiming), false);
+  assert.equal(cupsNumberWasReused({ ...earlier, startedAt: null }, claiming), false);
 });
