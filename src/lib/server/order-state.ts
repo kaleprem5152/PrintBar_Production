@@ -192,8 +192,27 @@ export function mirrorJobStatus(status: string): string {
   }
 }
 
-export function mirrorPaymentStatus(o: { status: string; paidAt?: Date | null; cashfreePaymentId?: string | null }): string {
-  if (o.status === "refunded") return "refunded";
+/**
+ * Admin job status including the refund outcome. A partial refund that is finished, or a refund that failed, is no longer
+ * "Refund pending": the first is a partly printed (or failed) job, the second is a failed job that still needs an operator.
+ */
+export function mirrorRefundAwareStatus(o: { status: string; refundStatus?: string | null; pagesPrinted?: number | null }): string {
+  const base = mirrorJobStatus(o.status);
+  if (!refundSettled(o)) return base;
+  return (o.pagesPrinted ?? 0) > 0 ? "partially_completed" : "failed";
+}
+
+/** True when a partial/failed refund has ended, so the mirror may leave `refund_pending`. */
+export function refundSettled(o: { status: string; refundStatus?: string | null }): boolean {
+  return (
+    (o.status === "failed" && ["PARTIALLY_REFUNDED", "REFUND_FAILED"].includes(o.refundStatus ?? "")) ||
+    (o.status === "refund_pending" && o.refundStatus === "REFUND_FAILED")
+  );
+}
+
+export function mirrorPaymentStatus(o: { status: string; paidAt?: Date | null; cashfreePaymentId?: string | null; refundStatus?: string | null }): string {
+  // A printed job refunded afterwards stays `completed`; the money side still says refunded.
+  if (o.status === "refunded" || o.refundStatus === "REFUNDED") return "refunded";
   if (o.status === "payment_failed") return "failed";
   const wasPaid =
     !!o.paidAt ||

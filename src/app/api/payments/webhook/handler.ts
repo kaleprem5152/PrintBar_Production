@@ -22,18 +22,13 @@
  * Secrets, signatures and card data are never logged.
  */
 import "server-only";
-import { and, eq, inArray } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { db } from "@/db";
-import { orders, refundTransactions, refunds } from "@/db/schema";
-import { audit } from "@/lib/api";
-import { applyRefundStatus } from "@/lib/refunds";
-import { applyRefundCompletionToOrder } from "@/lib/server/refunds";
+import { orders } from "@/db/schema";
+import { applyGatewayRefund, type GatewayRefund } from "@/lib/server/refund-gateway";
 import { canMarkPaid } from "@/lib/server/security";
 import { getCashfreeConfig } from "@/lib/server/cashfree";
 import {
-  matchRefundRow,
-  normaliseRefundStatus,
-  planRefundTransition,
   processCashfreeWebhook,
   resolveWebhookSecret,
   toPaise,
@@ -99,59 +94,9 @@ export async function handleCashfreeWebhook(req: Request): Promise<Response> {
       await logAuditEvent({ eventType: "payment_failed", orderId, details: { reason, ...details } });
     },
 
-    applyRefundEvent: async ({ eventType, data, orderId }) => {
-      const refund = (data.refund ?? {}) as Record<string, unknown>;
-      const gw = normaliseRefundStatus(refund.refund_status);
-      const now = new Date();
-
-      // Store 1: orders / refund_transactions (executeOrderRefund + syncPendingRefunds).
-      const rows = await db.select().from(refundTransactions).where(eq(refundTransactions.orderId, orderId));
-      const row = matchRefundRow(rows, refund);
-      if (row) {
-        const plan = planRefundTransition(row.status, gw);
-        if (plan === "apply_success") {
-          const rfAmount = Number(refund.refund_amount);
-          const completed = Number.isFinite(rfAmount) && rfAmount > 0 ? Math.min(rfAmount, row.requestedAmount) : row.requestedAmount;
-          await db.transaction(async (t) => {
-            const tx = t as unknown as Parameters<typeof applyRefundCompletionToOrder>[0];
-            const [done] = await tx
-              .update(refundTransactions)
-              .set({ status: "REFUNDED", completedAmount: completed, completedAt: now, updatedAt: now })
-              .where(and(eq(refundTransactions.id, row.id), inArray(refundTransactions.status, ["REFUND_REQUESTED", "REFUND_PROCESSING", "REFUND_FAILED", "PENDING"])))
-              .returning();
-            if (!done) return; // a duplicate/concurrent delivery already applied it
-            // Summed across both ledgers (never overwritten); the status move (refund_pending -> refunded once the
-            // whole refundable amount is back) is a compare-and-set through the central transitionOrder.
-            await applyRefundCompletionToOrder(tx, { orderId, now, actor: "system:refund-webhook", reason: `refund ${row.cashfreeRefundId} success` });
-          });
-          await logAuditEvent({ eventType: "refund_completed", orderId, details: { cfRefundId: row.cashfreeRefundId, amount: completed, source: "webhook", eventType } });
-        } else if (plan === "apply_failed") {
-          const [failed] = await db
-            .update(refundTransactions)
-            .set({ status: "REFUND_FAILED", failureReason: String(refund.status_description ?? "") || "Cashfree reported the refund as failed", updatedAt: now })
-            .where(and(eq(refundTransactions.id, row.id), inArray(refundTransactions.status, ["REFUND_REQUESTED", "REFUND_PROCESSING", "PENDING"])))
-            .returning();
-          if (failed) {
-            await db.update(orders).set({ refundStatus: "REFUND_FAILED", updatedAt: now }).where(and(eq(orders.orderId, orderId), eq(orders.refundStatus, "REFUND_PROCESSING")));
-          }
-        }
-      }
-
-      // Store 2: admin console refunds (src/lib/refunds.ts), keyed by our refund reference.
-      // applyRefundStatus is row-locked and terminal-state aware (success is never downgraded).
-      const merchantRefundId = refund.refund_id != null ? String(refund.refund_id) : "";
-      if (merchantRefundId) {
-        const [adminRow] = await db.select().from(refunds).where(eq(refunds.refundRef, merchantRefundId));
-        if (adminRow) {
-          await applyRefundStatus(adminRow.id, gw === "SUCCESS" ? "success" : gw === "FAILED" ? "failed" : "processing", {
-            gatewayRefundId: refund.cf_refund_id != null ? String(refund.cf_refund_id) : undefined,
-            gatewayStatus: refund.refund_status != null ? String(refund.refund_status) : undefined,
-            message: refund.status_description != null ? String(refund.status_description) : undefined,
-          });
-          await audit({ user: null }, "refund.webhook", "refund", adminRow.refundRef, { gatewayStatus: refund.refund_status ?? null });
-        }
-      }
-
+    // Both refund stores, plus refunds made directly in the Cashfree dashboard: see refund-gateway.ts.
+    applyRefundEvent: async ({ data, orderId }) => {
+      await applyGatewayRefund(orderId, (data.refund ?? {}) as GatewayRefund, "webhook");
       await syncOrderToPrintJob(orderId);
     },
   };

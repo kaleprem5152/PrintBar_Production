@@ -2,6 +2,7 @@ import { sql } from "drizzle-orm";
 import { db } from "@/db";
 import { dateRange, route } from "@/lib/api";
 import { TZ } from "@/lib/constants";
+import { REFUND_LEDGER } from "@/lib/server/refund-ledger";
 import { getGroup } from "@/lib/settings";
 import { computeUptime } from "@/lib/uptime";
 
@@ -19,15 +20,15 @@ export const GET = route("analytics.view", async ({ req }) => {
   const rows = async (q: ReturnType<typeof sql>) => (await db.execute(q)).rows as Record<string, unknown>[];
   const FAILED = sql`status in ('failed','partially_completed','refund_pending','refunded')`;
 
-  const pay = await rows(sql`select ${bucket("created_at")} b, coalesce(sum(amount_paise) filter (where status='success'),0) revenue,
-      coalesce(sum(fee_paise) filter (where status='success'),0) fees, count(*) filter (where status='success') ok, count(*) filter (where status='failed') failed,
+  const pay = await rows(sql`select ${bucket("created_at")} b, coalesce(sum(amount_paise) filter (where status in ('success','refunded')),0) revenue,
+      coalesce(sum(fee_paise) filter (where status in ('success','refunded')),0) fees, count(*) filter (where status in ('success','refunded')) ok, count(*) filter (where status='failed') failed,
       count(*) filter (where status='pending') pending from payments where ${rng("created_at")} group by 1`);
-  const ref = await rows(sql`select ${bucket("created_at")} b, coalesce(sum(amount_paise) filter (where status<>'failed'),0) refunds from refunds where ${rng("created_at")} group by 1`);
+  const ref = await rows(sql`select ${bucket("created_at")} b, coalesce(sum(amount_paise) filter (where status<>'failed'),0) refunds from ${REFUND_LEDGER} l where ${rng("created_at")} group by 1`);
   const jobs = await rows(sql`select ${bucket("created_at")} b, coalesce(sum(pages_printed),0) pages,
       coalesce(sum(pages_printed) filter (where color_mode='bw'),0) bw, coalesce(sum(pages_printed) filter (where color_mode='color'),0) color,
       count(*) filter (where status='completed') completed, count(*) filter (where ${FAILED}) failed from print_jobs where ${rng("created_at")} group by 1`);
   const cons = await rows(sql`select ${bucket("created_at")} b, coalesce(sum(qty*unit_cost_paise),0) spend from inventory_movements where kind='purchase' and ${rng("created_at")} group by 1`);
-  const byColor = await rows(sql`select j.color_mode m, coalesce(sum(p.amount_paise),0) revenue from payments p join print_jobs j on j.id=p.job_id where p.status='success' and ${rng("p.created_at")} group by 1`);
+  const byColor = await rows(sql`select j.color_mode m, coalesce(sum(p.amount_paise),0) revenue from payments p join print_jobs j on j.id=p.job_id where p.status in ('success','refunded') and ${rng("p.created_at")} group by 1`);
   const util = await rows(sql`select printer_id, count(*) jobs, coalesce(sum(pages_printed),0) pages, count(*) filter (where ${FAILED}) failed from print_jobs where printer_id is not null and ${rng("created_at")} group by 1 order by 3 desc`);
 
   const keys = new Set<string>();

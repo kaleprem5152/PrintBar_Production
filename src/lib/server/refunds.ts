@@ -2,7 +2,7 @@ import "server-only";
 import { and, eq, inArray } from "drizzle-orm";
 import { db } from "@/db";
 import { orders, refundTransactions, refunds as adminRefunds, type OrderRow } from "@/db/schema";
-import { createCashfreeRefund, getCashfreeRefundStatus } from "./cashfree";
+import { createCashfreeRefund } from "./cashfree";
 import { logAuditEvent, syncOrderToPrintJob, transitionOrder } from "./orders";
 import {
   ADMIN_ACTIVE_REFUND_STATUSES,
@@ -10,7 +10,6 @@ import {
   deriveRefundId,
   isFullyRefunded,
   isPgUniqueViolation,
-  merchantRefundIdOf,
   normaliseRefundStatus,
   paidPaiseOf,
   prorateRefundPaise,
@@ -91,6 +90,13 @@ export async function applyRefundCompletionToOrder(
   }
   await tx.update(orders).set({ ...(set as Partial<typeof orders.$inferInsert>), updatedAt: p.now }).where(eq(orders.orderId, p.orderId));
   return { full, total, moved };
+}
+
+/** A refund seen in flight at Cashfree: a full one parks the order in refund_pending, a partial one only sets refund_status. */
+export async function markOrderRefundInFlight(tx: Tx, p: { orderId: string; now: Date; actor: string; reason: string; full: boolean }): Promise<void> {
+  const set = { refundStatus: "REFUND_PROCESSING" };
+  if (p.full) await moveOrderWithRefundFields(tx, { ...p, to: "refund_pending", set });
+  else await tx.update(orders).set({ ...set, updatedAt: p.now }).where(eq(orders.orderId, p.orderId));
 }
 
 export type RefundScenario =
@@ -482,68 +488,3 @@ export async function executeOrderRefund(params: {
     };
   }
 }
-
-/**
- * Synchronize the status of pending refunds by querying Cashfree API.
- */
-export async function syncPendingRefunds(): Promise<{ synced: number; completed: number; failed: number }> {
-  const pendingRefunds = await db
-    .select()
-    .from(refundTransactions)
-    .where(eq(refundTransactions.status, "REFUND_PROCESSING"));
-
-  let completed = 0;
-  let failed = 0;
-
-  for (const ref of pendingRefunds) {
-    try {
-      // Cashfree's GET refund path takes OUR merchant refund_id. cashfree_refund_id may hold
-      // Cashfree's numeric cf_refund_id (set after a successful create), which always 404ed here.
-      const statusRes = await getCashfreeRefundStatus(ref.orderId, merchantRefundIdOf(ref));
-      const now = new Date();
-      const gw = normaliseRefundStatus(statusRes.refundStatus);
-
-      if (gw === "SUCCESS") {
-        await db.transaction(async (t) => {
-          const tx = t as unknown as Tx;
-          // Guarded: only a still-processing row completes (a duplicate sync is a no-op).
-          const [done] = await tx
-            .update(refundTransactions)
-            .set({
-              status:          "REFUNDED",
-              completedAmount: statusRes.refundAmount,
-              completedAt:     now,
-              updatedAt:       now,
-            })
-            .where(and(eq(refundTransactions.id, ref.id), eq(refundTransactions.status, "REFUND_PROCESSING")))
-            .returning();
-          if (!done) return;
-          // Total = refunds completed on both ledgers; the status move goes through transitionOrder.
-          await applyRefundCompletionToOrder(tx, { orderId: ref.orderId, now, actor: "system:refund-sync", reason: `refund ${ref.cashfreeRefundId} success` });
-        });
-        await syncOrderToPrintJob(ref.orderId);
-        completed++;
-      } else if (gw === "FAILED") {
-        const [markedFailed] = await db
-          .update(refundTransactions)
-          .set({
-            status:        "REFUND_FAILED",
-            failureReason: statusRes.statusDescription || "Cashfree reported refund failure",
-            updatedAt:     now,
-          })
-          .where(and(eq(refundTransactions.id, ref.id), eq(refundTransactions.status, "REFUND_PROCESSING")))
-          .returning();
-        if (markedFailed) {
-          // Same as the webhook path: the order keeps its status (retry stays possible), refund_status says why.
-          await db.update(orders).set({ refundStatus: "REFUND_FAILED", updatedAt: now }).where(and(eq(orders.orderId, ref.orderId), eq(orders.refundStatus, "REFUND_PROCESSING")));
-        }
-        failed++;
-      }
-    } catch (e) {
-      console.warn(`[syncPendingRefunds] Failed to sync ${ref.cashfreeRefundId}:`, e);
-    }
-  }
-
-  return { synced: pendingRefunds.length, completed, failed };
-}
-

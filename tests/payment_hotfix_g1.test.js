@@ -277,9 +277,11 @@ test("status route: token in Authorization / x-order-token header, legacy ?k= st
 test("transitionOrder adopted: webhook, refunds and verify-pin write no orders.status directly", () => {
   const handler = readFileSync(new URL("../src/app/api/payments/webhook/handler.ts", import.meta.url), "utf8");
   const refunds = readFileSync(new URL("../src/lib/server/refunds.ts", import.meta.url), "utf8");
-  for (const [name, src] of [["handler", handler], ["server/refunds", refunds]]) {
+  const gateway = readFileSync(new URL("../src/lib/server/refund-gateway.ts", import.meta.url), "utf8");
+  for (const [name, src] of [["handler", handler], ["server/refunds", refunds], ["server/refund-gateway", gateway]]) {
     assert.doesNotMatch(src, /status:\s*"(refunded|refund_pending|requires_manual_review|pin_accepted)"/, `${name}: no direct status literal in an update`);
   }
   assert.match(refunds, /transitionOrder\(/);
-  assert.match(handler, /applyRefundCompletionToOrder/);
+  assert.match(handler, /applyGatewayRefund\(/);
+  assert.match(gateway, /applyRefundCompletionToOrder\(/);
 });

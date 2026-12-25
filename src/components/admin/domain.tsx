@@ -15,6 +15,8 @@ const JOB_TONE: Record<string, Tone> = {
 };
 export const JobBadge = ({ s }: { s: string }) => <Badge tone={JOB_TONE[s] ?? "neutral"} dot>{jobStatusLabel(s)}</Badge>;
 export const PayBadge = ({ s }: { s: string }) => <Badge tone={toTone(PAYMENT_STATUS[s]?.tone)}>{PAYMENT_STATUS[s]?.label ?? s}</Badge>;
+/** Payment rows keep status `success` after a partial refund; the badge shows it. */
+export const paymentBadge = (p: Row) => (p.status === "success" && p.refundedPaise > 0 ? (p.refundedPaise >= p.amountPaise ? "refunded" : "partially_refunded") : p.status);
 export const RefundBadge = ({ s }: { s: string }) => <Badge tone={toTone(REFUND_STATUS[s]?.tone)} dot>{REFUND_STATUS[s]?.label ?? s}</Badge>;
 export const SeverityBadge = ({ s }: { s: string }) => <Badge tone={toTone(SEVERITY[s as Severity]?.tone)} dot>{SEVERITY[s as Severity]?.label ?? s}</Badge>;
 export const ModeText = ({ mode }: { mode: string }) => <span className="text-[13px]">{mode === "color" ? "Colour" : "B&W"}</span>;

@@ -480,6 +480,17 @@ export async function getCashfreeRefundStatus(
   };
 }
 
+/**
+ * Every refund Cashfree holds for an order, including ones made in the merchant dashboard.
+ * GET /orders/{order_id}/refunds (order_id = OUR PB-YYYY-NNNNN reference)
+ * https://www.cashfree.com/docs/api-reference/payments/latest/refunds/get-all-refunds-for-an-order
+ */
+export async function listCashfreeRefunds(orderId: string): Promise<Record<string, unknown>[]> {
+  const result = await cfRequest<unknown>(`/orders/${encodeURIComponent(orderId)}/refunds`, { method: "GET" });
+  if (!result.ok) throw new CashfreeApiError(result.error ?? "Failed to list refunds", result.status, (result.data as { code?: string })?.code ?? "");
+  return Array.isArray(result.data) ? (result.data as Record<string, unknown>[]) : [];
+}
+
 function extractPaymentMethod(method: Record<string, unknown>): string {
   if (method.upi)         return "upi";
   if (method.card)        return "card";

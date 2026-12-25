@@ -2,7 +2,9 @@ import { and, desc, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { jobLogs, orders, payments, printJobs, refundTransactions, refunds } from "@/db/schema";
 import { transitionOrder } from "./server/orders";
-import { refundedPaiseAcrossLedgers } from "./server/refunds";
+import { applyRefundCompletionToOrder, refundedPaiseAcrossLedgers } from "./server/refunds";
+import { isActiveRefundStatus } from "./server/payments-core";
+import { listRefunds, type LedgerRefund } from "./server/refund-ledger";
 import { ApiError } from "./api";
 import { notify } from "./alerts";
 import { PENDING_JOB_STATUSES } from "./constants";
@@ -13,11 +15,23 @@ type Job = typeof printJobs.$inferSelect;
 type Payment = typeof payments.$inferSelect;
 type Refund = typeof refunds.$inferSelect;
 
-export function computeEligibility(job: Job, payment: Payment | undefined, rs: Refund[]) {
+/**
+ * The order id Cashfree knows. PrintBar creates every gateway order with its own reference (PB-YYYY-NNNNN), which is the
+ * job id. payments.order_id holds Cashfree's numeric cf_order_id, which its API does not accept: refunds and checks sent
+ * with it were answered "order not found".
+ */
+export async function gatewayOrderId(payment: Pick<Payment, "jobId" | "orderId">): Promise<string> {
+  const [o] = await db.select({ id: orders.orderId }).from(orders).where(eq(orders.orderId, payment.jobId));
+  return o ? o.id : payment.orderId;
+}
+
+/** `rs` must hold the refunds of BOTH ledgers (listRefunds), or an automatic refund could be paid out a second time. */
+export function computeEligibility(job: Job, payment: Payment | undefined, rs: Pick<LedgerRefund, "status" | "refundRef" | "amountPaise">[]) {
   const blockers: string[] = [];
   const total = job.pages * job.copies;
   const printed = Math.min(job.pagesPrinted, total);
-  if (!payment || payment.status !== "success") blockers.push("No confirmed payment exists for this job");
+  if (payment?.status === "refunded") blockers.push("This payment is already fully refunded");
+  else if (!payment || payment.status !== "success") blockers.push("No confirmed payment exists for this job");
   const active = rs.find((r) => r.status === "requested" || r.status === "processing");
   if (active) blockers.push(`Refund ${active.refundRef} is already ${active.status} — duplicate refunds are blocked`);
   if (PENDING_JOB_STATUSES.includes(job.status)) blockers.push("Job is still pending/queued/printing — cancel it first");
@@ -51,20 +65,37 @@ export async function initiateRefund(
   user: { name: string },
   p: { jobId: string; amountPaise?: number; reason: string },
 ) {
+  // Learn about refunds Cashfree already has for this order (made in its dashboard, or created by a call whose answer was
+  // lost) before asking for another one. If Cashfree cannot be reached, nothing is started.
+  if (cashfreeStatus().configured) {
+    const [known] = await db.select({ id: orders.orderId }).from(orders).where(eq(orders.orderId, p.jobId));
+    if (known) {
+      const { syncOrderRefunds } = await import("./server/refund-gateway");
+      try {
+        await syncOrderRefunds(p.jobId, "precheck");
+      } catch (e) {
+        throw new ApiError(502, `Could not check existing refunds with Cashfree, so no refund was started: ${(e as Error).message}`);
+      }
+    }
+  }
+  const everyRefund = await listRefunds({ jobId: p.jobId });
   const created = await db.transaction(async (tx) => {
     const [job] = await tx.select().from(printJobs).where(eq(printJobs.id, p.jobId)).for("update");
     if (!job) throw new ApiError(404, "Job not found");
     const [payment] = await tx.select().from(payments).where(eq(payments.jobId, job.id)).orderBy(desc(payments.id)).limit(1).for("update");
     const rs = payment ? await tx.select().from(refunds).where(eq(refunds.paymentId, payment.id)) : [];
-    const el = computeEligibility(job, payment, rs);
+    const el = computeEligibility(job, payment, [...rs, ...everyRefund.filter((r) => r.ledger === "auto")]);
     if (!el.ok) throw new ApiError(409, el.blockers[0], { blockers: el.blockers });
     // Authoritative ledger: the order must be able to enter refund_pending, and no refund may already be in
     // flight on the payments ledger (refund_transactions) - otherwise Cashfree would be asked twice.
     const [ord] = await tx.select().from(orders).where(eq(orders.orderId, job.id)).for("update");
     if (ord) {
-      if (ord.status === "refund_pending" || ord.status === "refunded") throw new ApiError(409, `Order is already '${ord.status}' - duplicate refunds are blocked`);
-      const ledger = await tx.select({ status: refundTransactions.status }).from(refundTransactions).where(eq(refundTransactions.orderId, job.id));
-      if (ledger.some((r) => !["REFUND_FAILED", "failed"].includes(String(r.status)))) {
+      // refund_pending with a FAILED refund is a dead end only an operator can leave, so a new refund is allowed there.
+      if (ord.status === "refunded" || (ord.status === "refund_pending" && ord.refundStatus !== "REFUND_FAILED")) throw new ApiError(409, `Order is already '${ord.status}' - duplicate refunds are blocked`);
+      const ledger = await tx.select({ id: refundTransactions.id, status: refundTransactions.status }).from(refundTransactions).where(eq(refundTransactions.orderId, job.id));
+      // Finished ones are already subtracted by computeEligibility, unless they arrived after everyRefund was read.
+      const seen = new Map(everyRefund.filter((r) => r.ledger === "auto").map((r) => [r.id, r.status]));
+      if (ledger.some((r) => isActiveRefundStatus(r.status) || (r.status !== "REFUND_FAILED" && seen.get(r.id) !== "success"))) {
         throw new ApiError(409, "A refund for this order already exists on the payments ledger - duplicate refunds are blocked");
       }
     }
@@ -77,7 +108,9 @@ export async function initiateRefund(
       .insert(refunds)
       .values({ refundRef, paymentId: payment!.id, jobId: job.id, amountPaise: amount, type, reason: p.reason, initiatedBy: user.name })
       .returning();
-    if (ord) {
+    if (ord && ord.status === "refund_pending") {
+      await tx.update(orders).set({ refundStatus: "REFUND_REQUESTED", refundableAmount: Math.round(amount / 100), updatedAt: new Date() }).where(eq(orders.orderId, job.id));
+    } else if (ord) {
       const r = await transitionOrder(
         { orderId: job.id, to: "refund_pending", actor: `admin:${user.name}`, reason: `admin_refund ${refundRef}`, set: { refundStatus: "REFUND_REQUESTED", refundableAmount: Math.round(amount / 100) } },
         tx as unknown as Parameters<typeof transitionOrder>[1],
@@ -110,7 +143,7 @@ async function submitToGateway(refund: Refund, payment: Payment) {
     return;
   }
   try {
-    const r = await cfCreateRefund({ orderId: payment.orderId, refundId: refund.refundRef, amountPaise: refund.amountPaise, note: refund.reason });
+    const r = await cfCreateRefund({ orderId: await gatewayOrderId(payment), refundId: refund.refundRef, amountPaise: refund.amountPaise, note: refund.reason });
     await applyRefundStatus(refund.id, mapRefundStatus(r.refund_status), {
       gatewayRefundId: r.cf_refund_id != null ? String(r.cf_refund_id) : undefined,
       gatewayStatus: r.refund_status,
@@ -177,6 +210,10 @@ export async function applyRefundStatus(
           orderTx,
         );
       }
+      else if (ord) {
+        // The order had already left refund_pending (e.g. the gateway first said failed): still record the money.
+        await applyRefundCompletionToOrder(tx as unknown as Parameters<typeof applyRefundCompletionToOrder>[0], { orderId: job.id, now, actor: "system:refund-gateway", reason: `refund ${r.refundRef} success` });
+      }
       await tx.update(payments).set({ refundedPaise: refunded, customerStatus: full ? "Refunded" : "Partially refunded" }).where(eq(payments.id, pay.id));
       await tx
         .update(printJobs)
@@ -236,7 +273,7 @@ export async function reconcileRefund(refundId: number) {
   if (!cashfreeStatus().configured) throw new ApiError(503, "Cashfree is not configured — cannot reconcile with the gateway");
   const [pay] = await db.select().from(payments).where(eq(payments.id, r.paymentId));
   try {
-    const g = await cfGetRefund(pay.orderId, r.refundRef);
+    const g = await cfGetRefund(await gatewayOrderId(pay), r.refundRef);
     await applyRefundStatus(r.id, mapRefundStatus(g.refund_status), {
       gatewayRefundId: g.cf_refund_id != null ? String(g.cf_refund_id) : undefined,
       gatewayStatus: g.refund_status,

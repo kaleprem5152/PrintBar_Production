@@ -1,7 +1,8 @@
 import { and, desc, eq, ilike } from "drizzle-orm";
 import { sql } from "drizzle-orm";
 import { db } from "@/db";
-import { payments, printJobs, refunds } from "@/db/schema";
+import { payments, printJobs } from "@/db/schema";
+import { listRefunds } from "@/lib/server/refund-ledger";
 import { ApiError, pageParams, route } from "@/lib/api";
 
 export const dynamic = "force-dynamic";
@@ -21,13 +22,8 @@ export const GET = route("customers.view", async ({ req }) => {
       .where(eq(printJobs.customerRef, ref))
       .orderBy(desc(payments.createdAt))
       .limit(100);
-    const rs = await db
-      .select({ r: refunds })
-      .from(refunds)
-      .innerJoin(printJobs, eq(printJobs.id, refunds.jobId))
-      .where(eq(printJobs.customerRef, ref))
-      .orderBy(desc(refunds.createdAt));
-    return { ref, jobs, transactions: txns.map((t) => t.p), refunds: rs.map((r) => r.r) };
+    const rs = await listRefunds({ customerRef: ref });
+    return { ref, jobs, transactions: txns.map((t) => t.p), refunds: rs };
   }
   const { page, size, offset } = pageParams(sp);
   const q = sp.get("q")?.trim();
@@ -37,7 +33,7 @@ export const GET = route("customers.view", async ({ req }) => {
   const rows = (
     await db.execute(sql`select j.customer_ref ref, count(*) jobs, coalesce(sum(j.pages_printed),0) pages,
       count(*) filter (where j.status in ('failed','partially_completed','refund_pending','refunded')) failed,
-      coalesce(sum(p.amount_paise) filter (where p.status='success'),0) spend,
+      coalesce(sum(p.amount_paise) filter (where p.status in ('success','refunded')),0) spend,
       coalesce(sum(p.refunded_paise),0) refunded, max(j.created_at) last
       from print_jobs j left join payments p on p.job_id=j.id ${where}
       group by 1 order by ${sql.raw(sort)} ${sql.raw(dir)} nulls last, 1 limit ${size} offset ${offset}`)

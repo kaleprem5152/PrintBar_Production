@@ -99,10 +99,12 @@ export default function Overview() {
 
       <section aria-labelledby="ov-money">
         <h2 id="ov-money" className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500">Payments</h2>
-        <div className="grid grid-cols-2 gap-3 md:grid-cols-3">
-          {!k ? Array.from({ length: 3 }).map((_, i) => <Skeleton key={i} className="h-[88px]" />) : (
+        <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5">
+          {!k ? Array.from({ length: 5 }).map((_, i) => <Skeleton key={i} className="h-[88px]" />) : (
             <>
-              <Stat label="Confirmed revenue" kind={<KindTag kind={rangeKind} text={rangeText} />} value={inr(k.revenuePaise)} note={`${k.payments.ok} gateway-confirmed payment${k.payments.ok === 1 ? "" : "s"}; refunds not netted`} href={can("payments.view") ? "/admin/payments" : undefined} />
+              <Stat label="Confirmed revenue" kind={<KindTag kind={rangeKind} text={rangeText} />} value={inr(k.revenuePaise)} note={`${k.payments.ok} gateway-confirmed payment${k.payments.ok === 1 ? "" : "s"}; before refunds`} href={can("payments.view") ? "/admin/payments" : undefined} />
+              <Stat label="Refunds" kind={<KindTag kind={rangeKind} text={rangeText} />} value={inr(k.refundsPaise)} note={`${num(k.refundsCount)} refund${k.refundsCount === 1 ? "" : "s"}, confirmed or in progress`} href={can("payments.view") ? "/admin/payments?tab=refunds" : undefined} />
+              <Stat label="Net revenue" kind={<KindTag kind={rangeKind} text={rangeText} />} value={inr(k.netRevenuePaise)} note="Confirmed revenue minus refunds" />
               <Stat label="Pending payments" kind={<KindTag kind={rangeKind} text={rangeText} />} value={num(k.payments.pending)} tone={k.payments.pending > 0 ? "warn" : "neutral"} note="Created in the period and not yet confirmed" href={can("payments.view") ? "/admin/payments?status=pending" : undefined} />
               <Stat label="Refunds pending" kind={<KindTag kind="current" />} value={num(k.refundsPendingCount)} tone={k.refundsPendingCount > 0 ? "warn" : "neutral"} note={`${inr(k.refundsPendingPaise)} requested or processing`} href={can("payments.view") ? "/admin/payments?tab=refunds" : undefined} />
             </>
@@ -181,7 +183,7 @@ export default function Overview() {
 
       {k && (
         <Notice tone="info" title="Reading these numbers">
-          <Badge tone="good">Current</Badge> is read live at refresh time. Period figures follow the selector above (IST days). <Badge tone="warn">Estimate</Badge> and Manual paper levels are not sensor readings. Per-kiosk uptime comes from heartbeat history. Revenue counts confirmed gateway payments and is not net of refunds.
+          <Badge tone="good">Current</Badge> is read live at refresh time. Period figures follow the selector above (IST days). <Badge tone="warn">Estimate</Badge> and Manual paper levels are not sensor readings. Per-kiosk uptime comes from heartbeat history. Confirmed revenue counts every collected payment, refunded or not; net revenue takes refunds off, on the day they were made.
         </Notice>
       )}
     </div>

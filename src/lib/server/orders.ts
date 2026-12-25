@@ -12,7 +12,8 @@ import {
   customerRefFor,
   DEFAULT_SWEEP_POLICY,
   isValidTransition,
-  mirrorJobStatus,
+  mirrorRefundAwareStatus,
+  refundSettled,
   mirrorPaymentStatus,
   PIN_RELEASE_STATUSES,
   runSweep,
@@ -74,8 +75,15 @@ export async function syncOrderToPrintJob(orderOrId: string | OrderRow): Promise
 
     // The mirror is a PROJECTION of the orders ledger (see order-state.ts): admin cancel/refund now
     // write the ledger first, so the projection of a cancelled/refunded order is itself cancelled/refunded.
-    const pjStatus = mirrorJobStatus(o.status);
+    const pjStatus = mirrorRefundAwareStatus(o);
     const payStatus = mirrorPaymentStatus(o);
+    const jobPayStatus = payStatus === "success" && o.refundStatus === "PARTIALLY_REFUNDED" ? "partially_refunded" : payStatus;
+    const customerStatus =
+      payStatus === "refunded" ? "Refunded"
+      : jobPayStatus === "partially_refunded" ? "Partially refunded"
+      : o.refundStatus === "REFUND_FAILED" ? "Refund failed – support reviewing"
+      : o.status === "refund_pending" ? "Refund processing"
+      : null;
     const jobErrorCode = o.status === "cancelled" ? "cancelled" : o.status === "requires_manual_review" ? "manual_review" : o.failureReason || null;
 
     const printerId = o.printerUsed || (o.colorMode === "color" ? "canon_gx6170" : "kyocera_pa3500x");
@@ -97,7 +105,7 @@ export async function syncOrderToPrintJob(orderOrId: string | OrderRow): Promise
         pagesPerSheet: o.pagesPerSheet ?? 1,
         copies: o.copies ?? 1,
         amountPaise,
-        paymentStatus: payStatus,
+        paymentStatus: jobPayStatus,
         status: pjStatus,
         kioskId,
         printerId,
@@ -113,7 +121,8 @@ export async function syncOrderToPrintJob(orderOrId: string | OrderRow): Promise
         target: printJobs.id,
         // A stale sync must never walk an admin-set cancelled / refund_pending / refunded job back
         // to a live status (the cancelled job would regain its queue slot).
-        setWhere: sql`not (${printJobs.status} in ${REFUND_FAMILY} and ${pjStatus} not in ${REFUND_FAMILY})`,
+        // A refund that ended without a full refund is the one legitimate way out of refund_pending.
+        setWhere: sql`not (${printJobs.status} in ${REFUND_FAMILY} and ${pjStatus} not in ${REFUND_FAMILY}) or (${printJobs.status} = 'refund_pending' and ${refundSettled(o)}::boolean)`,
         set: {
           customerRef,
           fileName,
@@ -124,7 +133,7 @@ export async function syncOrderToPrintJob(orderOrId: string | OrderRow): Promise
           copies: o.copies ?? 1,
           amountPaise,
           // keep refund bookkeeping written by the admin refund helper
-          paymentStatus: sql`case when ${printJobs.paymentStatus} in ('refunded','partially_refunded') then ${printJobs.paymentStatus} else ${payStatus} end`,
+          paymentStatus: sql`case when ${printJobs.paymentStatus} = 'refunded' or (${printJobs.paymentStatus} = 'partially_refunded' and ${jobPayStatus} <> 'refunded') then ${printJobs.paymentStatus} else ${jobPayStatus} end`,
           status: pjStatus,
           kioskId: kioskId ?? sql`${printJobs.kioskId}`,
           printerId,
@@ -150,6 +159,7 @@ export async function syncOrderToPrintJob(orderOrId: string | OrderRow): Promise
           method: o.paymentMethod || "upi",
           status: payStatus,
           refundedPaise,
+          customerStatus,
           failureReason: o.failureReason || null,
           createdAt: o.createdAt || new Date(),
           paidAt: payStatus === "success" || payStatus === "refunded" ? (o.paidAt || o.createdAt || new Date()) : null,
@@ -161,6 +171,7 @@ export async function syncOrderToPrintJob(orderOrId: string | OrderRow): Promise
             amountPaise,
             // a refund recorded by the admin helper (partial or full) is never rolled back by a sync
             status: sql`case when ${payments.status} = 'refunded' then ${payments.status} else ${payStatus} end`,
+            customerStatus: customerStatus ?? sql`${payments.customerStatus}`,
             refundedPaise: sql`greatest(${payments.refundedPaise}, ${refundedPaise})`,
             paidAt: payStatus === "success" || payStatus === "refunded" ? (o.paidAt || o.createdAt || new Date()) : null,
           },
