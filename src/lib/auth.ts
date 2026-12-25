@@ -9,7 +9,7 @@ import type { Permission } from "./rbac";
 import { SESSION_ABSOLUTE_HOURS, sessionExpired } from "./server/security";
 
 export const SESSION_COOKIE = "pb_session";
-/** Absolute session lifetime. Idle timeout (30 min sliding) is enforced in getAuth via sessionExpired(). */
+/** Absolute session lifetime. The sliding idle timeout is enforced in getAuth via sessionExpired(). */
 export const SESSION_HOURS = SESSION_ABSOLUTE_HOURS;
 
 export type AuthUser = {
@@ -77,7 +77,7 @@ export const getAuth = cache(async (): Promise<AuthUser | null> => {
     .limit(1);
   if (!row || !row.u.active) return null;
   if (sessionExpired(row.s)) {
-    // idle (30 min without activity) or absolute (12 h) expiry: kill it server-side too
+    // idle or absolute expiry: kill it server-side too
     await db.update(adminSessions).set({ revokedAt: new Date() }).where(and(eq(adminSessions.id, id), isNull(adminSessions.revokedAt)));
     return null;
   }

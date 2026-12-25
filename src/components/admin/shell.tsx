@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useCallback, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import { api, MeContext, useApi, useMe, type Me } from "@/lib/client";
 import { ROLES } from "@/lib/rbac";
 import { Badge, Button, cx, FOCUS, Icon, Modal, Skeleton, UiProvider, useOnline, useUi } from "./ui";
@@ -75,6 +75,9 @@ function ShellInner({ children }: { children: ReactNode }) {
   const setDrawer = (open: boolean) => setDrawerPath(open ? path : null);
   const [quick, setQuick] = useState(false);
   const online = useOnline();
+
+  // Installability, the offline page and phone notifications all need the service worker.
+  useEffect(() => { if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {}); }, []);
 
   const signOut = useCallback(async () => {
     await api("/api/auth/logout", { method: "POST", body: {} }).catch(() => {});

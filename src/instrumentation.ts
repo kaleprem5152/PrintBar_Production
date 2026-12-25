@@ -18,4 +18,10 @@ export async function register() {
   } catch (err) {
     log.error("cleanup.scheduler_start_failed", { err });
   }
+  try {
+    const { startOfflineWatch } = await import("@/lib/server/offline-watch");
+    startOfflineWatch();
+  } catch (err) {
+    log.error("offline_watch.start_failed", { err });
+  }
 }

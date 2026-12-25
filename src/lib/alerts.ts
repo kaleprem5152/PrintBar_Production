@@ -2,18 +2,20 @@ import { and, eq, inArray, isNull, ne } from "drizzle-orm";
 import { db } from "@/db";
 import { alerts, notifications, printers } from "@/db/schema";
 import { ALERT_TO_NOTIFICATION, ALERT_TYPES, type Severity } from "./constants";
+import { pushNotification } from "./server/push";
 
 type PrinterRow = typeof printers.$inferSelect;
 
 export async function notify(n: { type: string; severity?: Severity; title: string; body?: string; link?: string }) {
-  await db.insert(notifications).values({
+  const [row] = await db.insert(notifications).values({
     type: n.type,
     severity: n.severity ?? "info",
     title: n.title,
     body: n.body ?? null,
     link: n.link ?? null,
-  });
-  // Web Push fan-out is backend-dependent (VAPID keys + web-push sender). See docs/ADMIN_API_CONTRACT.md.
+  }).returning({ id: notifications.id });
+  // Not awaited: a slow push service must not hold up the heartbeat or refund that raised this.
+  void pushNotification({ type: n.type, severity: n.severity ?? "info", title: n.title, body: n.body, url: n.link, tag: `n${row.id}` });
 }
 
 export async function raiseAlert(a: {

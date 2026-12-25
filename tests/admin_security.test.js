@@ -59,14 +59,15 @@ test("client IP is taken from the trusted end of X-Forwarded-For, not the spoofa
   assert.equal(clientIpFromHeaders(H({}), 1), null);
 });
 
-test("sessions expire on 30 min idle and on 12 h absolute lifetime", () => {
-  assert.equal(SESSION_IDLE_MINUTES, 30);
-  assert.equal(SESSION_ABSOLUTE_HOURS, 12);
+test("sessions expire on 7 days idle and on 30 days absolute lifetime", () => {
+  assert.equal(SESSION_IDLE_MINUTES, 7 * 24 * 60);
+  assert.equal(SESSION_ABSOLUTE_HOURS, 30 * 24);
   const now = Date.now();
   const min = 60_000;
   const live = { lastSeenAt: new Date(now - 5 * min), expiresAt: new Date(now + 60 * min) };
   assert.equal(sessionExpired(live, now), false);
-  assert.equal(sessionExpired({ ...live, lastSeenAt: new Date(now - 31 * min) }, now), true, "idle");
+  assert.equal(sessionExpired({ ...live, lastSeenAt: new Date(now - 6 * 24 * 60 * min) }, now), false, "a few days away");
+  assert.equal(sessionExpired({ ...live, lastSeenAt: new Date(now - (7 * 24 * 60 + 1) * min) }, now), true, "idle");
   assert.equal(sessionExpired({ lastSeenAt: new Date(now), expiresAt: new Date(now - 1) }, now), true, "absolute");
 });
 

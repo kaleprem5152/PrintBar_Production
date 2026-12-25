@@ -19,7 +19,7 @@ Verified by: `npm test` 220/220, `tsc --noEmit` clean, `next build` OK, Pi unit 
 
 | Area | What changed |
 |---|---|
-| Admin auth | No password-less or master-password login, only scrypt hashes; DB sessions with 30 min idle / 12 h absolute timeout; CSRF checks; DB-backed login rate limit; temporary-password reset with forced change; password policy; RBAC enumeration test over every admin route; audit rows for sensitive actions; security headers (CSP is report-only until `CSP_ENFORCE=1`) |
+| Admin auth | No password-less or master-password login, only scrypt hashes; DB sessions with 7 day idle / 30 day absolute timeout; CSRF checks; DB-backed login rate limit; temporary-password reset with forced change; password policy; RBAC enumeration test over every admin route; audit rows for sensitive actions; security headers (CSP is report-only until `CSP_ENFORCE=1`) |
 | Order access | Order lookup needs the order token; admin order list hides PINs; demo data not seeded in production; documents must belong to the caller's upload session |
 | PINs | `PIN_SALT` required, no salt in source; global DB-backed wrong-PIN cap (20 per 10 min); per-device rate key; optional per-order lockout; unique index script for active PINs |
 | Payments | Webhook: bad signature 401, bad JSON 400, transient error 500 (so Cashfree retries), duplicates idempotent; exact-paise amount and currency check; one atomic settlement path, PIN only after confirmed payment; redirects never count as proof; refund ids are deterministic; Cashfree calls have timeouts, GET retries and backoff; stuck-payment reconciliation; 20 min order expiry |
@@ -354,7 +354,7 @@ Access the operations console at `https://your-domain.railway.app/admin` and sig
 - Accounts still on a previously published default password show a change-password banner until rotated.
 - Create, deactivate or reset other admins from **Settings → Users** (Super Admin only). Changing a user's role, status or password signs out their sessions.
 - Each admin API checks the server-side session and the role's permissions (Super Admin, Operations, Finance, Maintenance).
-- Five failed logins lock an account for 15 minutes. Sessions last 12 hours and end on logout.
+- Five failed logins lock an account for 15 minutes. Sessions end after 7 days without use, 30 days after sign-in, or on logout.
 
 ### Capabilities:
 - **Live Revenue Metrics:** Real-time revenue, total sheets printed, and job success rates.
