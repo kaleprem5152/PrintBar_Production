@@ -18,6 +18,12 @@ body:has(.kiosk-stage) {
   -webkit-tap-highlight-color: transparent;
 }
 
+/* No mouse pointer on the terminal. Only the stage: the gallery and the phone demo keep theirs. */
+.kiosk-stage,
+.kiosk-stage * {
+  cursor: none !important;
+}
+
 .kiosk-stage {
   touch-action: none;
   overscroll-behavior: none;

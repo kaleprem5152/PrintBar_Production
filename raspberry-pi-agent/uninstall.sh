@@ -40,6 +40,7 @@ for u in printbar-kiosk printbar-agent; do
     rm -f "${PB_SYSTEMD_DIR}/${u}.service"
 done
 systemctl daemon-reload
+bash "${SELF_DIR}/kiosk-screen.sh" remove || warn "could not switch the screen back to the desktop"
 pass "services stopped, disabled and removed"
 
 rm -f /etc/polkit-1/rules.d/50-printbar-cups.rules /etc/logrotate.d/printbar \

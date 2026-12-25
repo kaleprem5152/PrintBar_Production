@@ -138,6 +138,8 @@ The same object is written to the local state file (`agent.state.json`) so a fau
 | `KIOSK_EXTRA_FLAGS` | extra Chromium flags (admin only; file is root-owned) | empty |
 | `PB_KIOSK_EXTRA_ORIGINS` (installer env) | extra `https://host[:port]` origins added to the Chromium URL allowlist | empty |
 
+Screen: `sudo printbar screen desktop` opens the Pi desktop for maintenance, `sudo printbar screen kiosk` goes back.
+
 Maintenance flag: `/etc/printbar/kiosk-maintenance` (see `docs/KIOSK_OPERATIONS.md`).
 
 ### Installer (`install.sh` flags or environment)

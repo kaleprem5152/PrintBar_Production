@@ -30,7 +30,20 @@ Payment origins in the template (`sdk.cashfree.com`, `payments.cashfree.com`, `a
 frontend source and are **unverified end to end**: run a test payment (checklist D3). Add more with
 `PB_KIOSK_EXTRA_ORIGINS="https://host[:port] ..." sudo -E printbar repair`.
 
+### The screen shows only PrintBar (agent 4.6.0)
+The Pi signs in to its own `printbar-kiosk` session (`autologin-session` in `/etc/lightdm/lightdm.conf`) instead of the
+Raspberry Pi desktop. It runs labwc with an empty configuration: no desktop, panel, menus, shortcuts or pop-ups, and an
+invisible mouse pointer. A "Getting ready" picture shows until Chromium is up and whenever it restarts. Text console 1 no
+longer signs in by itself. If labwc cannot start three times in a row, the normal desktop opens instead.
+Source: `raspberry-pi-agent/kiosk-screen.sh` and `raspberry-pi-agent/packaging/kiosk-session/`. The Raspberry Pi logo and
+boot messages before the session starts are unchanged. Checked with labwc 0.9.3 and Chromium on a virtual display;
+**unverified on the real Pi and with a real touch panel**.
+
 ## 2. Maintenance mode (protected, no lock-out)
+To open the Raspberry Pi desktop, over SSH: `sudo printbar screen desktop`. To go back: `sudo printbar screen kiosk`.
+Both restart the screen at once; printing goes on. `desktop` survives a reboot, so always finish with `kiosk`.
+These commands use the flag described below. The flag alone only closes the browser and leaves the "Getting ready" picture.
+
 Maintenance needs root on the Pi (SSH key or local console login); the kiosk user cannot create the flag in `/etc`.
 
 ```
@@ -38,7 +51,7 @@ sudo touch /etc/printbar/kiosk-maintenance     # flag
 sudo systemctl stop printbar-kiosk             # close the browser now
 ```
 While the flag exists the unit is skipped on every start (`ConditionPathExists=!...`) and `start-kiosk.sh` exits 64
-(`RestartPreventExitStatus=64`): the desktop stays reachable. The agent keeps printing; only the browser is off.
+(`RestartPreventExitStatus=64`). The agent keeps printing; only the browser is off.
 To leave: `sudo rm /etc/printbar/kiosk-maintenance`. The installed `printbar-kiosk-maintenance.path` unit
 (`PathChanged=/etc/printbar/kiosk-maintenance`, `Unit=printbar-kiosk.service`) then starts the kiosk by itself.
 (Exit 64 leaves the service dead, so without that unit someone would have to run `systemctl start printbar-kiosk`.)
@@ -72,7 +85,7 @@ Chromium itself is updated by `apt`; re-check flags/policy after a major version
 - Boot without network / backend outage: the mint step fails softly and Chromium stays up on the local offline page.
   `start-kiosk.sh` polls the backend health URL (`<CLOUD_API_URL>/api/health`, written for it by `mint-kiosk-url.sh` to
   `/run/printbar-kiosk/probe-url`) every `KIOSK_OFFLINE_POLL_SECONDS` (default 10). When it answers, the script exits so
-  systemd restarts the unit (15 s delay, one bare-desktop gap per outage) and mints a fresh token. The loop is bounded by
+  systemd restarts the unit (15 s delay, one "Getting ready" gap per outage) and mints a fresh token. The loop is bounded by
   `KIOSK_OFFLINE_MAX_SECONDS` (default 3600), after which it restarts and re-mints anyway. If no probe URL or no `curl`
   is available it falls back to the old cycle: offline page for `KIOSK_OFFLINE_RETRY_SECONDS` (30), then restart.
   There is no limit on retries by design. (Chromium itself is not run by the tests: fakes stand in for it.)
@@ -84,7 +97,7 @@ Chromium itself is updated by `apt`; re-check flags/policy after a major version
 Since the keyboard is the only input, test and record each: Ctrl +/-/0 (zoom), Ctrl+W / Ctrl+T / Ctrl+N, Alt+F4, F11,
 F5 / Ctrl+R, Ctrl+L and Alt+Left, Ctrl+Shift+I / F12 (blocked by policy), Ctrl+P (blocked), Ctrl+S, Ctrl+U (view-source is
 blocked by the URL blocklist), the Menu key / Shift+F10 (context menu: web app), Ctrl+Alt+T and Alt+F2 (desktop
-shortcuts of the compositor: configure in labwc/wayfire if present: unchecked), Ctrl+Alt+F1-F7 (VT switch). Anything that
+shortcuts: none in the kiosk session), Ctrl+Alt+F1-F7 (VT switch). Anything that
 lets a customer reach a shell or another site must be removed from the compositor's keybindings.
 
 ## Idle film

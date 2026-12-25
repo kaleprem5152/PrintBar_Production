@@ -37,13 +37,15 @@ mkdir -p "${ROOT}" "${OUT}"
 PY_FILES=(agent.py auth.py cloud_http.py config.py cups_manager.py db.py ipp_query.py kiosk_session.py pair.py
           printer_monitor.py sdnotify.py version.py fan_config.py gpio_manager.py thermal_controller.py temp_sensors.py
           reconcile_order.py board_link.py board_tool.py)
-SH_FILES=(install.sh upgrade.sh uninstall.sh doctor.sh configure-printers.sh mint-kiosk-url.sh start-kiosk.sh pi_checks.sh)
+SH_FILES=(install.sh upgrade.sh uninstall.sh doctor.sh configure-printers.sh mint-kiosk-url.sh start-kiosk.sh pi_checks.sh
+          kiosk-screen.sh packaging/kiosk-session/start-session.sh)
 [[ -f "${SRC}/setup.sh" ]] && SH_FILES+=(setup.sh)
 DATA_FILES=(VERSION requirements.txt printbar-agent.service printbar-kiosk.service printbar-kiosk-maintenance.path .env.example README.md)
 
 for f in "${PY_FILES[@]}" "${SH_FILES[@]}" "${DATA_FILES[@]}" lib/common.sh bin/printbar \
          packaging/50-printbar-cups.rules packaging/chromium-policy-printbar.json \
-         packaging/journald-printbar.conf packaging/printbar.logrotate packaging/offline.html; do
+         packaging/journald-printbar.conf packaging/printbar.logrotate packaging/offline.html \
+         packaging/kiosk-session/{rc.xml,menu.xml,environment,autostart,printbar-kiosk.desktop,blank_cursors.py}; do
     [[ -f "${SRC}/${f}" ]] || { echo "missing required file: ${f}" >&2; exit 1; }
     mkdir -p "${ROOT}/$(dirname "${f}")"
     sed 's/\r$//' "${SRC}/${f}" > "${ROOT}/${f}"      # force LF
@@ -58,6 +60,7 @@ for f in "${SH_FILES[@]}" bin/printbar lib/common.sh pair.py kiosk_session.py; d
 # Binary: copied as it is.
 mkdir -p "${ROOT}/board"
 install -m 0644 "${SRC}/board/printbar-board.uf2" "${ROOT}/board/printbar-board.uf2"
+install -m 0644 "${SRC}/packaging/kiosk-session/splash.png" "${ROOT}/packaging/kiosk-session/splash.png"
 
 for f in "${SH_FILES[@]}" bin/printbar lib/common.sh; do bash -n "${ROOT}/${f}" || { echo "bash -n failed: ${f}" >&2; exit 1; }; done
 PYBIN=""

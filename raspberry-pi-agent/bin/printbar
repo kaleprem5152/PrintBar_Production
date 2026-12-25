@@ -2,7 +2,7 @@
 # ==============================================================================
 # printbar - management CLI for a PrintBar kiosk Pi.
 #   printbar status | diagnose | printers | restart | logs | update | repair |
-#            test-print | pair | version | help
+#            test-print | screen | pair | version | help
 # Installed as /usr/local/bin/printbar (a launcher that execs the current release).
 # ==============================================================================
 set -uo pipefail
@@ -27,6 +27,7 @@ printbar $(release_version "${REL_DIR}")  -  PrintBar kiosk management
   printbar test-print [kyocera|canon] print a test page through the real CUPS queue
   printbar board COMMAND              control board: flash | status | watch | test | setup | cycle | on | off
                                       (sudo printbar board  explains each)
+  printbar screen [kiosk|desktop]     kiosk: only the PrintBar screen (normal); desktop: open the Pi desktop for maintenance
   printbar pair [CODE] [--server URL] pair with an admin-issued pairing code
   printbar version                    installed releases and component versions
 
@@ -455,6 +456,13 @@ PY
     esac
 }
 
+cmd_screen() {
+    case "${1:-}" in
+        kiosk|desktop) need_root screen "$@"; bash "${REL_DIR}/kiosk-screen.sh" "$1" ;;
+        *) echo "usage: sudo printbar screen kiosk|desktop"; return 2 ;;
+    esac
+}
+
 cmd_pair() {
     need_root pair "$@"
     local code="" server=""
@@ -493,6 +501,7 @@ case "${sub}" in
     update|upgrade) cmd_update "$@" ;;
     repair)      cmd_repair "$@" ;;
     test-print)  cmd_test_print "$@" ;;
+    screen)      cmd_screen "$@" ;;
     pair)        cmd_pair "$@" ;;
     board)       cmd_board "$@" ;;
     version|--version|-V) cmd_version ;;
