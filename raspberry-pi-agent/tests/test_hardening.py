@@ -216,11 +216,8 @@ class PipelineBehaviourTests(AgentTestCase):
             {"state": "processing", "impressions_completed": None, "sheets_completed": None},
             {"state": "completed", "impressions_completed": None, "sheets_completed": None},
         ])
-        # exactly one progress event: the initial 'printing' at 0 pages, flagged as not measured
-        self.assertEqual(len(rec["progress"]), 1)
-        (args, kw) = rec["progress"][0]
-        self.assertEqual(args[1], 0)
-        self.assertIsNone(kw.get("measured"))
+        # none at all: binding the job already shows the order as printing
+        self.assertEqual(rec["progress"], [])
         self.assertEqual(len(rec["complete"]), 1)
         self.assertEqual(rec["complete"][0][0][1], 4)
 
