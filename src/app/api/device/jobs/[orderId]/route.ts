@@ -34,7 +34,7 @@ import {
   refundTransactions,
   refunds as adminRefunds,
 } from "@/db/schema";
-import { evaluateReconcile } from "@/lib/server/print-reconcile";
+import { cupsNumberWasReused, evaluateReconcile } from "@/lib/server/print-reconcile";
 import { authenticateDevice } from "@/lib/server/device-auth";
 import { logAuditEvent, syncOrderToPrintJob, transitionOrder } from "@/lib/server/orders";
 import { attemptProvablyUnstarted, canonFallbackBlocker, failNeedsManualReview, isOrderStatus, sheetsForPages, type OrderStatus } from "@/lib/server/order-state";
@@ -667,8 +667,9 @@ export async function POST(req: Request, ctx: Params) {
 
         // Enforce 1-to-1 CUPS job ownership across all attempts on this device
         const [conflict] = await tx
-          .select({ attemptId: devicePrintJobs.attemptId })
+          .select({ attemptId: devicePrintJobs.attemptId, orderId: devicePrintJobs.orderId, startedAt: devicePrintJobs.startedAt, orderStatus: orders.status })
           .from(devicePrintJobs)
+          .innerJoin(orders, eq(orders.orderId, devicePrintJobs.orderId))
           .where(
             and(
               eq(devicePrintJobs.deviceId, auth.deviceId!),
@@ -676,7 +677,20 @@ export async function POST(req: Request, ctx: Params) {
             )
           );
 
-        if (conflict && conflict.attemptId !== attemptId) {
+        if (
+          conflict &&
+          cupsNumberWasReused(
+            { orderId: conflict.orderId, orderIsLive: isLive(conflict.orderStatus), startedAt: conflict.startedAt },
+            { orderId, now },
+          )
+        ) {
+          // The earlier print keeps its number for the record, marked so that it can never match this new job.
+          await tx
+            .update(devicePrintJobs)
+            .set({ cupsJobId: `${cupsJobId}#${conflict.attemptId}` })
+            .where(and(eq(devicePrintJobs.attemptId, conflict.attemptId), eq(devicePrintJobs.cupsJobId, cupsJobId)));
+          console.warn(`[jobs] CUPS numbering restarted on ${auth.deviceId}: '${cupsJobId}' moves from ${conflict.orderId} to ${orderId}.`);
+        } else if (conflict && conflict.attemptId !== attemptId) {
           return {
             status: 409 as const,
             error: `CUPS job '${cupsJobId}' is already bound to attempt '${conflict.attemptId}'. Duplicate CUPS claims are forbidden.`,
