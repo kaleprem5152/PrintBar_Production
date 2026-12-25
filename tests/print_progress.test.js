@@ -69,10 +69,11 @@ test("a late print keeps creeping instead of parking", () => {
   assert.ok(at(600) <= 99);
 });
 
-test("the pace is the median of real prints, and ignores outliers and too few prints", () => {
-  const took = (tookMs) => ({ totalPages: 2, pagesPerSheet: 1, colorMode: "bw", tookMs }); // guess: 11 s
-  assert.equal(paceOf([took(22_000), took(22_000)]), 1);
-  assert.equal(paceOf([took(22_000), took(22_000), took(900_000)]), 2);
+test("the pace follows the quicker real prints, and ignores late confirmations and too few prints", () => {
+  const took = (tookMs) => ({ totalPages: 2, pagesPerSheet: 1, colorMode: "bw", tookMs }); // guess: 9.6 s
+  assert.equal(paceOf([took(19_200), took(19_200)]), 1);
+  assert.equal(paceOf([took(19_200), took(19_200), took(900_000)]), 2);
+  assert.equal(paceOf([9_600, 9_600, 25_000, 25_000, 25_000].map(took)), 1); // most were confirmed late
   assert.equal(paceOf([took(500_000), took(500_000), took(900_000)]), 4);
   assert.equal(guessPrintMs({ totalPages: 4, pagesPerSheet: 2, colorMode: "color" }), 16_000);
 });

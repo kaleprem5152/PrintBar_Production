@@ -26,7 +26,7 @@ const CAP = 99;
 const PACED_TO = 90;
 /** Starting guess, used until enough real prints have been timed. */
 const WARMUP_S = 6;
-const SECONDS_PER_SIDE = { bw: 2.5, color: 5 };
+const SECONDS_PER_SIDE = { bw: 1.8, color: 5 }; // Kyocera PA3500x: 35 pages a minute
 const RUNNING = ["printing", "fallback_printing"];
 const STOPPED = ["failed", "requires_manual_review", "refund_pending", "refunded", "cancelled"];
 
@@ -49,8 +49,9 @@ export type TimedPrint = { totalPages: number; pagesPerSheet: number; colorMode:
 const MIN_PRINTS = 3;
 
 /**
- * How much slower (>1) or faster (<1) real prints are than the starting guess. The median ignores the
- * odd paper refill or late confirmation. 1 until enough prints have been timed.
+ * How much slower (>1) or faster (<1) real prints are than the starting guess. A print is never recorded
+ * as faster than it was, but often as slower (late confirmation, paper refill, printer waking up), so this
+ * is the lower quartile, not the average. 1 until enough prints have been timed.
  */
 export function paceOf(prints: TimedPrint[]): number {
   const ratios = prints
@@ -58,9 +59,8 @@ export function paceOf(prints: TimedPrint[]): number {
     .map((p) => p.tookMs / guessPrintMs(p))
     .sort((a, b) => a - b);
   if (ratios.length < MIN_PRINTS) return 1;
-  const mid = ratios.length >> 1;
-  const median = ratios.length % 2 ? ratios[mid] : (ratios[mid - 1] + ratios[mid]) / 2;
-  return Math.min(4, Math.max(0.25, median));
+  const lowerQuartile = ratios[Math.floor((ratios.length - 1) / 4)];
+  return Math.min(4, Math.max(0.25, lowerQuartile));
 }
 
 /** Where the bar should be heading for the latest server update. */

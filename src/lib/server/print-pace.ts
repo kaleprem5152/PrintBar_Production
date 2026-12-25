@@ -1,11 +1,13 @@
 import "server-only";
-import { and, desc, eq, isNotNull, isNull } from "drizzle-orm";
+import { and, desc, eq, gte, isNotNull, isNull } from "drizzle-orm";
 import { db } from "@/db";
 import { orders } from "@/db/schema";
 import { guessPrintMs, paceOf } from "@/lib/print-progress";
 
 const REFRESH_MS = 60_000;
 const RECENT = 15;
+/** Before agent 4.7.1 the end of a print was recorded many seconds late: those times would slow the bar down. */
+const TIMED_SINCE = new Date("2026-12-25T07:45:00Z");
 
 const pace = new Map<string, { value: number; at: number }>();
 
@@ -20,7 +22,7 @@ async function refresh(colorMode: "bw" | "color") {
         eq(orders.colorMode, colorMode),
         isNull(orders.fallbackPrinter), // a print that changed printer half-way says nothing about speed
         isNotNull(orders.printStartedAt),
-        isNotNull(orders.completedAt),
+        gte(orders.completedAt, TIMED_SINCE),
       ),
     )
     .orderBy(desc(orders.completedAt))
