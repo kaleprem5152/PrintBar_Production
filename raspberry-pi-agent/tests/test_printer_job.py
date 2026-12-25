@@ -39,6 +39,9 @@ def _job(state="completed", reasons=OK, impressions=2):
     (_job(), True),
     (_job(reasons="none"), True),                          # every page counted
     (_job(impressions=None), True),                        # no counter, but a clean success
+    (_job(impressions=0), True),                           # the real Kyocera PA3500x: never counts
+    (_job(reasons="none", impressions=0), False),
+    (_job(state="processing", reasons="job-printing", impressions=0), False),
     (_job(reasons="none", impressions=None), False),       # neither: not proof
     (_job(impressions=1), False),                          # a page is missing
     (_job(state="processing", impressions=2), False),
@@ -115,3 +118,26 @@ def test_follow_survives_an_unexpected_error():
     with patch.object(job, "poll", side_effect=ValueError("x")):
         job._follow()
     assert job.latest() is None
+
+
+def test_real_kyocera_answer():
+    """Captured from the kiosk's PA3500x on 2026-12-25 (job over, counter still 0, job-uri in between)."""
+    text = """        requested-attributes (1setOf keyword) = job-id,job-name,job-state,job-state-reasons,job-impressions-completed
+        status-code = successful-ok (successful-ok)
+        job-id (integer) = 1001
+        job-uri (uri) = ipps://KM3B3F07:443/jobs/1001
+        job-name (nameWithoutLanguage) = mine
+        job-state (enum) = completed
+        job-state-reasons (keyword) = job-completed-successfully
+        job-impressions-completed (integer) = 0
+        job-id (integer) = 1000
+        job-uri (uri) = ipps://KM3B3F07:443/jobs/1000
+        job-name (nameWithoutLanguage) = printbar-fed910e951dd
+        job-state (enum) = completed
+        job-state-reasons (keyword) = job-completed-successfully
+        job-impressions-completed (integer) = 0
+"""
+    job, asked = _watch([_reply(), text, text.split("        job-id (integer) = 1000")[0]])
+    with asked:
+        assert job.poll() == {"done": True, "impressions": 0}
+    assert job.job_id == 1001

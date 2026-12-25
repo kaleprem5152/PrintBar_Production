@@ -71,7 +71,13 @@ def parse_jobs(text: str) -> List[Dict[str, str]]:
 
 
 def finished_cleanly(job: Dict[str, str], expected_impressions: int) -> bool:
-    """True only if the printer says this job is completed, without problems, with every page out."""
+    """
+    True only if the printer says this job is completed, without problems, with every page out.
+
+    The Kyocera PA3500x never counts: it reports 0 impressions on jobs that are out and
+    "job-completed-successfully" (seen on the real printer). So 0 means "not counted", and that explicit
+    success decides, as it does for CUPS. A count that did start but stopped short is not a clean finish.
+    """
     if job.get("job-state", "").lower() not in ("completed", "9"):
         return False
     reasons = [r.strip().lower() for r in job.get("job-state-reasons", "").split(",") if r.strip()]
@@ -79,7 +85,7 @@ def finished_cleanly(job: Dict[str, str], expected_impressions: int) -> bool:
     if any(r not in ("none", "job-completed-successfully") for r in reasons):
         return False
     printed = ipp_query._opt_int(job.get("job-impressions-completed"))
-    if printed is None:
+    if not printed:
         return success
     return printed >= expected_impressions
 
