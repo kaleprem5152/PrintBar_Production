@@ -625,7 +625,7 @@ def test_complete_before_bind_is_retried_not_dropped(agent, fresh_db):
 
 def _run_with_printer(agent, fresh_db, answers, cups):
     with patch("agent.PrinterJob") as watch:
-        watch.return_value.poll.side_effect = answers
+        watch.return_value.follow.return_value.latest.side_effect = answers
         return _run_pipeline(agent, fresh_db, progress_side_effect=cups)
 
 

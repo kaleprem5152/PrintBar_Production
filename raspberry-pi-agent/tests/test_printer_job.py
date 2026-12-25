@@ -71,6 +71,7 @@ def _watch(replies):
 def test_follows_only_the_job_with_our_title():
     job, asked = _watch([
         _reply((6, "someone-else", "completed", OK, 9)),
+        _reply(),
         _reply((6, "someone-else", "completed", OK, 9), (7, "mine", "processing", "job-printing", 0)),
         _reply((7, "mine", "processing", "job-printing", 1)),
         _reply((7, "someone-else", "completed", OK, 9)),
@@ -90,3 +91,27 @@ def test_stops_asking_a_printer_that_does_not_answer():
         for _ in range(20):
             assert job.poll() is None
         assert run.call_count == printer_job.MAX_FAILURES
+
+
+def test_finds_a_job_that_was_over_before_the_first_look():
+    done = _reply((7, "mine", "completed", OK, 2))
+    job, asked = _watch([_reply(), done, done])
+    with asked as run:
+        assert job.poll() == {"done": True, "impressions": 2}
+        assert ["which-jobs " + w + "\n" in c[0][1] for w, c in zip(("not-completed", "completed"), run.call_args_list)] == [True, True]
+
+
+def test_follow_keeps_the_last_answer_and_ends_by_itself():
+    job, asked = _watch([])
+    answers = [None, {"done": False, "impressions": 1}, {"done": True, "impressions": 2}]
+    with patch.object(printer_job, "FOLLOW_INTERVAL", 0.01), patch.object(job, "poll", side_effect=answers) as poll:
+        job._follow()
+        assert poll.call_count == 3
+    assert job.latest() == {"done": True, "impressions": 2}
+
+
+def test_follow_survives_an_unexpected_error():
+    job, _ = _watch([])
+    with patch.object(job, "poll", side_effect=ValueError("x")):
+        job._follow()
+    assert job.latest() is None

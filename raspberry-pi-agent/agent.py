@@ -1675,6 +1675,7 @@ class PrintBarAgent:
         preflight_rerouted = False
         print_started = False
         leftover_cups_job: Optional[str] = None
+        printer_job: Optional[PrinterJob] = None
         deferred_attempt_pks: List[int] = []
 
         color_mode = settings.get("colorMode", "bw")
@@ -1821,23 +1822,18 @@ class PrintBarAgent:
                 if attempt_id:
                     update_print_attempt(attempt_id, cups_job_id=cups_job_id, cups_state="pending")
 
+                # The printer is asked from here on: it knows the last page is out up to 8 s before CUPS does,
+                # and a one-page job can finish while the binding below is still on its way to the cloud.
+                t_print = time.monotonic()
+                printer_job = PrinterJob(self.cups.resolve_queue(primary_queue), job_title, expected_impressions).follow()
+
                 update_job_progress(order_id, total_pages_printed, cups_job_id=cups_job_id, status="printing")
 
-                # Persist (attemptId, cupsJobId) binding on backend BEFORE progress or completion
+                # Persist (attemptId, cupsJobId) binding on backend BEFORE progress or completion.
+                # It also moves the order to "printing", so no separate progress report is needed.
                 self._bind_attempt(order_id, attempt_uid, canonical_printer, cups_job_id)
-                self._report_progress(
-                    order_id,
-                    0,
-                    cups_job_id=cups_job_id,
-                    status="printing",
-                    attempt_id=attempt_uid,
-                    printer=canonical_printer,
-                )
 
                 # 5. Monitor CUPS with strict timeout. Progress is only what CUPS/the printer REPORT.
-                #    The printer is asked too: it knows the last page is out up to 8 s before CUPS does.
-                printer_job = PrinterJob(self.cups.resolve_queue(primary_queue), job_title, expected_impressions)
-                t_print = time.monotonic()
                 doc_impr_completed = 0
                 poll_start = time.time()
                 timeout_secs = max(120, expected_doc_pages * 25)
@@ -1855,7 +1851,7 @@ class PrintBarAgent:
                     phys = prog.get("sheets_completed")
 
                     if state not in CUPS_FAULT_STATES and state != "completed":
-                        on_printer = printer_job.poll()
+                        on_printer = printer_job.latest()
                         if on_printer:
                             if on_printer["impressions"] is not None:
                                 impr = on_printer["impressions"]  # printed, where CUPS counts pages sent
@@ -1882,7 +1878,8 @@ class PrintBarAgent:
                                 pages_printed=min(expected_doc_pages, doc_impr_completed * number_up),
                                 sheets_printed=phys,
                             )
-                        if state != "completed":
+                        # Not for the last page: the completion follows at once, and this report would hold it up.
+                        if state != "completed" and impr < expected_impressions:
                             self._report_progress(
                                 order_id,
                                 min(expected_doc_pages, doc_impr_completed * number_up),
@@ -1921,6 +1918,7 @@ class PrintBarAgent:
 
                     self._sleep(1.0)
 
+                printer_job.stop()
                 if not terminal_completed:
                     # Window over. One last look (active list + completed history) before deciding.
                     final = self.cups.get_job_progress(cups_job_id)
@@ -1967,6 +1965,7 @@ class PrintBarAgent:
                 logger.info("Timing %s: %d side(s) out after %.1fs in the printer queue (told by %s).",
                             order_id, expected_impressions, time.monotonic() - t_print,
                             "the printer" if prog.get("source") == "printer" else "CUPS")
+                t_out = time.monotonic()
                 total_pages_printed = min(pages_to_print, total_pages_printed + (expected_doc_pages - min(expected_doc_pages, doc_impr_completed * number_up)))
                 if attempt_id:
                     update_print_attempt(
@@ -1984,6 +1983,8 @@ class PrintBarAgent:
                     attempt_id=attempt_uid,
                     printer=canonical_printer,
                 )
+                logger.info("Timing %s: finish %s by the cloud after %.1fs.",
+                            order_id, "accepted" if ack else "NOT accepted", time.monotonic() - t_out)
                 if not ack:
                     all_acked = False
                 leftover_cups_job = None
@@ -2041,6 +2042,8 @@ class PrintBarAgent:
 
         finally:
             self._active_cups_job = None
+            if printer_job:
+                printer_job.stop()
             # 7. Document Cleanup & Privacy
             for _, fp, _ in downloaded_files:
                 self._secure_delete_file(fp)
