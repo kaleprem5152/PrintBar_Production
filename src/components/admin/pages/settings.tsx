@@ -360,7 +360,7 @@ function Security() {
       </Card>
       <Card title="Security policy" subtitle="Stated by the application design; not live measurements">
         <ul className="space-y-2 text-[13px] text-slate-600">
-          {["Passwords are salted and hashed with scrypt; never stored or logged in plain text.", "5 failed sign-ins lock the account for 15 minutes.", "Sessions use HttpOnly, SameSite cookies and expire after 12 hours.", "State-changing requests require a JSON body and a valid session; permissions are checked on the server for every action.", "Refunds, pricing, printer, kiosk, role and settings changes are written to the append-only audit log.", "Payment gateway credentials exist only in server environment variables."].map((t) => <li key={t} className="flex gap-2"><Icon name="check" className="mt-0.5 h-4 w-4 text-emerald-600" />{t}</li>)}
+          {["Passwords are salted and hashed with scrypt; never stored or logged in plain text.", "5 failed sign-ins lock the account for 15 minutes.", "Sessions use HttpOnly, SameSite cookies and expire after 7 days without use, or 30 days after sign-in.", "State-changing requests require a JSON body and a valid session; permissions are checked on the server for every action.", "Refunds, pricing, printer, kiosk, role and settings changes are written to the append-only audit log.", "Payment gateway credentials exist only in server environment variables."].map((t) => <li key={t} className="flex gap-2"><Icon name="check" className="mt-0.5 h-4 w-4 text-emerald-600" />{t}</li>)}
         </ul>
       </Card>
     </div>

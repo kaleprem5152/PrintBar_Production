@@ -60,8 +60,10 @@ export function canMarkPaid(status: string | null | undefined): boolean {
 
 /* ───────── admin hardening helpers (2026-12-05, admin-security stream) ───────── */
 
-export const SESSION_IDLE_MINUTES = 30;
-export const SESSION_ABSOLUTE_HOURS = 12;
+// Admins run the kiosk from their own phone and look in a few times a day; 30 min / 12 h signed them out every time.
+// Sessions stay revocable (Settings > Security) and end on logout, password, role or status change.
+export const SESSION_IDLE_MINUTES = 7 * 24 * 60;
+export const SESSION_ABSOLUTE_HOURS = 30 * 24;
 export const LOGIN_IP_WINDOW_MINUTES = 15;
 export const LOGIN_IP_MAX_FAILURES = 20;
 export const MAX_PASSWORD_LENGTH = 128;
