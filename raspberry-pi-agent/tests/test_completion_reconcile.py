@@ -619,3 +619,32 @@ def test_complete_before_bind_is_retried_not_dropped(agent, fresh_db):
     with fresh_db.get_connection() as conn:
         n = conn.execute("SELECT count(*) FROM outbox_events WHERE synced = 0").fetchone()[0]
     assert n == 0
+
+
+# ── The printer knows before CUPS ─────────────────────────────────────────
+
+def _run_with_printer(agent, fresh_db, answers, cups):
+    with patch("agent.PrinterJob") as watch:
+        watch.return_value.poll.side_effect = answers
+        return _run_pipeline(agent, fresh_db, progress_side_effect=cups)
+
+
+def test_printer_finish_completes_the_order_while_cups_still_waits(agent, fresh_db):
+    # CUPS counts the page as soon as it is sent and stays "processing" up to 8 s after paper out.
+    calls = {"n": 0}
+
+    def cups(_):
+        calls["n"] += 1
+        return {"state": "processing", "verified": True, "impressions_completed": 1}
+
+    complete, fail = _run_with_printer(agent, fresh_db, [{"done": True, "impressions": 1}], cups)
+    assert calls["n"] == 1
+    complete.assert_called_once()
+    fail.assert_not_called()
+
+
+def test_cups_fault_wins_over_the_printer(agent, fresh_db):
+    complete, fail = _run_with_printer(agent, fresh_db, [{"done": True, "impressions": 1}],
+                                       lambda _: {"state": "canceled", "verified": True})
+    complete.assert_not_called()
+    fail.assert_called_once()

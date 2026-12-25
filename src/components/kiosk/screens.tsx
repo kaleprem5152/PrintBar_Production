@@ -534,7 +534,7 @@ export function PrintingScreen({ order, printer = "ready", online = true, action
             />
           </div>
           <div className="mt-8 flex items-baseline justify-between">
-            {order.pagesPrinted > 0 ? (
+            {finished || (order.pagesPrinted > 0 && order.pagesPrinted < order.totalPages) ? (
               <>
                 <p className="text-[40px] font-semibold tabular-nums">
                   {order.pagesPrinted} / {order.totalPages} <span className="text-[30px] font-medium" style={{ color: MUTED }}>pages printed</span>

@@ -102,6 +102,7 @@ from board_link import BoardFanDriver, BoardLink, load_board_config
 from cups_manager import CupsManager
 from fan_config import load_fan_config
 from thermal_controller import ThermalController
+from printer_job import PrinterJob
 from printer_monitor import (
     PrinterMonitor,
     PRINTABLE_STATES,
@@ -1776,6 +1777,7 @@ class PrintBarAgent:
                     pages_expected=expected_doc_pages,
                 )
 
+                job_title = f"printbar-{uuid.uuid4().hex[:12]}"
                 success, cups_job_id, err = self.cups.print_file(
                     file_path=file_path,
                     printer_queue=primary_queue,
@@ -1785,6 +1787,7 @@ class PrintBarAgent:
                     sides=sides,
                     orientation=orientation,
                     number_up=effective_nup,
+                    title=job_title,
                 )
 
                 if cups_job_id == UNCERTAIN_JOB_ID:
@@ -1832,6 +1835,9 @@ class PrintBarAgent:
                 )
 
                 # 5. Monitor CUPS with strict timeout. Progress is only what CUPS/the printer REPORT.
+                #    The printer is asked too: it knows the last page is out up to 8 s before CUPS does.
+                printer_job = PrinterJob(self.cups.resolve_queue(primary_queue), job_title, expected_impressions)
+                t_print = time.monotonic()
                 doc_impr_completed = 0
                 poll_start = time.time()
                 timeout_secs = max(120, expected_doc_pages * 25)
@@ -1847,6 +1853,16 @@ class PrintBarAgent:
                     state = prog.get("state", "processing")
                     impr = prog.get("impressions_completed")
                     phys = prog.get("sheets_completed")
+
+                    if state not in CUPS_FAULT_STATES and state != "completed":
+                        on_printer = printer_job.poll()
+                        if on_printer:
+                            if on_printer["impressions"] is not None:
+                                impr = on_printer["impressions"]  # printed, where CUPS counts pages sent
+                                phys = None
+                            if on_printer["done"]:
+                                state = "completed"
+                                prog = {**prog, "source": "printer"}
 
                     # impr is None => not reported: no percentage is invented, the job simply shows "printing".
                     if isinstance(impr, int) and impr > doc_impr_completed:
@@ -1903,7 +1919,7 @@ class PrintBarAgent:
                             f"at impression {doc_impr_completed}/{expected_impressions}. Output unclear — requires manual review."
                         )
 
-                    self._sleep(1.5)
+                    self._sleep(1.0)
 
                 if not terminal_completed:
                     # Window over. One last look (active list + completed history) before deciding.
@@ -1948,6 +1964,9 @@ class PrintBarAgent:
                         continue
 
                 logger.info("CUPS job %s confirmed completed (attempt %s).", cups_job_id, attempt_uid)
+                logger.info("Timing %s: %d side(s) out after %.1fs in the printer queue (told by %s).",
+                            order_id, expected_impressions, time.monotonic() - t_print,
+                            "the printer" if prog.get("source") == "printer" else "CUPS")
                 total_pages_printed = min(pages_to_print, total_pages_printed + (expected_doc_pages - min(expected_doc_pages, doc_impr_completed * number_up)))
                 if attempt_id:
                     update_print_attempt(

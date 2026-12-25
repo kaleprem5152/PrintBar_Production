@@ -101,6 +101,7 @@ class CupsManager:
         orientation: str = "portrait",
         page_range: Optional[str] = None,
         number_up: int = 1,
+        title: Optional[str] = None,
     ) -> Tuple[bool, Optional[str], Optional[str]]:
         """
         Submit a document to the specified CUPS printer queue.
@@ -120,6 +121,10 @@ class CupsManager:
 
         printer_queue = self.resolve_queue(printer_queue)
         cmd = ["lp", "-d", printer_queue]
+
+        # Job name: lets printer_job.py find this exact job on the printer
+        if title:
+            cmd.extend(["-t", title])
 
         # Copies
         cmd.extend(["-n", str(max(1, copies))])

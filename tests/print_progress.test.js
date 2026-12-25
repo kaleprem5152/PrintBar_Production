@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { confirmedPercent, stepPercent, targetPercent } from "../src/lib/print-progress.ts";
+import { confirmedPercent, guessPrintMs, paceOf, stepPercent, targetPercent } from "../src/lib/print-progress.ts";
 
 const TICK = 200;
 const job = (p = {}) => ({ orderId: "PB-1", status: "printing", pagesPrinted: 0, totalPages: 2, pagesPerSheet: 1, colorMode: "bw", printingForMs: 0, ...p });
@@ -30,7 +30,7 @@ test("a printer that reports nothing until the end still gives a smooth 0 to 100
 test("one page reported out of two does not jump, and stays below the next page", () => {
   const seen = play(60_000, (t) => job({ printingForMs: t, pagesPrinted: t < 8000 ? 0 : 1 }));
   assert.ok(biggestStep(seen) <= 6.01);
-  assert.ok(seen.at(-1) >= 50 && seen.at(-1) <= 95);
+  assert.ok(seen.at(-1) >= 80 && seen.at(-1) <= 95);
 });
 
 test("never reaches 100 before the server says completed", () => {
@@ -53,4 +53,26 @@ test("wiring: server sends its own clock; both screens hold the printing view un
   assert.match(src("src/lib/server/orders.ts"), /printingForMs:/);
   assert.match(src("src/components/kiosk/KioskApp.tsx"), /usePrintProgress\(state\.order\)[\s\S]*\(filling \|\| state\.onBreak\) \? "printing"/);
   assert.match(src("src/components/print/OrderView.tsx"), /usePrintProgress\(/);
+});
+
+test("pages counted when sent do not push the bar ahead of the paper", () => {
+  // CUPS reports 2 of 2 within the first second of a 13 s print.
+  const seen = play(13_000, (t) => job({ printingForMs: t, pagesPrinted: 2, expectedPrintMs: 13_000 }));
+  assert.ok(seen[1000 / TICK] < 10, `after 1 s: ${seen[1000 / TICK]}`);
+  assert.ok(seen.at(-1) > 75 && seen.at(-1) < 91, `when the paper is out: ${seen.at(-1)}`);
+});
+
+test("a late print keeps creeping instead of parking", () => {
+  const at = (s) => targetPercent(job({ expectedPrintMs: 10_000, printingForMs: s * 1000 }));
+  assert.equal(at(10), 90);
+  for (let s = 11; s < 25; s++) assert.ok(at(s) - at(s - 1) > 0.1, `moves at ${s} s`);
+  assert.ok(at(600) <= 99);
+});
+
+test("the pace is the median of real prints, and ignores outliers and too few prints", () => {
+  const took = (tookMs) => ({ totalPages: 2, pagesPerSheet: 1, colorMode: "bw", tookMs }); // guess: 11 s
+  assert.equal(paceOf([took(22_000), took(22_000)]), 1);
+  assert.equal(paceOf([took(22_000), took(22_000), took(900_000)]), 2);
+  assert.equal(paceOf([took(500_000), took(500_000), took(900_000)]), 4);
+  assert.equal(guessPrintMs({ totalPages: 4, pagesPerSheet: 2, colorMode: "color" }), 16_000);
 });

@@ -183,6 +183,9 @@ Build a release (maintainers): `release/build-release.sh` creates `printbar-pi-<
 
 ## Print safety rules (agent)
 
+- While a job prints, the agent also asks the printer itself (`printer_job.py`, IPP printers only). A clean finish of
+  every page there completes the order at once; CUPS notices the same thing up to 8 s later and stays the fallback.
+  The log line `Timing <order>: ... out after ...s (told by the printer|CUPS)` shows which one answered.
 - Progress is reported only from measured CUPS/IPP counters; no invented percentages. Completion
   needs the CUPS job to reach `completed`. CUPS impression counters count pages sent through the
   filter, not paper physically ejected (documented limit).
