@@ -186,9 +186,11 @@ class PrinterMonitor:
             )
             return result
 
-        # 2. Where is the printer? configured IP, else the host in the CUPS device-uri.
+        # 2. Where is the printer? The address the queue prints to (it can move: printer_finder.py),
+        # else the configured IP.
         device_uri = cups_info.get("device_uri") or ""
-        host = ip or self._host_of_uri(device_uri)
+        host = self._host_of_uri(device_uri) or ip
+        result["ip"] = host
         is_usb = device_uri.startswith("usb:")
 
         reachable = False

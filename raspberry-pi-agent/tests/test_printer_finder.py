@@ -1,0 +1,147 @@
+"""printer_finder.py: the Canon's queue follows the printer to a new address, and only that printer."""
+from unittest.mock import MagicMock
+
+import pytest
+
+import printer_finder as pf
+
+OLD, NEW = "ipp://192.168.1.100:631/ipp/print", "ipp://192.168.1.103:631/ipp/print"
+CANON = {"uuid": "urn:uuid:c1", "serial": "AB123", "model": "Canon GX6100 series"}
+OTHER_CANON = {"uuid": "urn:uuid:c2", "serial": "ZZ999", "model": "Canon GX6100 series"}
+KYOCERA = {"uuid": "urn:uuid:k1", "serial": "K1", "model": "Kyocera ECOSYS PA3500x"}
+
+
+@pytest.fixture
+def net(monkeypatch, tmp_path):
+    """net.at = {uri: identity}; net.moves = lpadmin calls."""
+    n = MagicMock(at={}, moves=[], searches=0, rc=0)
+
+    def discover(scheme):
+        n.searches += 1
+        return [u.split("/")[2].split(":")[0] for u in n.at]
+
+    def run(cmd, **_):
+        n.moves.append(cmd)
+        return MagicMock(returncode=n.rc, stdout="", stderr="Forbidden")
+
+    n.now = 1000.0
+    monkeypatch.setattr(pf, "discover_addresses", discover)
+    monkeypatch.setattr(pf, "read_identity", lambda uri: n.at.get(uri))
+    monkeypatch.setattr(pf.subprocess, "run", run)
+    monkeypatch.setattr(pf.time, "monotonic", lambda: n.now)
+    n.new = lambda: pf.PrinterFinder("canon", r"GX6\d{3}", tmp_path / "id.json")
+    n.finder = n.new()
+    return n
+
+
+def st(state="offline", uri=OLD, cups="idle"):
+    return {"state": state, "device_uri": uri, "cups_state": cups, "queue": "PRINTBAR_CANON"}
+
+
+def check(net, *statuses, job=False):
+    return [net.finder.observe(s, job) for s in statuses]
+
+
+def learn(net):
+    net.at = {OLD: CANON}
+    check(net, st("ready"))
+
+
+def test_queue_follows_the_printer_to_its_new_address(net):
+    learn(net)
+    net.at = {NEW: CANON}
+    assert check(net, st(), st()) == [False, True]     # one missed check is not enough
+    assert net.moves == [["lpadmin", "-p", "PRINTBAR_CANON", "-v", NEW]]
+
+
+def test_address_taken_by_a_device_that_is_no_printer(net):
+    learn(net)
+    net.at = {NEW: CANON}
+    assert check(net, st("online"), st("unknown")) == [False, True]
+
+
+def test_address_taken_by_another_printer(net):
+    learn(net)
+    net.at = {OLD: KYOCERA, NEW: CANON}
+    check(net, st())                                   # the outage while the addresses changed
+    assert check(net, st("ready")) == [True]
+
+
+def test_identity_survives_a_restart(net):
+    learn(net)
+    net.finder = net.new()
+    net.at = {NEW: OTHER_CANON}
+    assert check(net, st(), st()) == [False, False]
+    assert net.moves == []                             # somebody else's Canon
+
+
+def test_serial_number_is_enough(net):
+    learn(net)
+    net.at = {NEW: {**CANON, "uuid": "urn:uuid:wifi"}}
+    assert check(net, st(), st())[-1]
+
+
+def test_unknown_identity_accepts_only_a_single_canon(net):
+    net.at = {"ipp://192.168.1.101:631/ipp/print": KYOCERA, NEW: CANON}
+    assert check(net, st(), st())[-1]
+    net.finder, net.moves = net.new(), []
+    net.at["ipp://192.168.1.109:631/ipp/print"] = OTHER_CANON
+    assert not check(net, st(), st())[-1] and net.moves == []
+
+
+def test_replacement_canon_set_up_by_staff_is_learned(net):
+    learn(net)
+    net.at = {NEW: OTHER_CANON}
+    check(net, st("ready", NEW))
+    assert net.finder._load() == OTHER_CANON
+
+
+@pytest.mark.parametrize("status,job", [
+    (st(cups="processing"), False),                    # CUPS would restart the job: pages twice
+    (st(), True),
+    (st("paper-out"), False),
+    (st("jam"), False),
+    (st("unavailable", cups="disabled"), False),
+    (st(uri="usb://Canon/GX6170"), False),
+])
+def test_queue_is_left_alone(net, status, job):
+    learn(net)
+    net.at = {NEW: CANON}
+    assert not any(check(net, status, status, status, job=job))
+    assert net.moves == [] and net.searches == 0
+
+
+def test_searches_slow_down_while_the_printer_is_off(net):
+    learn(net)
+    net.at = {}
+    for _ in range(240):                               # one hour, a check every 15 s
+        check(net, st())
+        net.now += 15
+    assert 12 <= net.searches <= 16
+
+
+def test_failed_queue_change_is_retried(net):
+    learn(net)
+    net.at, net.rc = {NEW: CANON}, 1
+    assert check(net, st(), st()) == [False, False]
+    net.rc, net.now = 0, net.now + 31
+    assert check(net, st()) == [True]
+
+
+def test_broken_identity_file_does_not_stop_the_search(net):
+    net.finder.state_file.write_text("[broken")
+    net.at = {NEW: CANON}
+    assert check(net, st(), st())[-1]
+    check(net, st("ready", NEW))
+    assert net.finder._load() == CANON
+
+
+def test_read_identity_parses_ipptool_output(monkeypatch):
+    monkeypatch.setattr(pf.ipp_query, "run_ipptool_text", lambda *a: (
+        "        printer-uuid (uri) = urn:uuid:00000000-0000-1000-8000-5003CF80B36F\n"
+        "        printer-device-id (textWithoutLanguage) = MFG:Canon;CMD:URF;MDL:GX6100 series;SN:AB123;\n"
+        "        printer-make-and-model (textWithoutLanguage) = Canon GX6100 series\n"))
+    assert pf.read_identity(NEW) == {"uuid": "urn:uuid:00000000-0000-1000-8000-5003cf80b36f", "serial": "AB123",
+                                     "model": "Canon GX6100 series"}
+    monkeypatch.setattr(pf.ipp_query, "run_ipptool_text", lambda *a: None)
+    assert pf.read_identity(NEW) is None

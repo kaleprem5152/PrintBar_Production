@@ -42,7 +42,7 @@ case "$1" in
 esac''',
     "systemctl": 'echo "$*" >> "$T/systemctl.log"',
     "cupsenable": "true", "cupsaccept": "true",
-    "ippfind": "true", "lpinfo": "true",
+    "ippfind": '[[ -n "$FOUND" ]] && echo "$FOUND"', "lpinfo": "true",
 }
 
 
@@ -56,7 +56,7 @@ def pi(tmp_path):
     text = (AGENT_DIR / "configure-printers.sh").read_text(encoding="utf-8")
     tcp = next(l for l in text.splitlines() if l.startswith("tcp_open()"))
     assert 'require_root "$@"' in text
-    text = text.replace('require_root "$@"', "").replace(tcp, "tcp_open() { true; }")
+    text = text.replace('require_root "$@"', "").replace(tcp, 'tcp_open() { [[ " $CLOSED " != *" $1 "* ]]; }')
     (tmp_path / "configure-printers.sh").write_text(text)
     for name, body in STUBS.items():
         p = tmp_path / "bin" / name
@@ -64,7 +64,7 @@ def pi(tmp_path):
         p.chmod(0o755)
 
     def run(mode, *args, **env):
-        e = {**os.environ, "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}", "T": str(tmp_path), "MODE": mode,
+        e = {**os.environ, "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}", "T": str(tmp_path), "MODE": mode, "CLOSED": "",
              "HOME": str(tmp_path), "PB_CUPS_DIR": str(tmp_path / "cups"), "PB_ENV_FILE": str(tmp_path / "none.env"),
              "PB_PROBE_TIMEOUT": "1", "PB_LPADMIN_TIMEOUT": "2", **env}
         e.pop("KYOCERA_IP", None)
@@ -147,3 +147,25 @@ def test_main_tray_is_sent_with_every_kyocera_job(pi):
     pi("plain", "--canon-ip", "10.0.0.5")
     trays = [l for l in pi.read("lpadmin.log").splitlines() if "InputSlot" in l]
     assert trays == ["-p PRINTBAR_KYOCERA -o InputSlot-default=Tray1"]
+
+
+def canon_setup(pi, tmp_path, queue_ip, saved_ip, **env):
+    (tmp_path / "queue.PRINTBAR_CANON").write_text(f"ipp://{queue_ip}:631/ipp/print\n")
+    (tmp_path / "pb.env").write_text(f"CANON_IP={saved_ip}\n")
+    pi("plain", PB_ENV_FILE=str(tmp_path / "pb.env"), **env)
+    return pi.read("queue.PRINTBAR_CANON").strip(), pi.read("pb.env")
+
+
+def test_repair_keeps_the_address_the_canon_moved_to(pi, tmp_path):
+    uri, env = canon_setup(pi, tmp_path, "10.0.0.8", "10.0.0.7")   # .7 may be another device now
+    assert uri == "ipp://10.0.0.8:631/ipp/print" and "CANON_IP=10.0.0.8" in env
+
+
+def test_repair_uses_the_saved_canon_address_when_the_queue_address_is_dead(pi, tmp_path):
+    assert canon_setup(pi, tmp_path, "10.0.0.8", "10.0.0.7", CLOSED="10.0.0.8")[0] == "ipp://10.0.0.7:631/ipp/print"
+
+
+def test_repair_searches_for_a_canon_that_answers_nowhere(pi, tmp_path):
+    uri, env = canon_setup(pi, tmp_path, "10.0.0.8", "10.0.0.7", CLOSED="10.0.0.8 10.0.0.7",
+                           FOUND="Canon GX6100 series|127.0.0.1|631")
+    assert uri == "ipp://127.0.0.1:631/ipp/print" and "CANON_IP=127.0.0.1" in env

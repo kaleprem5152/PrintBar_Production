@@ -10,6 +10,9 @@
 #
 # Printer address, in priority order: flag > environment (KYOCERA_IP/CANON_IP) > value already in
 # /etc/printbar/printbar.env > network discovery (ippfind / lpinfo) > prompt (--interactive only).
+# Canon exception: its queue follows the printer to a new address by itself (printer_finder.py), so without a
+# flag the queue's own address wins while the printer answers there; when neither it nor the saved address
+# answers, the network is searched.
 # A printer that cannot be found or reached is a WARNING: the script continues, creates the other
 # queue and exits 0 (exit 3 with --strict). Nothing is ever deleted: an existing queue is only
 # modified in place, never removed first.
@@ -36,7 +39,7 @@ while [[ $# -gt 0 ]]; do
         --list) LIST=1 ;;
         --kyocera-ip) shift; K_IP="${1:-}" ;;
         --canon-ip) shift; C_IP="${1:-}" ;;
-        -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
         *) die "unknown option: $1" ;;
     esac
     shift
@@ -247,6 +250,20 @@ resolve_ip() {  # resolve_ip LABEL ENVKEY CURRENT REGEX
     fi
     printf '%s' "${ip}"
 }
+
+# current_canon_ip: the Canon's address when none was given on the command line; empty = unknown.
+current_canon_ip() {
+    local queue_ip saved found
+    queue_ip="$(queue_host "${C_Q}")"
+    [[ "${queue_ip}" =~ ^[0-9.]+$ ]] && tcp_open "${queue_ip}" 631 && { printf '%s' "${queue_ip}"; return; }
+    saved="$(env_get "${PB_ENV_FILE}" CANON_IP)"
+    [[ -n "${saved}" ]] || return 0
+    tcp_open "${saved}" 631 && { printf '%s' "${saved}"; return; }
+    info "Canon: no answer at ${saved}, searching the network..." >&2
+    found="$(discover '[Cc]anon|MAXIFY|GX6[0-9]{3}')"
+    printf '%s' "${found:-${saved}}"
+}
+[[ -n "${C_IP}" ]] || C_IP="$(current_canon_ip)"
 
 [[ "${K_IP}" =~ ^[0-9.]*$ && "${C_IP}" =~ ^[0-9.]*$ ]] || die "printer IPs must be IPv4 addresses (use a DHCP reservation)"
 
