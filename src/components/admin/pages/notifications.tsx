@@ -4,6 +4,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useState } from "react";
 import { NOTIFICATION_TYPES, SEVERITY, type Severity } from "@/lib/constants";
 import { api, qs, useApi, useCan, useDebounced, useMe } from "@/lib/client";
+import { pushRegistration, subscribeDevice, withTimeout } from "@/lib/push-client";
 import { dateTime, relTime } from "@/lib/format";
 import { AlertRow, type Row } from "../domain";
 import { Badge, Button, Card, EmptyState, ErrorState, Field, FOCUS, Icon, Input, Modal, Notice, PageHeader, Pagination, SearchInput, Segmented, Select, Skeleton, StaleBanner, Tabs, Toggle, UpdatedAt, cx, toTone, usePage, useUi } from "../ui";
@@ -166,29 +167,26 @@ function Inbox() {
   );
 }
 
-function b64ToU8(b64: string) {
-  const pad = "=".repeat((4 - (b64.length % 4)) % 4);
-  const raw = atob((b64 + pad).replace(/-/g, "+").replace(/_/g, "/"));
-  return Uint8Array.from([...raw].map((c) => c.charCodeAt(0)));
-}
+type PushSupport = { perm: NotificationPermission | "unsupported"; endpoint: string | null | undefined };
 
-type PushSupport = { perm: NotificationPermission | "unsupported"; subscribed: boolean | null };
-
-function PushCard() {
+function PushCard({ onRegistered }: { onRegistered: () => void }) {
   const { data, error, reload } = useApi<Row>("/api/admin/push");
   const { toast } = useUi();
-  const [st, setSt] = useState<PushSupport>({ perm: "default", subscribed: null });
+  const [st, setSt] = useState<PushSupport>({ perm: "default", endpoint: undefined });
   const [busy, setBusy] = useState(false);
+  const [testing, setTesting] = useState(false);
 
   useEffect(() => {
     let alive = true;
     const done = (s: PushSupport) => { if (alive) setSt(s); };
-    if (!("Notification" in window) || !("serviceWorker" in navigator) || !("PushManager" in window)) { done({ perm: "unsupported", subscribed: false }); return; }
+    if (!("Notification" in window) || !("serviceWorker" in navigator) || !("PushManager" in window)) { done({ perm: "unsupported", endpoint: null }); return; }
     const perm = Notification.permission;
-    navigator.serviceWorker.ready.then((r) => r.pushManager.getSubscription()).then((s) => done({ perm, subscribed: !!s })).catch(() => done({ perm, subscribed: false }));
+    pushRegistration().then((r) => r.pushManager.getSubscription()).then((s) => done({ perm, endpoint: s?.endpoint ?? null })).catch(() => done({ perm, endpoint: null }));
     return () => { alive = false; };
   }, []);
-  const { perm, subscribed } = st;
+  const { perm, endpoint } = st;
+  // Registered means both sides know it: the browser can hold a subscription the server never stored or has dropped.
+  const subscribed = endpoint === undefined || (endpoint && !data) ? null : !!endpoint && data!.endpoints.includes(endpoint);
 
   const enable = async () => {
     setBusy(true);
@@ -197,24 +195,29 @@ function PushCard() {
       const p = await Notification.requestPermission();
       setSt((s) => ({ ...s, perm: p }));
       if (p !== "granted") throw new Error("Permission was not granted. Allow notifications in your browser settings.");
-      const reg = await navigator.serviceWorker.ready;
-      const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToU8(data.vapidPublicKey) as BufferSource });
+      const sub = await subscribeDevice(data.vapidPublicKey);
       await api("/api/admin/push", { method: "POST", body: { subscription: sub.toJSON() } });
-      setSt((s) => ({ ...s, subscribed: true }));
+      setSt((s) => ({ ...s, endpoint: sub.endpoint }));
       toast("success", "This device is registered for push");
       reload();
+      onRegistered();
     } catch (e) { toast("error", (e as Error).message); } finally { setBusy(false); }
   };
   const disable = async () => {
     setBusy(true);
     try {
-      const reg = await navigator.serviceWorker.ready;
+      const reg = await pushRegistration();
       const sub = await reg.pushManager.getSubscription();
       if (sub) { await api("/api/admin/push", { method: "DELETE", body: { endpoint: sub.endpoint } }); await sub.unsubscribe(); }
-      setSt((s) => ({ ...s, subscribed: false }));
+      setSt((s) => ({ ...s, endpoint: null }));
       toast("info", "Push disabled on this device");
       reload();
     } catch (e) { toast("error", (e as Error).message); } finally { setBusy(false); }
+  };
+
+  const sendTest = async () => {
+    setTesting(true);
+    try { const r = await withTimeout(api<Row>("/api/admin/push", { method: "POST", body: { action: "test" } }), 30_000, "The server did not answer. Try again."); toast("success", r.message); } catch (e) { toast("error", (e as Error).message); reload(); } finally { setTesting(false); }
   };
 
   const active = subscribed && data?.backendConfigured && perm === "granted";
@@ -234,11 +237,14 @@ function PushCard() {
           </li>
         ))}
       </ul>
-      {subscribed && data && !data.backendConfigured && <div className="mt-3"><Notice tone="warn" title="Registered, but not delivering">Push stays inactive until the backend has a configured web-push sender. No notifications will arrive yet.</Notice></div>}
+      {subscribed && data && !data.backendConfigured && <div className="mt-3"><Notice tone="warn" title="Registered, but not delivering">Push stays inactive until the server has its VAPID keys. No notifications will arrive yet.</Notice></div>}
       <div className="mt-4">
         {!subscribed
           ? <Button variant="primary" icon="bell" loading={busy} disabled={perm === "unsupported" || perm === "denied" || !data?.backendConfigured} onClick={enable}>Enable push on this device</Button>
-          : <Button loading={busy} onClick={disable}>Disable on this device</Button>}
+          : <div className="flex flex-wrap gap-2">
+              <Button variant="primary" icon="bell" loading={testing} disabled={!data?.backendConfigured} onClick={sendTest}>Send a test</Button>
+              <Button loading={busy} onClick={disable}>Disable on this device</Button>
+            </div>}
       </div>
       <p className="mt-2 text-xs text-slate-500">{data?.deviceCount ?? 0} device(s) registered on your account.</p>
     </Card>
@@ -262,6 +268,8 @@ function PrefsForm({ saved, reload }: { saved: Row; reload: () => void }) {
     setBusy(true);
     try { const r = await api<Row>("/api/admin/notifications", { method: "POST", body: { action: "save_prefs", prefs: p } }); toast("success", r.message); reload(); } catch (e) { toast("error", (e as Error).message); } finally { setBusy(false); }
   };
+  // The server turns the push preference on with the device. Unsaved edits stay in the form instead of being reloaded away.
+  const onRegistered = () => { if (dirty) setP((d) => ({ ...d, push: true })); else reload(); };
   return (
     <div className="grid gap-4 lg:grid-cols-2">
       <div className="space-y-4">
@@ -280,7 +288,7 @@ function PrefsForm({ saved, reload }: { saved: Row; reload: () => void }) {
           <Button disabled={!dirty || busy} onClick={() => setP(saved)}>Discard</Button>
         </div>
       </div>
-      <PushCard />
+      <PushCard onRegistered={onRegistered} />
     </div>
   );
 }
