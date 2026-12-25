@@ -187,8 +187,8 @@ Build a release (maintainers): `release/build-release.sh` creates `printbar-pi-<
   every page there completes the order at once; CUPS notices the same thing up to 8 s later and stays the fallback.
   The log line `Timing <order>: ... out after ...s (told by the printer|CUPS)` shows which one answered.
 - Progress is reported only from measured CUPS/IPP counters; no invented percentages. Completion
-  needs the CUPS job to reach `completed`. CUPS impression counters count pages sent through the
-  filter, not paper physically ejected (documented limit).
+  needs either the printer's own clean finish (above) or the CUPS job reaching `completed`. CUPS
+  impression counters count pages sent through the filter, not paper physically ejected (documented limit).
 - B&W goes to Kyocera, colour to Canon. B&W may fall back to Canon only **before** printing started.
   An uncertain or partly printed job is never resubmitted: it goes to manual review.
 - Failures before any print command was accepted use the pre-print refund contract below.
