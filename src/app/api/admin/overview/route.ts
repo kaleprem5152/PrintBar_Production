@@ -1,8 +1,9 @@
 import { and, count, desc, eq, inArray, ne, sql } from "drizzle-orm";
 import { db } from "@/db";
-import { alerts, kiosks, printers, printJobs, refunds } from "@/db/schema";
+import { alerts, kiosks, printers, printJobs } from "@/db/schema";
 import { dateRange, route } from "@/lib/api";
 import { PENDING_JOB_STATUSES, SEVERITY, TZ, type Severity } from "@/lib/constants";
+import { REFUND_LEDGER, refundTotals } from "@/lib/server/refund-ledger";
 import { getSetting } from "@/lib/settings";
 import { getStaleMs, kioskView, printerView, sweepOffline } from "@/lib/live";
 import { computeUptime } from "@/lib/uptime";
@@ -10,6 +11,7 @@ import { istDateKey } from "@/lib/format";
 
 export const dynamic = "force-dynamic";
 
+// A refunded payment was still collected: it counts as revenue and is taken off again by the refunds figure.
 const num = (v: unknown) => Number(v ?? 0);
 const FAILED = sql`status in ('failed','partially_completed','refund_pending','refunded')`;
 
@@ -39,23 +41,23 @@ export const GET = route("overview.view", async ({ req }) => {
     from print_jobs where ${inRange("created_at")}`);
   const [prevAgg] = await rows(sql`select count(*) filter (where status='completed') completed from print_jobs where ${inPrev("created_at")}`);
   const [payAgg] = await rows(sql`select
-      coalesce(sum(amount_paise) filter (where status='success'),0) revenue,
-      count(*) filter (where status='success') ok,
+      coalesce(sum(amount_paise) filter (where status in ('success','refunded')),0) revenue,
+      count(*) filter (where status in ('success','refunded')) ok,
       count(*) filter (where status='failed') failed,
       count(*) filter (where status='pending') pending
     from payments where ${inRange("created_at")}`);
-  const [prevPay] = await rows(sql`select coalesce(sum(amount_paise) filter (where status='success'),0) revenue from payments where ${inPrev("created_at")}`);
-  const [refAgg] = await rows(sql`select count(*) filter (where status<>'failed') n, coalesce(sum(amount_paise) filter (where status<>'failed'),0) amt from refunds where ${inRange("created_at")}`);
+  const [prevPay] = await rows(sql`select coalesce(sum(amount_paise) filter (where status in ('success','refunded')),0) revenue from payments where ${inPrev("created_at")}`);
+  const [refAgg] = await rows(sql`select count(*) filter (where status<>'failed') n, coalesce(sum(amount_paise) filter (where status<>'failed'),0) amt from ${REFUND_LEDGER} l where ${inRange("created_at")}`);
   const [{ pending }] = await db.select({ pending: count() }).from(printJobs).where(inArray(printJobs.status, PENDING_JOB_STATUSES));
-  const [refPend] = await db.select({ n: count(), amt: sql<number>`coalesce(sum(${refunds.amountPaise}),0)` }).from(refunds).where(inArray(refunds.status, ["requested", "processing"]));
+  const refPend = await refundTotals();
 
   const daily = await rows(sql`select ${day("created_at")} d,
       count(*) filter (where status='completed') completed, count(*) filter (where ${FAILED}) failed,
       coalesce(sum(pages_printed) filter (where color_mode='bw'),0) bw, coalesce(sum(pages_printed) filter (where color_mode='color'),0) color
     from print_jobs where ${inSeries("created_at")} group by 1 order by 1`);
   const dailyPay = await rows(sql`select ${day("created_at")} d,
-      coalesce(sum(amount_paise) filter (where status='success'),0) revenue,
-      count(*) filter (where status='success') ok, count(*) filter (where status='failed') failed, count(*) filter (where status='pending') pending
+      coalesce(sum(amount_paise) filter (where status in ('success','refunded')),0) revenue,
+      count(*) filter (where status in ('success','refunded')) ok, count(*) filter (where status='failed') failed, count(*) filter (where status='pending') pending
     from payments where ${inSeries("created_at")} group by 1 order by 1`);
   const hourly = await rows(sql`select extract(hour from created_at at time zone '${sql.raw(TZ)}')::int h, count(*) jobs, coalesce(sum(pages_printed),0) pages, count(*) filter (where ${FAILED}) failed
     from print_jobs where ${inRange("created_at")} group by 1`);
@@ -102,6 +104,7 @@ export const GET = route("overview.view", async ({ req }) => {
     range: { from: F, to: T, days },
     kpis: {
       revenuePaise: revenue,
+      netRevenuePaise: revenue - num(refAgg.amt),
       revenuePrevPaise: num(prevPay.revenue),
       completed: num(jobAgg.completed),
       completedPrev: num(prevAgg.completed),
@@ -114,8 +117,8 @@ export const GET = route("overview.view", async ({ req }) => {
       pending,
       refundsCount: num(refAgg.n),
       refundsPaise: num(refAgg.amt),
-      refundsPendingCount: refPend.n,
-      refundsPendingPaise: num(refPend.amt),
+      refundsPendingCount: refPend.activeCount,
+      refundsPendingPaise: refPend.activePaise,
       uptimePct: uptime.overall,
       activeKiosks: ks.filter((k) => k.status === "online").length,
       totalKiosks: ks.length,

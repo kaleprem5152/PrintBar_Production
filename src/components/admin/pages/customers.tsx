@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { qs, useApi, useDebounced } from "@/lib/client";
 import { dateTime, inr, num, relTime } from "@/lib/format";
-import { JobBadge, ModeText, PayBadge, RefundBadge, type Row } from "../domain";
+import { JobBadge, ModeText, PayBadge, paymentBadge, RefundBadge, type Row } from "../domain";
 import { Badge, Card, DataTable, Drawer, EmptyState, ErrorState, KV, Notice, PageHeader, Pagination, SearchInput, Skeleton, StaleBanner, Tabs, UpdatedAt, usePage, type Col, type SortState } from "../ui";
 import { JobDrawer } from "./job-drawer";
 
@@ -82,13 +82,13 @@ function CustomerDetail({ refId, onClose }: { refId: string | null; onClose: () 
               <ul className={row}>{txns.map((t) => (
                 <li key={t.id} className="flex items-center justify-between gap-3 px-4 py-3 text-[13px]">
                   <span className="min-w-0"><span className="block font-mono">{t.orderId}</span><span className="text-xs text-slate-500">{dateTime(t.createdAt)}{t.method ? `, ${String(t.method).toUpperCase()}` : ""}</span></span>
-                  <span className="text-right"><span className="block font-medium tabular">{inr(t.amountPaise)}</span><PayBadge s={t.status} /></span>
+                  <span className="text-right"><span className="block font-medium tabular">{inr(t.amountPaise)}</span><PayBadge s={paymentBadge(t)} /></span>
                 </li>
               ))}</ul>
             ))}
             {tab === "refunds" && (refunds.length === 0 ? <p className="text-[13px] text-slate-500">No refunds for this customer.</p> : (
               <ul className={row}>{refunds.map((r) => (
-                <li key={r.id} className="flex items-center justify-between gap-3 px-4 py-3 text-[13px]">
+                <li key={r.key} className="flex items-center justify-between gap-3 px-4 py-3 text-[13px]">
                   <span className="min-w-0"><span className="block font-mono">{r.refundRef}</span><span className="text-xs text-slate-500">{r.reason}</span></span>
                   <span className="text-right"><span className="block font-medium tabular">{inr(r.amountPaise)}</span><RefundBadge s={r.status} /></span>
                 </li>

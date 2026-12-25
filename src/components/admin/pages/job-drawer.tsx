@@ -3,7 +3,7 @@
 import { useMemo, useState } from "react";
 import { api, useApi, useCan } from "@/lib/client";
 import { dateTime, inr, relTime } from "@/lib/format";
-import { JobBadge, ModeText, PayBadge, RefundBadge, type Row } from "../domain";
+import { JobBadge, ModeText, PayBadge, paymentBadge, RefundBadge, type Row } from "../domain";
 import { Badge, Button, Drawer, ErrorState, Field, Input, KV, Notice, Select, Skeleton, Textarea, useUi } from "../ui";
 import { isManualReviewJob, toMs } from "../logic";
 
@@ -203,7 +203,7 @@ export function JobDrawer({ id, onClose, onChanged }: { id: string | null; onClo
                 <dl className="grid grid-cols-2 gap-x-4 gap-y-3 rounded-lg border border-slate-200 p-3 md:grid-cols-3">
                   <KV label="Order reference" mono>{data.payment.orderId}</KV>
                   <KV label="Gateway transaction" mono>{data.payment.transactionId ?? "Not recorded"}</KV>
-                  <KV label="Status"><PayBadge s={data.payment.status} /></KV>
+                  <KV label="Status"><PayBadge s={paymentBadge(data.payment)} /></KV>
                   <KV label="Method">{data.payment.method ? String(data.payment.method).toUpperCase() : "Not recorded"}</KV>
                   <KV label="Amount">{inr(data.payment.amountPaise)}</KV>
                   <KV label="Gateway fee">{inr(data.payment.feePaise)}</KV>
@@ -215,7 +215,7 @@ export function JobDrawer({ id, onClose, onChanged }: { id: string | null; onClo
                 {data.refunds.length > 0 && (
                   <ul className="mt-2 space-y-2">
                     {data.refunds.map((r: Row) => (
-                      <li key={r.id} className="rounded-md border border-slate-200 p-3 text-[13px]">
+                      <li key={r.key} className="rounded-md border border-slate-200 p-3 text-[13px]">
                         <div className="flex flex-wrap items-center justify-between gap-2"><span className="font-mono text-xs">{r.refundRef}</span><RefundBadge s={r.status} /></div>
                         <p className="mt-1 text-slate-600">{inr(r.amountPaise)} ({r.type}) by {r.initiatedBy ?? "unknown"}, {relTime(r.createdAt)}</p>
                         <p className="text-xs text-slate-500">{r.reason}{r.gatewayMessage ? `. Gateway: ${r.gatewayMessage}` : ""}</p>

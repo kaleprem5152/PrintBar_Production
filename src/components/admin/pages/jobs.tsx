@@ -45,7 +45,7 @@ export default function Jobs() {
     { key: "customer", header: "Customer ref", hideBelow: "lg", render: (j) => <span className="font-mono text-xs">{String(j.customerRef).slice(0, 14)}</span> },
     { key: "pages", header: "Pages", sort: "pages", render: (j) => <span className="tabular">{j.pages}{j.copies > 1 ? ` x${j.copies}` : ""}<span className="text-slate-400"> ({j.pagesPrinted} printed)</span></span> },
     { key: "mode", header: "Mode", render: (j) => <ModeText mode={j.colorMode} /> },
-    { key: "amount", header: "Amount", sort: "amount", align: "right", render: (j) => <span className="font-medium tabular">{inr(j.amountPaise)}</span> },
+    { key: "amount", header: "Amount", sort: "amount", align: "right", render: (j) => <span className="font-medium tabular">{inr(j.amountPaise)}{j.refundedPaise > 0 && <span className="block text-xs font-normal text-slate-500">{inr(j.refundedPaise)} refunded</span>}</span> },
     { key: "payment", header: "Payment", render: (j) => <PayBadge s={j.paymentStatus} /> },
     { key: "printer", header: "Printer", hideBelow: "lg", render: (j) => <span className="text-[13px]">{j.printerId ?? "None"}</span> },
     { key: "created", header: "Created", sort: "created", render: (j) => <span title={dateTime(j.createdAt)} className="whitespace-nowrap text-xs text-slate-500">{relTime(j.createdAt)}</span> },
@@ -77,7 +77,7 @@ export default function Jobs() {
                 <SearchInput value={q} onChange={setQ} placeholder="Search job ID, customer ref or file" />
                 <div className="grid grid-cols-2 gap-2 md:flex">
                   <Select aria-label="Status" value={status} onChange={(e) => setStatus(e.target.value)}><option value="">Any status</option>{hasDeepStatus && <option value={status}>{jobStatusLabel(status)}</option>}{statusOptions.map((c) => <option key={c.value} value={c.value}>{c.label}</option>)}</Select>
-                  <Select aria-label="Payment status" value={payment} onChange={(e) => setPayment(e.target.value)}><option value="">Any payment</option><option value="pending">Pending</option><option value="success">Paid</option><option value="failed">Failed</option><option value="refunded">Refunded</option></Select>
+                  <Select aria-label="Payment status" value={payment} onChange={(e) => setPayment(e.target.value)}><option value="">Any payment</option><option value="pending">Pending</option><option value="success">Paid</option><option value="failed">Failed</option><option value="refunded">Refunded (full or part)</option></Select>
                   <Select aria-label="Colour mode" value={mode} onChange={(e) => setMode(e.target.value)}><option value="">Any mode</option><option value="bw">B&amp;W</option><option value="color">Colour</option></Select>
                   <Select aria-label="Printer" value={printer} onChange={(e) => setPrinter(e.target.value)}><option value="">Any printer</option>{pr.data?.printers?.map((p: Row) => <option key={p.id} value={p.id}>{p.id}</option>)}</Select>
                 </div>

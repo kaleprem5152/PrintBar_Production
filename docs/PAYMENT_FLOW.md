@@ -89,6 +89,16 @@ payment beyond the time specified here"; no min/max stated) and https://www.cash
 Not verified: that API version 2023-08-01 serves the same PATCH; any Cashfree-side minimum expiry (sandbox). Cashfree documents no call
 to change the expiry of an existing order, so an order whose session was opened with a later expiry (pre-hotfix) is terminated, not shortened.
 
+## Refunds in the admin console
+
+- Every admin figure and list reads both stores through `src/lib/server/refund-ledger.ts`. Never query `refunds` alone.
+- Revenue = payments with status `success` or `refunded`; refunds are subtracted separately (net revenue).
+- `src/lib/server/refund-gateway.ts` records what Cashfree reports (webhook, scheduler, admin buttons). Refunds made in the
+  Cashfree dashboard are added to `refund_transactions` with `initiated_by = cashfree_dashboard`. A refund of a second,
+  duplicate payment (`cf_payment_id` differs from the order's) is not recorded against the order.
+- The cleanup scheduler asks Cashfree about open refunds on every tick and about all orders paid in the last 14 days hourly.
+- Cashfree's API takes our `PB-YYYY-NNNNN` order id. `payments.order_id` holds the numeric `cf_order_id`, which it rejects.
+
 ## Refund ledgers (lane G1)
 
 Status vocabulary: `REFUND_REQUESTED | REFUND_PROCESSING | REFUNDED | REFUND_FAILED | REFUND_REQUIRES_REVIEW` (rows) and

@@ -769,6 +769,16 @@ export function matchRefundRow<T extends RefundRowLite>(rows: T[], refund: { cf_
   );
 }
 
+/**
+ * A refund of a DIFFERENT payment than the one that settled the order (customer charged twice, second charge returned).
+ * It must not mark the order as refunded. Unknown ids on either side are treated as "same payment".
+ */
+export function isForeignPaymentRefund(orderPaymentId: string | null | undefined, refundPaymentId: unknown): boolean {
+  const mine = orderPaymentId ?? "";
+  const theirs = refundPaymentId == null ? "" : String(refundPaymentId);
+  return !!mine && !!theirs && mine !== theirs;
+}
+
 /** Total refunded (rupees) = sum of completed rows, so duplicates and partial refunds never over/under count. */
 export function sumCompletedRefunds(rows: Array<{ status: string; completedAmount?: number | null }>): number {
   return Math.round(rows.filter((r) => REFUND_DONE.has(r.status)).reduce((a, r) => a + (r.completedAmount ?? 0), 0));

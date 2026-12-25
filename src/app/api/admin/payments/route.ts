@@ -1,8 +1,9 @@
-import { and, asc, count, desc, eq, gte, ilike, lt, or, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, gte, ilike, inArray, lt, or, sql } from "drizzle-orm";
 import { db } from "@/db";
-import { payments, printJobs, refunds } from "@/db/schema";
+import { payments, printJobs } from "@/db/schema";
 import { dateRange, pageParams, route } from "@/lib/api";
 import { cashfreeStatus } from "@/lib/cashfree";
+import { refundTotals } from "@/lib/server/refund-ledger";
 
 export const dynamic = "force-dynamic";
 
@@ -18,6 +19,7 @@ export const GET = route("payments.view", async ({ req }) => {
   }
   const status = sp.get("status");
   if (status === "refunded") conds.push(sql`${payments.refundedPaise} > 0`);
+  else if (status === "success") conds.push(inArray(payments.status, ["success", "refunded"])); // paid, refunded later or not
   else if (status) conds.push(eq(payments.status, status));
   const method = sp.get("method");
   if (method) conds.push(eq(payments.method, method));
@@ -36,24 +38,16 @@ export const GET = route("payments.view", async ({ req }) => {
   const [{ total }] = await db.select({ total: count() }).from(payments).innerJoin(printJobs, eq(printJobs.id, payments.jobId)).where(where);
   const [sum] = await db
     .select({
-      okCount: sql<number>`count(*) filter (where ${payments.status}='success')`,
-      okPaise: sql<number>`coalesce(sum(${payments.amountPaise}) filter (where ${payments.status}='success'),0)`,
+      okCount: sql<number>`count(*) filter (where ${payments.status} in ('success','refunded'))`,
+      okPaise: sql<number>`coalesce(sum(${payments.amountPaise}) filter (where ${payments.status} in ('success','refunded')),0)`,
       pendingCount: sql<number>`count(*) filter (where ${payments.status}='pending')`,
       pendingPaise: sql<number>`coalesce(sum(${payments.amountPaise}) filter (where ${payments.status}='pending'),0)`,
       failedCount: sql<number>`count(*) filter (where ${payments.status}='failed')`,
       failedPaise: sql<number>`coalesce(sum(${payments.amountPaise}) filter (where ${payments.status}='failed'),0)`,
-      feesPaise: sql<number>`coalesce(sum(${payments.feePaise}) filter (where ${payments.status}='success'),0)`,
+      feesPaise: sql<number>`coalesce(sum(${payments.feePaise}) filter (where ${payments.status} in ('success','refunded')),0)`,
     })
     .from(payments)
     .where(and(gte(payments.createdAt, from), lt(payments.createdAt, to)));
-  const [rf] = await db
-    .select({
-      activeCount: sql<number>`count(*) filter (where ${refunds.status} in ('requested','processing'))`,
-      activePaise: sql<number>`coalesce(sum(${refunds.amountPaise}) filter (where ${refunds.status} in ('requested','processing')),0)`,
-      doneCount: sql<number>`count(*) filter (where ${refunds.status}='success')`,
-      donePaise: sql<number>`coalesce(sum(${refunds.amountPaise}) filter (where ${refunds.status}='success'),0)`,
-    })
-    .from(refunds);
   const n = (v: unknown) => Number(v ?? 0);
   return {
     rows: rows.map((r) => ({ ...r.p, customerRef: r.customerRef, jobStatus: r.jobStatus, fileName: r.fileName })),
@@ -61,7 +55,7 @@ export const GET = route("payments.view", async ({ req }) => {
     page,
     size,
     summary: Object.fromEntries(Object.entries(sum).map(([k, v]) => [k, n(v)])),
-    refundSummary: Object.fromEntries(Object.entries(rf).map(([k, v]) => [k, n(v)])),
+    refundSummary: await refundTotals(),
     gateway: cashfreeStatus(),
   };
 });

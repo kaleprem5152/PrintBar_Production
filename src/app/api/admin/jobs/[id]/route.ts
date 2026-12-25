@@ -1,10 +1,11 @@
 import { asc, desc, eq } from "drizzle-orm";
 import { db } from "@/db";
-import { jobLogs, payments, printAttempts, printJobs, refunds } from "@/db/schema";
+import { jobLogs, payments, printAttempts, printJobs } from "@/db/schema";
 import { ApiError, audit, int, oneOf, route, str } from "@/lib/api";
 import { cashfreeStatus } from "@/lib/cashfree";
 import { cancelEligibility, cancelJob, reconcileJob, resolveManualReview, retryEligibility, retryJob } from "@/lib/jobs";
 import { computeEligibility, initiateRefund } from "@/lib/refunds";
+import { listRefunds } from "@/lib/server/refund-ledger";
 import { getGroup } from "@/lib/settings";
 
 export const dynamic = "force-dynamic";
@@ -23,7 +24,7 @@ export const GET = route<{ id: string }>("jobs.view", async ({ params, user }) =
   if (!job) throw new ApiError(404, "Job not found");
   const pays = await db.select().from(payments).where(eq(payments.jobId, job.id)).orderBy(desc(payments.id));
   const payment = pays[0];
-  const rs = payment ? await db.select().from(refunds).where(eq(refunds.paymentId, payment.id)).orderBy(desc(refunds.id)) : [];
+  const rs = await listRefunds({ jobId: job.id });
   const attempts = await db.select().from(printAttempts).where(eq(printAttempts.jobId, job.id)).orderBy(asc(printAttempts.attemptNo));
   const logs = await db.select().from(jobLogs).where(eq(jobLogs.jobId, job.id)).orderBy(asc(jobLogs.createdAt)).limit(200);
   const proc = await getGroup("processing");

@@ -1,6 +1,7 @@
 import { and, gte, lt, desc } from "drizzle-orm";
 import { db } from "@/db";
-import { payments, printJobs, refunds } from "@/db/schema";
+import { payments, printJobs } from "@/db/schema";
+import { listRefunds } from "@/lib/server/refund-ledger";
 import { audit, dateRange, oneOf, route } from "@/lib/api";
 
 export const dynamic = "force-dynamic";
@@ -30,7 +31,7 @@ export const GET = route("reports.export", async ({ req, user, ip }) => {
       r.map((p) => [p.orderId, p.transactionId, p.jobId, (p.amountPaise / 100).toFixed(2), (p.feePaise / 100).toFixed(2), (p.refundedPaise / 100).toFixed(2), p.method, p.status, p.createdAt]),
     );
   } else {
-    const r = await db.select().from(refunds).where(and(gte(refunds.createdAt, from), lt(refunds.createdAt, to))).orderBy(desc(refunds.createdAt)).limit(20000);
+    const r = await listRefunds({ from, to }, { limit: 20000 });
     body = csv(
       ["refund_ref", "job_id", "amount_inr", "type", "status", "gateway_refund_id", "reason", "initiated_by", "created_at", "completed_at"],
       r.map((x) => [x.refundRef, x.jobId, (x.amountPaise / 100).toFixed(2), x.type, x.status, x.gatewayRefundId, x.reason, x.initiatedBy, x.createdAt, x.completedAt]),

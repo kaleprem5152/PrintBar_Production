@@ -66,12 +66,33 @@ export async function readLastCleanupRun(): Promise<LastRun | null> {
   }
 }
 
+const WIDE_REFUND_CHECK_MS = 60 * 60_000;
+let lastWideRefundCheck = 0;
+
+/**
+ * Refund status from Cashfree. Open refunds are asked about on every tick; once an hour also every order paid in the
+ * last 14 days, which finds refunds made in the Cashfree dashboard. Read-only at the gateway; failures only log.
+ */
+async function checkRefunds(): Promise<void> {
+  try {
+    const wide = Date.now() - lastWideRefundCheck >= WIDE_REFUND_CHECK_MS;
+    if (wide) lastWideRefundCheck = Date.now();
+    const { syncRefunds } = await import("./refund-gateway");
+    const r = await syncRefunds({ scope: wide ? "all" : "open", days: 14 });
+    if (r.updated || r.failed) console.log(JSON.stringify({ svc: "refund-sync", evt: "done", ...r }));
+  } catch (err) {
+    console.error(JSON.stringify({ svc: "refund-sync", evt: "error", error: (err as Error).message.slice(0, 200) }));
+  }
+}
+
 async function tick(state: NonNullable<G["__printbarCleanupScheduler"]>, cfg: SchedulerConfig) {
   if (state.stopped || state.running) return;
   state.running = true;
+  let leased = false;
   const startedAt = new Date().toISOString();
   try {
     if (!(await claimLease(cfg.intervalMs))) return; // another replica (or the cron path) ran recently
+    leased = true;
     const { createDefaultDeps, runCleanup } = await import("./cleanup");
     const deps = await createDefaultDeps();
     // Orphan deletion stays governed by CLEANUP_ORPHAN_DELETE, exactly like the cron endpoint.
@@ -84,6 +105,7 @@ async function tick(state: NonNullable<G["__printbarCleanupScheduler"]>, cfg: Sc
     console.error(JSON.stringify({ svc: "cleanup", evt: "scheduler.error", ...(cause ? { cause } : {}), error: msg }));
     await recordResult({ startedAt, finishedAt: new Date().toISOString(), ok: false, error: msg }).catch(() => {});
   } finally {
+    if (leased) await checkRefunds();
     state.running = false;
   }
 }

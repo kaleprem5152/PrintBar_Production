@@ -1,18 +1,21 @@
 import { and, desc, eq, inArray, isNull, max } from "drizzle-orm";
 import { db } from "@/db";
 import { deviceCommands, devicePrintJobs, jobLogs, kiosks, orders, payments, printAttempts, printJobs, printers, refundTransactions, refunds } from "@/db/schema";
+import { CashfreeApiError } from "./server/cashfree";
 import { ADMIN_CANCELLABLE_STATUSES } from "./server/order-state";
 import { syncOrderToPrintJob, transitionOrder } from "./server/orders";
 import { ApiError } from "./api";
 import { cashfreeStatus, cfGetOrderPayments, GatewayError } from "./cashfree";
+import { gatewayOrderId } from "./refunds";
+import { listRefunds } from "./server/refund-ledger";
+import { syncOrderRefunds } from "./server/refund-gateway";
 import { getGroup } from "./settings";
 
 type Job = typeof printJobs.$inferSelect;
 type Payment = typeof payments.$inferSelect;
-type Refund = typeof refunds.$inferSelect;
 type Attempt = typeof printAttempts.$inferSelect;
 
-export function retryEligibility(job: Job, payment: Payment | undefined, rs: Refund[], attempts: Attempt[], maxRetries: number) {
+export function retryEligibility(job: Job, payment: Payment | undefined, rs: { status: string }[], attempts: Attempt[], maxRetries: number) {
   const no = (reason: string) => ({ ok: false, reason });
   if (!["failed", "partially_completed"].includes(job.status)) return no("Only failed or partially completed jobs can be retried");
   if (!payment || payment.status !== "success") return no("Payment is not confirmed — an unpaid job is never printed");
@@ -180,7 +183,7 @@ export async function resolveManualReview(jobId: string, user: { name: string },
 /** Reconcile print ↔ payment state. Optionally pulls truth from Cashfree. Safe fixes only; never creates charges or prints. */
 export async function reconcileJob(jobId: string, user: { name: string }) {
   const findings: { level: "ok" | "info" | "warn" | "fixed"; text: string }[] = [];
-  const [job] = await db.select().from(printJobs).where(eq(printJobs.id, jobId));
+  let [job] = await db.select().from(printJobs).where(eq(printJobs.id, jobId));
   if (!job) throw new ApiError(404, "Job not found");
   let [payment] = await db.select().from(payments).where(eq(payments.jobId, jobId)).orderBy(desc(payments.id)).limit(1);
   if (!payment) {
@@ -190,26 +193,36 @@ export async function reconcileJob(jobId: string, user: { name: string }) {
 
   if (cashfreeStatus().configured) {
     try {
-      const list = await cfGetOrderPayments(payment.orderId);
+      const gatewayId = await gatewayOrderId(payment);
+      const list = await cfGetOrderPayments(gatewayId);
+      const wasPaid = payment.status === "success" || payment.status === "refunded";
       const ok = list.find((p) => p.payment_status === "SUCCESS");
       const gw = ok ? "success" : list.some((p) => p.payment_status === "PENDING") ? "pending" : list.length ? "failed" : "pending";
-      if (gw !== payment.status && payment.status !== "success") {
+      if (gw !== payment.status && !wasPaid) {
         await db.update(payments).set({ status: gw, transactionId: ok ? String(ok.cf_payment_id) : payment.transactionId, paidAt: ok ? new Date() : payment.paidAt }).where(eq(payments.id, payment.id));
         findings.push({ level: "fixed", text: `Payment status updated from gateway: ${payment.status} → ${gw}` });
         payment = { ...payment, status: gw };
-      } else if (payment.status === "success" && gw !== "success") {
-        findings.push({ level: "warn", text: `Gateway reports "${gw}" but local record says success — investigate in the Cashfree dashboard (not auto-changed)` });
+      } else if (wasPaid && gw !== "success") {
+        findings.push({ level: "warn", text: `Gateway reports "${gw}" but local record says paid — investigate in the Cashfree dashboard (not auto-changed)` });
       } else findings.push({ level: "ok", text: "Payment status matches Cashfree" });
+      if (gatewayId === jobId) {
+        const changed = await syncOrderRefunds(jobId, "reconcile");
+        if (changed) {
+          findings.push({ level: "fixed", text: `${changed} refund${changed > 1 ? "s" : ""} updated from Cashfree` });
+          [job] = await db.select().from(printJobs).where(eq(printJobs.id, jobId));
+          [payment] = await db.select().from(payments).where(eq(payments.id, payment.id));
+        }
+      }
       await db.update(payments).set({ reconciledAt: new Date() }).where(eq(payments.id, payment.id));
     } catch (e) {
-      findings.push({ level: "warn", text: `Gateway check failed: ${e instanceof GatewayError ? e.message : "unknown error"}` });
+      findings.push({ level: "warn", text: `Gateway check failed: ${e instanceof GatewayError || e instanceof CashfreeApiError ? e.message : "unknown error"}` });
     }
   } else {
     findings.push({ level: "info", text: "Cashfree not configured — reconciled against internal records only" });
   }
 
   const total = job.pages * job.copies;
-  const rs = await db.select().from(refunds).where(eq(refunds.paymentId, payment.id));
+  const rs = await listRefunds({ jobId });
   const set = async (status: string, why: string, extra: Partial<Job> = {}) => {
     await db.update(printJobs).set({ status, updatedAt: new Date(), ...extra }).where(eq(printJobs.id, jobId));
     findings.push({ level: "fixed", text: `Job status ${job.status} → ${status}: ${why}` });
@@ -223,9 +236,9 @@ export async function reconcileJob(jobId: string, user: { name: string }) {
     await set("partially_completed", `only ${job.pagesPrinted}/${total} pages printed`);
   } else if (job.status === "failed" && payment.status === "success" && !rs.some((r) => r.status !== "failed")) {
     findings.push({ level: "warn", text: "Paid job failed and no refund exists — retry the job or issue a refund" });
-  } else if (job.status === "refund_pending" && rs.some((r) => r.status === "success")) {
+  } else if (job.status === "refund_pending" && payment.refundedPaise >= payment.amountPaise && rs.some((r) => r.status === "success")) {
     await set("refunded", "refund confirmed by gateway", { paymentStatus: "refunded" });
-  } else if (job.status === "completed" && rs.some((r) => r.status !== "failed")) {
+  } else if (job.status === "completed" && payment.status !== "refunded" && rs.some((r) => r.status !== "failed")) {
     findings.push({ level: "warn", text: "Job completed AND a refund exists — manual review required" });
   } else {
     findings.push({ level: "ok", text: "Print state and payment state are consistent" });
