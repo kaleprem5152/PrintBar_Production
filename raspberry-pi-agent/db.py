@@ -669,7 +669,9 @@ def get_oldest_unsynced_outbox_order() -> Optional[str]:
 
 def outbox_payload_is_progress(payload_json: Any) -> bool:
     """
-    True for a pure progress event (PATCH on /api/device/jobs/<id> WITHOUT `?action=`).
+    True for a pure progress event (PATCH on /api/device/jobs/<id> WITHOUT `?action=`) and for the
+    "processing" report: the bind that follows moves the order on by itself, so a lost "processing"
+    must not hold back the news that printing has started.
     Progress is droppable telemetry: the cloud only needs the latest one, and a terminal event
     (complete/fail) carries the final page count itself. Anything we cannot parse is NOT progress
     (so it keeps blocking, the conservative choice).
@@ -678,9 +680,10 @@ def outbox_payload_is_progress(payload_json: Any) -> bool:
         p = json.loads(payload_json) if isinstance(payload_json, (str, bytes)) else dict(payload_json or {})
     except Exception:
         return False
-    if str(p.get("_method", "POST")).upper() != "PATCH":
-        return False
-    return "?action=" not in str(p.get("_url", ""))
+    url = str(p.get("_url", ""))
+    if url.endswith("?action=processing"):
+        return True
+    return str(p.get("_method", "POST")).upper() == "PATCH" and "?action=" not in url
 
 
 def supersede_older_progress(job_id: Optional[str], row_id: int) -> int:

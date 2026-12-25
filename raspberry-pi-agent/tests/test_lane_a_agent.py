@@ -300,6 +300,26 @@ class OutboxOrderingTests(th.AgentTestCase):
         with patch("agent.cloud_http.post", side_effect=ack_post):
             self.assertTrue(a._report_processing("ORD-W"))     # non-terminal event also passes an old progress
 
+    def test_lost_processing_report_does_not_hold_back_the_bind(self):
+        a = self.make_agent()
+        with patch("agent.cloud_http.post", side_effect=ConnectionError("down")):
+            self.assertFalse(a._report_processing("ORD-P"))
+        self._backoff_all()
+        with patch("agent.cloud_http.post", side_effect=ack_post) as post:
+            self.assertTrue(a._bind_attempt("ORD-P", "ATT-1", "kyocera_pa3500x", "Q-1"))
+        post.assert_called_once()                              # at once, and "processing" is never sent late
+        self.assertTrue(all(r["synced"] == 1 for r in self._all_rows()))
+
+    def test_binding_again_resends_the_same_event(self):
+        a = self.make_agent()
+        with patch("agent.cloud_http.post", side_effect=ConnectionError("down")):
+            self.assertFalse(a._bind_attempt("ORD-Q", "ATT-1", "kyocera_pa3500x", "Q-1"))
+        with patch("agent.cloud_http.post", side_effect=ack_post) as post:
+            self.assertTrue(a._bind_attempt("ORD-Q", "ATT-1", "kyocera_pa3500x", "Q-1"))
+            self.assertTrue(a._bind_attempt("ORD-Q", "ATT-1", "kyocera_pa3500x", "Q-1"))
+        post.assert_called_once()
+        self.assertEqual(len(self._all_rows()), 1)
+
     def test_progress_parsing_is_conservative(self):
         self.assertFalse(db.outbox_payload_is_progress("not json"))
         self.assertFalse(db.outbox_payload_is_progress(json.dumps({"_method": "PATCH", "_url": "x/jobs/A?action=bind"})))

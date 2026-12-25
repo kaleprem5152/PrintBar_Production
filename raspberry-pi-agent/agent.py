@@ -202,6 +202,7 @@ class PrintBarAgent:
     PREFLIGHT_RETRY_DELAY = 10
     ATTEMPT_CREATE_RETRIES = 3
     ATTEMPT_CREATE_DELAY = 1.5
+    BIND_RETRIES = 3          # quick re-sends while printing when the cloud missed "printing has started"
 
     def __init__(self):
         report = validate_config()
@@ -1092,8 +1093,8 @@ class PrintBarAgent:
                 # Progress is droppable: a newer progress or a terminal event (complete/fail) supersedes
                 # older unsent progress of the order, so a progress stuck in backoff can never delay it.
                 is_progress = method == "PATCH" and "?action=" not in url
-                is_terminal = "?action=complete" in url or "?action=fail" in url
-                if is_progress or is_terminal:
+                supersedes = any(a in url for a in ("?action=bind", "?action=complete", "?action=fail"))
+                if is_progress or supersedes:
                     dropped = supersede_older_progress(req_payload.get("orderId"), row_id)
                     if dropped:
                         logger.info("Outbox: %d older progress event(s) of order %s superseded by #%s.",
@@ -1837,7 +1838,8 @@ class PrintBarAgent:
 
                 # Persist (attemptId, cupsJobId) binding on backend BEFORE progress or completion.
                 # It also moves the order to "printing", so no separate progress report is needed.
-                self._bind_attempt(order_id, attempt_uid, canonical_printer, cups_job_id)
+                bound = self._bind_attempt(order_id, attempt_uid, canonical_printer, cups_job_id)
+                bind_retries = 0 if bound else self.BIND_RETRIES
 
                 # 5. Monitor CUPS with strict timeout. Progress is only what CUPS/the printer REPORT.
                 doc_impr_completed = 0
@@ -1896,6 +1898,12 @@ class PrintBarAgent:
                                 measured={"impressions": impr, "sheets": phys, "expectedImpressions": expected_impressions,
                                           "source": prog.get("source")},
                             )
+
+                    # The screens stay at 0 % until the cloud has the bind: do not leave it to the outbox's slow retries.
+                    if bind_retries > 0 and state != "completed":
+                        bind_retries -= 1
+                        bound = self._bind_attempt(order_id, attempt_uid, canonical_printer, cups_job_id)
+                        bind_retries = 0 if bound else bind_retries
 
                     if state == "completed":
                         terminal_completed = True
@@ -1982,6 +1990,9 @@ class PrintBarAgent:
                         sheets_printed=phys,
                         ended=True,
                     )
+                if not bound:
+                    # The cloud refuses a completion before its bind.
+                    self._bind_attempt(order_id, attempt_uid, canonical_printer, cups_job_id)
                 ack = self._report_complete(
                     order_id,
                     expected_doc_pages,
@@ -2152,6 +2163,8 @@ class PrintBarAgent:
             "attemptId": attempt_id,
             "printer": self._canonical_printer(printer),
             "cupsJobId": cups_job_id,
+            # One bind per attempt: calling this again re-sends the same event.
+            "eventId": f"bind_{attempt_id}",
         }
         return self._cloud_request(f"/api/device/jobs/{order_id}?action=bind", payload, method="POST")
 

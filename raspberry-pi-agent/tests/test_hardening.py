@@ -80,7 +80,7 @@ class AgentTestCase(unittest.TestCase):
 
     def run_pipeline(self, a, order="ORD-1", docs=None, settings=None, claim_attempts=None,
                      ready=lambda key: (True, "ready"), print_result=(True, "PRINTBAR_KYOCERA-1", None),
-                     progress=None, dl=None, create_attempt=None, queue=K_Q, pages=4):
+                     progress=None, dl=None, create_attempt=None, queue=K_Q, pages=4, bind=None):
         docs = docs or [{"id": "D1", "pages": 4}]
         settings = settings or {"colorMode": "bw", "copies": 1, "pagesPerSheet": 1}
         db.record_job_claimed(order, "JR-1", queue, pages, settings.get("colorMode", "bw"), 1, settings)
@@ -104,7 +104,7 @@ class AgentTestCase(unittest.TestCase):
              patch.object(a.cups, "get_job_progress", side_effect=list(progress) + [progress[-1]] * 20), \
              patch.object(a.cups, "cancel_job", side_effect=_cancel) as cj, \
              patch.object(a, "_report_processing", return_value=True), \
-             patch.object(a, "_bind_attempt", side_effect=lambda *x: rec["bind"].append(x) or True), \
+             patch.object(a, "_bind_attempt", side_effect=lambda *x: rec["bind"].append(x) or (bind.pop(0) if bind else True)), \
              patch.object(a, "_report_progress", side_effect=lambda *x, **k: rec["progress"].append((x, k)) or True), \
              patch.object(a, "_report_complete", side_effect=lambda *x, **k: rec["complete"].append((x, k)) or True), \
              patch.object(a, "_report_failure", side_effect=_fail), \
@@ -209,6 +209,18 @@ class PrePrintFailureTests(AgentTestCase):
 # Honest progress, N-up, routing, stopped jobs
 # ---------------------------------------------------------------------------
 class PipelineBehaviourTests(AgentTestCase):
+    def test_a_lost_bind_is_sent_again_while_printing(self):
+        waiting = {"state": "processing", "impressions_completed": None, "sheets_completed": None}
+        rec = self.run_pipeline(self.make_agent(), order="ORD-BIND", bind=[False, False, True],
+                                progress=[waiting, waiting, waiting, {"state": "completed", "impressions_completed": 4}])
+        self.assertEqual(len(rec["bind"]), 3)
+        self.assertEqual(len(rec["complete"]), 1)
+
+    def test_a_bind_still_missing_at_the_end_goes_before_the_completion(self):
+        rec = self.run_pipeline(self.make_agent(), order="ORD-BIND2", bind=[False, True])
+        self.assertEqual(len(rec["bind"]), 2)
+        self.assertEqual(len(rec["complete"]), 1)
+
     def test_no_impressions_reported_means_no_invented_progress(self):
         a = self.make_agent()
         rec = self.run_pipeline(a, order="ORD-NOP", progress=[
