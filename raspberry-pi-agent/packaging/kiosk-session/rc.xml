@@ -1,0 +1,18 @@
+<?xml version="1.0"?>
+<!-- PrintBar kiosk session (labwc). Nothing here but the browser: no desktop, panel, menus or shortcuts.
+     labwc loads its default shortcuts and mouse menus only when a section is EMPTY, so each section below
+     holds one harmless entry on purpose. Installed by kiosk-screen.sh; do not edit on the Pi. -->
+<labwc_config>
+  <core><gap>0</gap></core>
+  <focus><followMouse>no</followMouse></focus>
+  <keyboard>
+    <keybind key="A-F4"><action name="None"/></keybind>
+  </keyboard>
+  <mouse>
+    <context name="Client">
+      <mousebind button="Left" action="Press"><action name="Focus"/><action name="Raise"/></mousebind>
+    </context>
+  </mouse>
+  <!-- A touch stays a touch: the Pi desktop can turn it into mouse movement, which brings the arrow back. -->
+  @TOUCH@
+</labwc_config>

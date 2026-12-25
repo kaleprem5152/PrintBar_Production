@@ -314,8 +314,8 @@ for pair in "packaging/50-printbar-cups.rules:/etc/polkit-1/rules.d/50-printbar-
     src="${NEW_DIR}/${pair%%:*}"; dst="${pair#*:}"
     if [[ -f "${src}" && -d "$(dirname "${dst}")" ]]; then install -m 0644 -o root -g root "${src}" "${dst}" || warn "could not refresh ${dst}"; fi
 done
-[[ -f /etc/chromium/policies/managed/printbar.json && -f "${NEW_DIR}/packaging/chromium-policy-printbar.json" ]] \
-    && install -m 0644 -o root -g root "${NEW_DIR}/packaging/chromium-policy-printbar.json" /etc/chromium/policies/managed/printbar.json || true
+# The Chromium policy was rendered by install.sh --units-only above. Never copy the template over it: its
+# placeholders are not web addresses, so the browser would block PrintBar itself.
 
 # --- 7. start + health check ---------------------------------------------------------------------------------
 rm -f "${PB_DRAIN_FILE}"; DRAIN_SET=0

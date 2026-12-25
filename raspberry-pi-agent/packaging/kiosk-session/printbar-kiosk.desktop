@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=PrintBar kiosk
+Comment=Only the PrintBar screen, without the Raspberry Pi desktop
+Exec=/usr/share/printbar/kiosk/session/start-session.sh
+Type=Application
+DesktopNames=labwc;wlroots

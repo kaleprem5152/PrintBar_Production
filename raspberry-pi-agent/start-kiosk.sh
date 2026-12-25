@@ -88,6 +88,11 @@ if [[ -z "${XAUTHORITY:-}" && -f "${HOME}/.Xauthority" ]]; then export XAUTHORIT
 CHROMIUM_BIN="$(command -v chromium-browser || command -v chromium || command -v google-chrome || true)"
 [[ -n "${CHROMIUM_BIN}" ]] || { echo "[FAIL] Chromium not installed" >&2; exit 1; }
 
+# Wayland: the kiosk's transparent pointer theme (kiosk-screen.sh). The compositor has it too; this covers the
+# pointer that the browser draws itself.
+if [[ -n "${WAYLAND_DISPLAY:-}" && -d "${PB_BLANK_CURSORS:-/usr/share/icons/printbar-blank}" ]]; then
+    export XCURSOR_THEME=printbar-blank XCURSOR_SIZE=24
+fi
 # Hide the mouse pointer when idle (X11 only; harmless if unclutter is missing). The panel is non-touch.
 if [[ -n "${DISPLAY:-}" ]] && command -v unclutter >/dev/null 2>&1; then
     (unclutter -idle 0.5 -root >/dev/null 2>&1 &) || true

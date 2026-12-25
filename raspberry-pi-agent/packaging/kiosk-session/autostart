@@ -1,0 +1,10 @@
+# Runs once when the kiosk session starts. The browser itself is started by printbar-kiosk.service.
+splash=/usr/share/printbar/kiosk/splash.png
+# Shown until the browser is up, and behind it whenever it restarts.
+if command -v swaybg >/dev/null 2>&1 && [ -r "$splash" ]; then
+    swaybg -m fill -i "$splash" >/dev/null 2>&1 &
+fi
+# Keeps the resolution and rotation chosen in the Pi's Screen Configuration.
+if command -v kanshi >/dev/null 2>&1; then
+    kanshi >/dev/null 2>&1 &
+fi

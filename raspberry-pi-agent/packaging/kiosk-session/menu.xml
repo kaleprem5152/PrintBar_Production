@@ -1,0 +1,5 @@
+<?xml version="1.0"?>
+<openbox_menu>
+  <menu id="root-menu" label=""></menu>
+  <menu id="client-menu" label=""></menu>
+</openbox_menu>

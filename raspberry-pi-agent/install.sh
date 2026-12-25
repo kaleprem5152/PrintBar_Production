@@ -189,6 +189,7 @@ if [[ ${UNITS_ONLY} -eq 1 ]]; then
     require_root "$@"
     [[ -e "${PB_SYSTEMD_DIR}/printbar-kiosk.service" ]] || SKIP_KIOSK=1
     install_units
+    if [[ ${SKIP_KIOSK} -eq 0 ]]; then bash "${SELF_DIR}/kiosk-screen.sh" install || warn "kiosk screen not updated (see above)"; fi
     exit 0
 fi
 
@@ -249,6 +250,8 @@ for p in python3-lgpio gpiod; do
 done
 if [[ ${SKIP_KIOSK} -eq 0 ]]; then
     PKGS+=(unclutter)
+    # The picture behind the kiosk browser (kiosk-screen.sh).
+    if apt-cache show swaybg >/dev/null 2>&1; then PKGS+=(swaybg); else warn "apt package swaybg not available: the kiosk screen is black while the browser starts"; fi
     if apt-cache show chromium >/dev/null 2>&1; then PKGS+=(chromium); else PKGS+=(chromium-browser); fi
 fi
 apt-get install -y --no-install-recommends "${PKGS[@]}"
@@ -479,6 +482,8 @@ if [[ ${SKIP_KIOSK} -eq 0 ]]; then
         warn "raspi-config not found: enable desktop autologin for '${KIOSK_USER_RESOLVED}' manually, or the kiosk will not appear after a reboot."
     fi
     systemctl set-default graphical.target >/dev/null 2>&1 || true
+    # After raspi-config: it turns the text-console autologin on, and this turns it off again.
+    bash "${PB_CURRENT}/kiosk-screen.sh" install || warn "kiosk screen not installed (see above): the Pi desktop stays visible while the kiosk starts"
     systemctl enable printbar-kiosk.service >/dev/null
     systemctl restart printbar-kiosk.service || warn "kiosk unit did not start now (no desktop session yet?). It will start after a reboot: sudo reboot"
     pass "kiosk unit installed for user ${KIOSK_USER_RESOLVED}"
