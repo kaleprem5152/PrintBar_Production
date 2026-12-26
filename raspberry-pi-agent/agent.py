@@ -216,8 +216,10 @@ class PrintBarAgent:
             kyocera_queue=KYOCERA_QUEUE,
             canon_queue=CANON_QUEUE,
         )
-        # Canon only: the Kyocera's secure connection has its own setup (configure-printers.sh).
-        self.canon_finder = PrinterFinder("canon", r"GX6\d{3}", PRINTER_IDENTITY_FILE)
+        self.finders = [
+            PrinterFinder("kyocera", r"PA3500", PRINTER_IDENTITY_FILE),
+            PrinterFinder("canon", r"GX6\d{3}", PRINTER_IDENTITY_FILE),
+        ]
 
         self.last_heartbeat_time = 0.0
         self.last_command_poll_time = 0.0
@@ -942,7 +944,8 @@ class PrintBarAgent:
                 data = self.monitor.get_all_printer_status()
                 with self._status_lock:
                     self._status_snapshot = data
-                if self.canon_finder.observe(data["canon"], self._fan_job_active()):
+                busy = self._fan_job_active()
+                if any([f.observe(data[f.printer_id], busy) for f in self.finders]):   # list: ask every finder
                     continue   # moved to its new address: look again at once
             except Exception as exc:
                 logger.warning("Printer status probe failed: %s", exc)

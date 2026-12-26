@@ -63,13 +63,13 @@ def pi(tmp_path):
         p.write_text(f"#!{BASH}\n{body}\n")
         p.chmod(0o755)
 
-    def run(mode, *args, **env):
+    def run(mode, *args, kyocera=("--kyocera-ip", "10.0.0.5"), **env):
         e = {**os.environ, "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}", "T": str(tmp_path), "MODE": mode, "CLOSED": "",
              "HOME": str(tmp_path), "PB_CUPS_DIR": str(tmp_path / "cups"), "PB_ENV_FILE": str(tmp_path / "none.env"),
              "PB_PROBE_TIMEOUT": "1", "PB_LPADMIN_TIMEOUT": "2", **env}
         e.pop("KYOCERA_IP", None)
         e.pop("CANON_IP", None)
-        r = subprocess.run([BASH, str(tmp_path / "configure-printers.sh"), "--kyocera-ip", "10.0.0.5", *args],
+        r = subprocess.run([BASH, str(tmp_path / "configure-printers.sh"), *kyocera, *args],
                            capture_output=True, text=True, env=e, timeout=60)
         assert r.returncode == 0, r.stderr
         return r.stdout + r.stderr
@@ -169,3 +169,12 @@ def test_repair_searches_for_a_canon_that_answers_nowhere(pi, tmp_path):
     uri, env = canon_setup(pi, tmp_path, "10.0.0.8", "10.0.0.7", CLOSED="10.0.0.8 10.0.0.7",
                            FOUND="Canon GX6100 series|127.0.0.1|631")
     assert uri == "ipp://127.0.0.1:631/ipp/print" and "CANON_IP=127.0.0.1" in env
+
+
+def test_repair_keeps_the_secure_address_the_kyocera_moved_to(pi, tmp_path):
+    (tmp_path / "queue.PRINTBAR_KYOCERA").write_text("ipps://10.0.0.8:443/ipp/print\n")
+    (tmp_path / "cups" / "ppd" / "PRINTBAR_KYOCERA.ppd").write_text("*InputSlot Tray1/Tray 1: \"\"\n")
+    (tmp_path / "pb.env").write_text("KYOCERA_IP=10.0.0.7\n")
+    pi("tls12", kyocera=(), PB_ENV_FILE=str(tmp_path / "pb.env"))
+    assert pi.read("queue.PRINTBAR_KYOCERA").strip() == "ipps://10.0.0.8:443/ipp/print"
+    assert "KYOCERA_IP=10.0.0.8" in pi.read("pb.env") and setups(pi) == []

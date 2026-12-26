@@ -196,9 +196,10 @@ Build a release (maintainers): `release/build-release.sh` creates `printbar-pi-<
 - Failures before any print command was accepted use the pre-print refund contract below.
 - Printer status uses lpstat, IPP (ipptool or raw), TCP 631/9100 and lsusb. A queue that exists is not
   "ready". Measured paper and estimated paper are reported separately.
-- When the Canon gets a new IP address, the agent finds it again within about a minute and updates its queue
-  (`printer_finder.py`). It recognises the machine by its UUID or serial number, never moves a queue that has a
-  job, and leaves the Kyocera alone. Log: `printbar logs agent | grep canon`. A DHCP reservation in the router
+- When a printer gets a new IP address, the agent finds it again within about a minute and updates its queue
+  (`printer_finder.py`): first by mDNS, then by trying every address of the kiosk's own /24 network. It
+  recognises the machine by its UUID or serial number and never moves a queue that has a job. Log:
+  `printbar logs agent | grep moved`. A DHCP reservation in the router
   is still recommended.
 
 ### Pre-print failure event (auto-refund contract)
