@@ -405,7 +405,7 @@ export function SummaryScreen({ order, printer, online, actions, onAction }: Com
           <p className="flex w-fit items-center gap-2.5 text-[24px] font-semibold text-[#0b6b45]">
             <Icon name="check" size={24} strokeWidth={3} /> PIN verified
           </p>
-          <h1 className="mt-4 text-[60px] font-semibold leading-none tracking-tight">We found your print job</h1>
+          <h1 className="mt-4 text-[60px] font-semibold leading-none tracking-tight">Review your order</h1>
           <div className={`mt-8 ${CARD}`}>
             <div className="border-b border-[#e4e7eb] px-9 py-6">
               <p className="text-[22px] font-semibold" style={{ color: MUTED }}>
