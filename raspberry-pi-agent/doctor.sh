@@ -146,6 +146,15 @@ else
     info "no control board set up (sudo printbar board setup)"
 fi
 
+section "Flap on the Pi (no control board)"
+if [[ "$(env_get "${PB_ENV_FILE}" FLAP_ENABLED)" == true ]]; then
+    PWM0="$(compgen -G "/sys/class/pwm/pwmchip*/pwm0/enable" | head -n1)"
+    [[ -n "${PWM0}" ]] && ok "servo output exists" || bad "servo output missing: sudo printbar restart agent, then: printbar logs agent"
+    info "last report: $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("flap"))' "${PB_STATE_FILE}" 2>/dev/null || echo none)"
+else
+    info "not in use (sudo printbar flap on)"
+fi
+
 section "Summary"
 echo "PASS: ${PASS_N}  WARN: ${WARN_N}  FAIL: ${FAIL_N}"
 [[ ${FAIL_N} -eq 0 ]]

@@ -2,6 +2,7 @@
 How fast a print starts once the PIN is accepted: the open "any job for me?" request, the printer check and downloads
 side by side, and connections that stay open. HTTP and CUPS are mocked: timing on a real Pi is not proven here.
 """
+import os
 import threading
 import time
 import unittest
@@ -236,9 +237,25 @@ class ControlBoardTests(AgentTestCase):
             calls = self.record(a)
             a.board.wait_ready.side_effect = lambda a=a: calls.append(f"wait, printed={a.cups.print_file.called}")
             with patch.object(a, "_ensure_backend_attempt", return_value={"attemptId": "ATT-2", "attemptNo": 2}):
-                rec = self.run_pipeline(a, order=f"ORD-{printer}", ready=ready)
-            self.assertEqual(calls, [f"begin {printer}", "wait, printed=False"])
+                rec = self.run_pipeline(a, order=f"ORD-{printer}", ready=ready, print_result=(True, f"JOB-{printer}", None))
+            self.assertEqual(calls, [f"begin {printer}", "wait, printed=False", "end"])
             rec["print_file"].assert_called_once()
+
+    def test_the_print_ends_after_the_last_file_and_before_the_final_report(self):
+        a = self.make_agent()
+        calls = self.record(a)
+        with patch.object(a, "_ensure_backend_attempt", side_effect=lambda **k: {"attemptId": f"ATT-{k['doc_id']}", "attemptNo": 2}), \
+                patch("agent.update_print_attempt", side_effect=lambda *x, **k: calls.append("done") if k.get("result") == "completed" else None):
+            self.run_pipeline(a, docs=[{"id": "D1", "pages": 1}, {"id": "D2", "pages": 1}])
+        self.assertEqual(calls, ["begin kyocera", "wait", "done", "end", "done"])
+
+    def test_who_moves_the_flap(self):
+        on_pi = {"FLAP_ENABLED": "true", "FLAP_CLOSED_NS": "1300000", "FLAP_OPEN_NS": "2000000"}
+        with patch.dict(os.environ, on_pi), patch("pi_flap.PiFlap.start"):
+            self.assertIsInstance(self.make_agent().board, agent_mod.PiFlap)
+        with patch.dict(os.environ, {**on_pi, "BOARD_ENABLED": "true"}), patch("board_link.BoardLink.start"):
+            self.assertIsInstance(self.make_agent().board, agent_mod.BoardLink)
+        self.assertIsInstance(self.make_agent().board, agent_mod.BoardLink)
 
     def test_flap_closes_only_when_no_print_is_unfinished(self):
         a = self.make_agent()

@@ -36,7 +36,7 @@ mkdir -p "${ROOT}" "${OUT}"
 # Runtime files only (explicit allow-list: a new file must be added here on purpose).
 PY_FILES=(agent.py auth.py cloud_http.py config.py cups_manager.py db.py ipp_query.py kiosk_session.py pair.py
           printer_finder.py printer_job.py printer_monitor.py sdnotify.py version.py fan_config.py gpio_manager.py thermal_controller.py temp_sensors.py
-          reconcile_order.py board_link.py board_tool.py)
+          reconcile_order.py board_link.py board_tool.py pi_flap.py)
 SH_FILES=(install.sh upgrade.sh uninstall.sh doctor.sh configure-printers.sh mint-kiosk-url.sh start-kiosk.sh pi_checks.sh
           kiosk-screen.sh packaging/kiosk-session/start-session.sh)
 [[ -f "${SRC}/setup.sh" ]] && SH_FILES+=(setup.sh)

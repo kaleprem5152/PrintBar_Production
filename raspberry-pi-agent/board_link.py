@@ -165,6 +165,19 @@ class BoardPort:
             pass
 
 
+def read_request(path: Optional[Path]) -> Optional[str]:
+    """`printbar test-print`, `board cycle` and `flap test` run outside the agent and ask through a file:
+    "<printer> <unix time when it ends>". Returns the printer while the request lasts."""
+    if path is None:
+        return None
+    try:
+        printer, until = path.read_text(encoding="ascii").split()
+        left = float(until) - time.time()
+    except (OSError, ValueError):
+        return None
+    return printer if printer in PRINTERS and 0 < left <= 600 else None
+
+
 class BoardLink:
     """Keeps the board informed from its own thread. All public methods are quick and never raise."""
 
@@ -287,16 +300,7 @@ class BoardLink:
         return self._status if self._clock() - self._status_at < FRESH_S else None
 
     def _requested(self) -> Optional[str]:
-        """`printbar test-print` and `printbar board cycle` run outside the agent and ask through a file:
-        "<printer> <unix time when it ends>"."""
-        if self._request_file is None:
-            return None
-        try:
-            printer, until = self._request_file.read_text(encoding="ascii").split()
-            left = float(until) - time.time()
-        except (OSError, ValueError):
-            return None
-        return printer if printer in PRINTERS and 0 < left <= 600 else None
+        return read_request(self._request_file)
 
     def _active_printer(self) -> Optional[str]:
         if self._printer is not None:
