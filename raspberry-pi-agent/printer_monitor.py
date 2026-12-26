@@ -167,6 +167,7 @@ class PrinterMonitor:
         # 1. CUPS queue
         cups_info = self._check_cups_queue(queue)
         result["cups_state"] = cups_info.get("state")
+        result["cups_message"] = str(cups_info.get("message") or "")
         result["methods"]["cups"] = cups_info.get("state")
         result["device_uri"] = cups_info.get("device_uri")
 
@@ -357,6 +358,7 @@ class PrinterMonitor:
                 if isinstance(info["reason"], (list, tuple)):
                     info["reason"] = ", ".join(info["reason"])
                 info["device_uri"] = p.get("device-uri")
+                info["message"] = p.get("printer-state-message")
                 if p.get("printer-is-accepting-jobs") is False and info["state"] != "disabled":
                     info["state"] = "not_accepting"
                 return info
@@ -373,6 +375,7 @@ class PrinterMonitor:
                     info["state"] = "idle"
                 elif "is printing" in out or "now printing" in out:
                     info["state"] = "processing"
+                    info["message"] = " ".join(line.strip() for line in res.stdout.splitlines()[1:])
                 elif "is disabled" in out or "disabled since" in out:
                     info["state"] = "disabled"
                     m = re.search(r"disabled since.*?-\s*(.*)", res.stdout, re.IGNORECASE)

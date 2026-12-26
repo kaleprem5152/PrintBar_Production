@@ -36,8 +36,8 @@ def net(monkeypatch, tmp_path):
     return n
 
 
-def st(state="offline", uri=OLD, cups="idle"):
-    return {"state": state, "device_uri": uri, "cups_state": cups, "queue": "PRINTBAR_CANON"}
+def st(state="offline", uri=OLD, cups="idle", message=""):
+    return {"state": state, "device_uri": uri, "cups_state": cups, "queue": "PRINTBAR_CANON", "cups_message": message}
 
 
 def check(net, *statuses, job=False):
@@ -193,3 +193,19 @@ def test_locate_does_not_trust_an_address_that_changed_hands(lan):
     lan["192.168.1.105"] = KYOCERA["model"]
     assert pf.locate("Kyocera|ECOSYS", ["192.168.1.101"]) == ""      # two of them: no guess
     assert pf.locate("Epson", ["192.168.1.101"]) == ""
+
+
+@pytest.mark.parametrize("message,moves", [
+    ("The printer is unreachable at this time.", True),
+    ("The printer may not exist or is unavailable at this time.", True),
+    ("The printer is not responding.", False),         # possibly after the connection: pages may be out
+    ("Waiting for job to complete.", False),
+    ("", False),
+])
+@pytest.mark.parametrize("job", [True, False])
+def test_only_a_job_that_never_reached_the_printer_lets_the_queue_move(net, job, message, moves):
+    # 2026-12-26: a test page sent to the old address kept the Kyocera offline for over an hour.
+    learn(net)
+    net.at = {NEW: CANON}
+    stuck = st(cups="processing", message=message)
+    assert check(net, stuck, stuck, job=job) == [False, moves]
