@@ -16,7 +16,7 @@ and the same PWM method were tried there by hand with a script.
 
 ## What it does
 
-1. A job is claimed and its printer chosen (Kyocera or Canon): the flap opens in about 2 s, while the files download. Printing waits
+1. The customer presses "Continue to print" on the kiosk (the PIN alone starts nothing). The job is claimed and its printer chosen (Kyocera or Canon): the flap opens in about 2 s, while the files download. Printing waits
    at most 5 s for it.
 2. It stays open until the last file of the order is out, however long that takes. That includes a printer that has
    stopped for paper: the flap stays open until the job ends, or until the agent gives it up after 30 minutes.

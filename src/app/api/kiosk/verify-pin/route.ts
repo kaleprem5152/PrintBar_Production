@@ -1,7 +1,8 @@
 /**
  * POST /api/kiosk/verify-pin
  *
- * Verifies a customer's 4-digit collection PIN at the kiosk.
+ * Verifies a customer's 4-digit collection PIN at the kiosk and returns the order. Nothing prints yet: the order stays
+ * `paid` until the customer presses the print button (POST /api/kiosk/jobs/[orderId]). Until then the PIN keeps working.
  *
  * Brute-force bound (PINs are only 4 digits):
  * - The attempt slot is RESERVED before any lookup: inside a transaction serialised per device
@@ -15,14 +16,14 @@
  * - Every miss (no match, locked, expired, lost race) returns the same generic 404 and is counted; the distinct reason
  *   is kept internally in the audit row only.
  * - Global fleet-wide backstop on top (countRecentPinFailures).
- * - Hashed PIN comparison with constant-time matching; paid -> pin_accepted goes through transitionOrder.
+ * - Hashed PIN comparison with constant-time matching. The "accepted" audit row is what allows this device to start the
+ *   print (pinVerifiedOnDevice), so it must be written before the kiosk gets the order.
  */
 import { and, desc, eq, gt, inArray, or, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { auditEvents, orders } from "@/db/schema";
 import { clientIpFromHeaders } from "@/lib/server/security";
 import { requireKioskSession } from "@/lib/server/kiosk-identity";
-import { announceJob } from "@/lib/server/job-signal";
 import { preparePrintFiles } from "@/lib/server/print-ready";
 import { pinMatchesOrder, resetPinAttempts } from "@/lib/server/kiosk-orders";
 import {
@@ -31,7 +32,6 @@ import {
   countRecentPinFailures,
   hashPin,
   toPublic,
-  transitionOrder,
 } from "@/lib/server/orders";
 import { DEVICE_WINDOW_MS, createSlidingLimiter, isReplayOfAcceptedPin, reservationLockSec } from "./limiter";
 
@@ -195,25 +195,13 @@ export async function POST(req: Request) {
   if (o.pinLockedUntil && new Date(o.pinLockedUntil).getTime() > now) return miss("order_locked", o.orderId);
   if (o.expiresAt && new Date(o.expiresAt).getTime() < now) return miss("pin_expired", o.orderId);
 
-  // Accept the PIN only once: paid -> pin_accepted through the central transitionOrder (row lock + compare-and-set
-  // on `paid`, audited; the PIN stays because pin_accepted still holds it). A concurrent request finds the order
-  // already pin_accepted (noop) or beyond it. The admin mirror is re-synced by transitionOrder.
-  const moved = await transitionOrder({
-    orderId: o.orderId,
-    to: "pin_accepted",
-    from: ["paid"],
-    actor: `kiosk:${deviceId}`,
-    reason: "pin_verified",
-    // Bind the order to the kiosk that accepted the PIN (the agent claims by device id).
-    set: { deviceId: o.deviceId ?? deviceId },
-  });
-  if (!moved.ok || moved.noop) return miss("lost_race_or_not_paid", o.orderId);
-  const updated = moved.order;
-  announceJob();
-  void preparePrintFiles(updated); // normally ready since the order was made; joins or restarts that work otherwise
-
+  try {
+    await db.update(auditEvents).set({ details: { outcome: "accepted", status: "verified" }, orderId: o.orderId }).where(eq(auditEvents.id, slotId));
+  } catch {
+    return Response.json({ error: "Temporarily unavailable." }, { status: 503 });
+  }
+  void preparePrintFiles(o); // normally ready since the order was made; joins or restarts that work otherwise
   await resetPinAttempts(o.orderId).catch(() => {});
-  await finalize({ outcome: "accepted", status: "paid_to_pin_accepted" }, o.orderId);
 
-  return Response.json(toPublic(updated, false));
+  return Response.json(toPublic(o, false));
 }

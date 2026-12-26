@@ -1,16 +1,16 @@
 /**
  * GET  /api/kiosk/jobs/[orderId]  — Poll job status (kiosk polling during printing)
- * POST /api/kiosk/jobs/[orderId]  — Kiosk "Print" tap: confirms the job is in the print pipeline
+ * POST /api/kiosk/jobs/[orderId]  — Kiosk "Continue to print" tap: starts the print
  *
- * The Pi agent claims an order as soon as its PIN is accepted (status `pin_accepted`),
- * so the kiosk tap must NOT change order state. It used to blindly set any order to
- * `queued` with no auth, which (a) let anyone on the internet rewrite order status and
- * (b) raced the agent's claim, orphaning jobs at 0% or rewinding finished ones.
+ * Only this tap moves the order paid -> pin_accepted, which is what the Pi agent claims, opens the flap for and prints.
+ * It works only on the kiosk where the PIN was just entered. It is a compare-and-set on `paid`, so a second tap or a
+ * retry after a lost answer changes nothing: it reports the current state and never rewinds or repeats a job.
  */
-import { findByOrderId, toPublic, getKioskState, updateOrderStatus } from "@/lib/server/orders";
+import { findByOrderId, toPublic, getKioskState, transitionOrder, updateOrderStatus } from "@/lib/server/orders";
+import { announceJob } from "@/lib/server/job-signal";
 import { isProduction } from "@/lib/server/security";
 import { requireKioskSession } from "@/lib/server/kiosk-identity";
-import { IN_PIPELINE, ownedByDevice } from "@/lib/server/kiosk-order-access";
+import { IN_PIPELINE, ownedByDevice, pinVerifiedOnDevice } from "@/lib/server/kiosk-order-access";
 
 export const dynamic = "force-dynamic";
 
@@ -26,11 +26,13 @@ export async function GET(_req: Request, ctx: { params: Promise<{ orderId: strin
 export async function POST(_req: Request, ctx: { params: Promise<{ orderId: string }> }) {
   const gate = await requireKioskSession();
   if (!gate.ok) return gate.res;
+  const { deviceId } = gate.session;
   const { orderId } = await ctx.params;
-  const o = await findByOrderId(orderId);
-  if (!o || !ownedByDevice(o, gate.session.deviceId)) return Response.json({ error: "not_found" }, { status: 404 });
+  let o = await findByOrderId(orderId);
+  const allowed = !!o && (o.status === "paid" ? await pinVerifiedOnDevice(o.orderId, deviceId) : ownedByDevice(o, deviceId));
+  if (!o || !allowed) return Response.json({ error: "not_found" }, { status: 404 });
 
-  const printerState = await getKioskState(gate.session.deviceId);
+  const printerState = await getKioskState(deviceId);
   if (printerState !== "ready") {
     return Response.json({ error: printerState }, { status: 409 });
   }
@@ -45,10 +47,24 @@ export async function POST(_req: Request, ctx: { params: Promise<{ orderId: stri
     return Response.json(toPublic(o, false));
   }
 
+  if (o.status === "paid") {
+    const moved = await transitionOrder({
+      orderId: o.orderId,
+      to: "pin_accepted",
+      from: ["paid"],
+      actor: `kiosk:${deviceId}`,
+      reason: "print_confirmed",
+      set: { deviceId }, // the agent claims by device id: it prints where the customer stands
+    });
+    if (moved.ok && !moved.noop) announceJob();
+    o = moved.ok ? moved.order : await findByOrderId(orderId);
+    if (!o || !ownedByDevice(o, deviceId)) return Response.json({ error: "not_found" }, { status: 404 });
+  }
+
   if (!IN_PIPELINE.has(o.status)) {
     return Response.json({ error: "not_ready" }, { status: 409 });
   }
 
-  // Read-only: report the current state; the agent drives all transitions.
+  // From here on the agent drives all transitions.
   return Response.json(toPublic(o, false));
 }

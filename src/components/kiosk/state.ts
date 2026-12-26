@@ -4,10 +4,10 @@
  *
  * Facts about the backend this machine is built around (verified in src/app/api/kiosk/* and
  * src/app/api/device/jobs/route.ts):
- *  - A correct PIN atomically moves the order paid -> pin_accepted and the Pi agent claims it by
- *    itself. The kiosk never starts a print and has no cancel call. So the PIN is the customer's
- *    print confirmation, "Home" on a live job only leaves the screen, and nothing here may claim
- *    to cancel, pause or restart printing.
+ *  - A correct PIN only shows the order (status `paid`). "Continue to print" on the summary starts it: the server
+ *    moves it to pin_accepted and the Pi agent opens the flap and prints. Before that tap nothing prints and the PIN
+ *    keeps working, so leaving the summary is harmless. After it there is no cancel call: "Home" on a live job only
+ *    leaves the screen, and nothing here may claim to cancel, pause or restart printing.
  *  - Page counts and job states come only from the job API (ORDER_UPDATE), never invented. Only the bar
  *    between two printer reports is a bounded time estimate (src/lib/print-progress.ts).
  *  - Every async result carries the session generation `gen` (and a request `seq`); results from an
@@ -54,9 +54,10 @@ const JOB_SCREENS: readonly Screen[] = ["summary", "print_confirm", "preparing",
 const BREAK_SCREENS: readonly Screen[] = ["preparing", "printing", "completed"];
 const CUSTOMER_SCREENS: readonly Screen[] = ["welcome", "scan", "pin", "summary", "failed", "printer_unavailable", "not_found", "manual_assistance"];
 
-export type OrderClass = "preparing" | "printing" | "completed" | "failed" | "staff" | "unknown";
+export type OrderClass = "waiting" | "preparing" | "printing" | "completed" | "failed" | "staff" | "unknown";
 
 export function classifyOrder(status: string): OrderClass {
+  if (status === "paid") return "waiting"; // PIN accepted, print not started
   if (status === "completed") return "completed";
   if (status === "failed") return "failed";
   if ((KIOSK_STAFF_STATUSES as readonly string[]).includes(status)) return "staff";
@@ -239,7 +240,7 @@ export function applyConnectivity(s: KioskState): KioskState {
 export function hasLiveJob(s: KioskState): boolean {
   if (!s.order) return false;
   const c = classifyOrder(s.order.status);
-  if (c === "completed" || c === "staff" || c === "unknown") return false;
+  if (c === "waiting" || c === "completed" || c === "staff" || c === "unknown") return false;
   return JOB_SCREENS.includes(s.screen) || s.screen === "failed" || s.screen === "printer_unavailable" || s.screen === "network_unavailable";
 }
 
@@ -248,6 +249,8 @@ function applyOrder(s: KioskState, order: KOrder): KioskState {
   const c = classifyOrder(order.status);
   const base = { order, pending: null as KioskState["pending"] };
   switch (c) {
+    case "waiting":
+      return s.screen === "summary" ? { ...s, order } : go(s, "summary", { ...base, reason: null });
     case "completed":
       return go(s, "completed", { ...base, reason: null });
     case "failed":
@@ -300,8 +303,6 @@ export function reduce(s: KioskState, e: KioskEvent): KioskState {
       return s.modal ? fresh(s) : s;
 
     case "OPEN_BREAK":
-      // The job is already with the printer on the summary, so a short one could finish before Continue is pressed.
-      if (s.screen === "summary" && s.order && !s.pending && !s.modal) return go(s, "preparing", { onBreak: true });
       return (s.screen === "preparing" || s.screen === "printing") && !s.modal && !s.onBreak ? { ...s, onBreak: true } : s;
 
     case "CLOSE_BREAK":
@@ -394,6 +395,8 @@ export function reduce(s: KioskState, e: KioskEvent): KioskState {
       }
       if (s.screen === "network_unavailable") return applyConnectivity(next);
       // Printer is ready again. A saved job is re-checked through the idempotent job call, never re-created.
+      // Not started yet: back to the summary, because only the customer's tap may start it.
+      if (next.order && classifyOrder(next.order.status) === "waiting") return go(next, "summary", { reason: null, resume: null });
       if (next.order && (s.screen === "printer_unavailable" || s.screen === "failed")) {
         return go(next, "print_confirm", { pending: "start", seq: next.seq + 1, reason: null });
       }
@@ -414,7 +417,7 @@ export function reduce(s: KioskState, e: KioskEvent): KioskState {
     case "RESUME_ORDER": {
       if (e.gen !== s.gen || s.screen !== "welcome" || s.order) return s;
       const c = classifyOrder(e.order.status);
-      if (c === "unknown") return s;
+      if (c === "unknown" || c === "waiting") return s; // not started: the PIN is entered again
       return applyOrder({ ...s, order: e.order }, e.order);
     }
 
@@ -488,7 +491,7 @@ export function actionsFor(s: KioskState): ActionSpec[] {
         { id: "continue", label: "Checking PIN...", disabled: true, variant: "primary", event: { type: "SUBMIT_PIN" } },
       ];
     case "summary":
-      return [home(), { ...breakAction, variant: "secondary", disabled: !s.order || !!s.pending }, { id: "continue", label: "Continue", disabled: !s.order || !!s.pending, hint: "Enter", variant: "primary", event: { type: "CONTINUE" } }];
+      return [home(), { id: "continue", label: "Continue to print", disabled: !s.order || !!s.pending, hint: "Enter", variant: "primary", event: { type: "CONTINUE" } }];
     case "print_confirm":
       return [home("Home", true), { id: "confirm", label: "Sending to printer...", disabled: true, variant: "primary", event: { type: "CONTINUE" } }];
     case "preparing":
@@ -532,7 +535,7 @@ export function persistableOrderId(s: KioskState): string | null {
 
 /** True while the job-status poll should run. */
 export function shouldPollOrder(s: KioskState): boolean {
-  return !!s.order && (s.screen === "summary" || s.screen === "preparing" || s.screen === "printing");
+  return !!s.order && classifyOrder(s.order.status) !== "waiting" && (s.screen === "summary" || s.screen === "preparing" || s.screen === "printing");
 }
 
 export function isCustomerScreen(screen: Screen): boolean {

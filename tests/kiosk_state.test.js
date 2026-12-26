@@ -128,7 +128,7 @@ test("order status mapping covers every order_status value", () => {
     pin_accepted: "preparing", queued: "preparing", claimed: "preparing", processing: "preparing", fallback_pending: "preparing",
     printing: "printing", fallback_printing: "printing", completed: "completed", failed: "failed",
     requires_manual_review: "staff", refund_pending: "staff", refunded: "staff", cancelled: "staff",
-    created: "unknown", pending_payment: "unknown", payment_pending: "unknown", payment_failed: "unknown", paid: "unknown", weird: "unknown",
+    created: "unknown", pending_payment: "unknown", payment_pending: "unknown", payment_failed: "unknown", paid: "waiting", weird: "unknown",
   };
   for (const [st, c] of Object.entries(expect)) assert.equal(classifyOrder(st), c, st);
 });
@@ -163,6 +163,26 @@ test("poll 404 -> order not found (no hang on 0%)", () => {
   s = reduce(s, { type: "ORDER_GONE", gen: s.gen });
   assert.equal(s.screen, "not_found");
   assert.equal(s.order, null);
+});
+
+test("a correct PIN starts nothing: only the print button does", () => {
+  const s = verified(order({ status: "paid" }));
+  assert.deepEqual([s.screen, s.pending, shouldPollOrder(s), hasLiveJob(s)], ["summary", null, false, false]);
+  assert.equal(enterAction(s).label, "Continue to print");
+  assert.equal(reduce(s, { type: "GO_HOME" }).screen, "welcome", "nothing is printing, so leaving needs no question");
+  assert.equal(reduce(s, { type: "IDLE_RESET" }).order, null);
+  const c = reduce(s, { type: "CONTINUE" });
+  assert.deepEqual([c.screen, c.pending], ["print_confirm", "start"]);
+  assert.equal(reduce(c, { type: "START_RESULT", gen: c.gen, seq: c.seq, result: { kind: "ok", order: order() } }).screen, "preparing");
+  assert.equal(reduce(initialState(), { type: "RESUME_ORDER", gen: 0, order: order({ status: "paid" }) }).screen, "welcome", "after a reload the PIN is entered again");
+});
+
+test("a printer that recovers before the print was started goes back to the summary and prints nothing by itself", () => {
+  let s = reduce(verified(order({ status: "paid" })), { type: "PRINTER", state: "paper_out" });
+  assert.equal(s.screen, "printer_unavailable");
+  s = reduce(s, { type: "RETRY" });
+  s = reduce(s, { type: "STATUS_RESULT", gen: s.gen, seq: s.seq, result: { kind: "status", printer: "ready" } });
+  assert.deepEqual([s.screen, s.pending], ["summary", null]);
 });
 
 test("summary -> Continue -> print_confirm -> preparing; start is requested exactly once", () => {
