@@ -3,8 +3,9 @@ Finds a network printer again after its address changed (router restart, new DHC
 and points its CUPS queue at the new address.
 
 The queue stores a fixed IP, so a printer that comes back on another IP stays "offline" for ever. When the
-saved address has stopped working, this module lists the printers on the network (ippfind, i.e. mDNS), asks
-each one who it is, and moves the queue only to the SAME machine: same printer-uuid or serial number as last
+saved address has stopped working, this module lists the printers on the network (ippfind, i.e. mDNS, then
+every address of the kiosk's own network, for printers that do not announce themselves), asks each one who it
+is, and moves the queue only to the SAME machine: same printer-uuid or serial number as last
 seen. Until an identity was stored, the only printer of the expected model is accepted. Customer documents
 must never go to somebody else's printer, so anything ambiguous is logged and left alone.
 
@@ -12,6 +13,7 @@ Only the queue's address changes (`lpadmin -p QUEUE -v URI`): options, PPD and o
 CUPS is not restarted. The queue must be idle: CUPS restarts a running job when the address changes, which
 could print pages twice.
 """
+import ipaddress
 import json
 import logging
 import os
@@ -19,6 +21,7 @@ import re
 import socket
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 from urllib.parse import urlparse
@@ -76,6 +79,30 @@ def discover_addresses(scheme: str) -> List[str]:
             continue
         found += [i[4][0] for i in infos if i[4][0] not in found]
     return found
+
+
+def sweep_addresses(old_host: str, port: int) -> List[str]:
+    """Addresses with this port open in the network (/24) through which the Pi reached the old address."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((old_host, port))     # sends nothing: only asks for the route
+            own = s.getsockname()[0]
+        net = ipaddress.ip_network(f"{own}/24", strict=False)
+    except (OSError, ValueError):
+        return []
+    if not net.is_private:
+        return []
+
+    def is_open(ip: str) -> bool:
+        try:
+            with socket.create_connection((ip, port), timeout=1.0):
+                return True
+        except OSError:
+            return False
+
+    ips = [str(ip) for ip in net.hosts() if str(ip) != own]
+    with ThreadPoolExecutor(max_workers=64) as pool:
+        return [ip for ip, ok in zip(ips, pool.map(is_open, ips)) if ok]
 
 
 class PrinterFinder:
@@ -150,7 +177,7 @@ class PrinterFinder:
     def _remember(self, uri: str) -> bool:
         """
         A printer answers at the queue's address: store who it is, so it can be recognised elsewhere.
-        False only when it is certainly not ours: another model, with another identity than the stored one.
+        False when it is certainly not ours: another model, with another identity than the stored one (if any).
         A different unit of the same model is a replacement that staff set up, and is accepted.
         """
         now = time.monotonic()
@@ -158,7 +185,7 @@ class PrinterFinder:
             return True
         who = read_identity(uri)
         known = self._load()
-        if who and who["model"] and known and not self._is_same(who, known) and not self.model.search(who["model"]):
+        if who and who["model"] and not self._is_same(who, known) and not self.model.search(who["model"]):
             logger.warning("%s: the printer at %s is another one (%s)", self.printer_id, uri, who["model"])
             return False
         self._identity_uri, self._identity_read_at = uri, now
@@ -178,17 +205,23 @@ class PrinterFinder:
         logger.warning("%s does not answer at %s: searching the network for it", self.printer_id, parsed.hostname)
         matches: Dict[str, Dict[str, str]] = {}
         others: Set[str] = set()
-        for ip in discover_addresses(parsed.scheme):
-            if ip == parsed.hostname:
-                continue
-            candidate = parsed._replace(netloc=f"{ip}:{parsed.port}" if parsed.port else ip).geturl()
-            who = read_identity(candidate)
-            if not who:
-                continue
-            if self._is_same(who, known) if known else self.model.search(who["model"]):
-                matches[candidate] = who
-            else:
-                others.add(f"{who['model'] or 'unknown model'} at {ip}")
+        asked: Set[str] = {str(parsed.hostname)}
+        port = parsed.port or (443 if parsed.scheme == "ipps" else 631)
+        for find in (lambda: discover_addresses(parsed.scheme), lambda: sweep_addresses(str(parsed.hostname), port)):
+            ips = [ip for ip in find() if ip not in asked]
+            asked.update(ips)
+            uris = [parsed._replace(netloc=f"{ip}:{parsed.port}" if parsed.port else ip).geturl() for ip in ips]
+            with ThreadPoolExecutor(max_workers=4) as pool:   # a device that is no printer can take seconds
+                answers = list(pool.map(read_identity, uris))
+            for ip, candidate, who in zip(ips, uris, answers):
+                if not who:
+                    continue
+                if self._is_same(who, known) if known else self.model.search(who["model"]):
+                    matches[candidate] = who
+                else:
+                    others.add(f"{who['model'] or 'unknown model'} at {ip}")
+            if matches:
+                break
         # The same printer can answer twice (Wi-Fi and cable); two different ones are a guess.
         if len(matches) > 1 and len({w["uuid"] or w["serial"] or c for c, w in matches.items()}) > 1:
             logger.warning("%s: several possible printers (%s), none chosen", self.printer_id, ", ".join(matches))

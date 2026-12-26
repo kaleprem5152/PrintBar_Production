@@ -1,4 +1,5 @@
-"""printer_finder.py: the Canon's queue follows the printer to a new address, and only that printer."""
+"""printer_finder.py: a queue follows its printer to a new address, and only that printer."""
+import socket
 from unittest.mock import MagicMock
 
 import pytest
@@ -14,7 +15,7 @@ KYOCERA = {"uuid": "urn:uuid:k1", "serial": "K1", "model": "Kyocera ECOSYS PA350
 @pytest.fixture
 def net(monkeypatch, tmp_path):
     """net.at = {uri: identity}; net.moves = lpadmin calls."""
-    n = MagicMock(at={}, moves=[], searches=0, rc=0)
+    n = MagicMock(at={}, silent={}, moves=[], searches=0, rc=0)
 
     def discover(scheme):
         n.searches += 1
@@ -26,7 +27,8 @@ def net(monkeypatch, tmp_path):
 
     n.now = 1000.0
     monkeypatch.setattr(pf, "discover_addresses", discover)
-    monkeypatch.setattr(pf, "read_identity", lambda uri: n.at.get(uri))
+    monkeypatch.setattr(pf, "sweep_addresses", lambda host, port: [u.split("/")[2].split(":")[0] for u in n.silent])
+    monkeypatch.setattr(pf, "read_identity", lambda uri: n.at.get(uri) or n.silent.get(uri))
     monkeypatch.setattr(pf.subprocess, "run", run)
     monkeypatch.setattr(pf.time, "monotonic", lambda: n.now)
     n.new = lambda: pf.PrinterFinder("canon", r"GX6\d{3}", tmp_path / "id.json")
@@ -145,3 +147,30 @@ def test_read_identity_parses_ipptool_output(monkeypatch):
                                      "model": "Canon GX6100 series"}
     monkeypatch.setattr(pf.ipp_query, "run_ipptool_text", lambda *a: None)
     assert pf.read_identity(NEW) is None
+
+
+K_OLD, K_NEW = "ipps://192.168.1.101:443/ipp/print", "ipps://192.168.1.104:443/ipp/print"
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_kyocera_that_does_not_announce_itself_is_found(net, tmp_path, known):
+    net.finder = pf.PrinterFinder("kyocera", r"PA3500", tmp_path / "id.json")
+    if known:
+        net.at = {K_OLD: KYOCERA}
+        check(net, st("ready", K_OLD))
+    net.at, net.silent = {"ipps://192.168.1.103:443/ipp/print": CANON}, {K_NEW: KYOCERA}
+    assert check(net, st(uri=K_OLD), st(uri=K_OLD)) == [False, True]
+    assert net.moves[0][-1] == K_NEW                   # still secure IPP on 443
+
+
+def test_canon_on_the_kyoceras_old_address_is_noticed_without_a_stored_identity(net, tmp_path):
+    net.finder = pf.PrinterFinder("kyocera", r"PA3500", tmp_path / "id.json")
+    net.at, net.silent = {K_OLD: CANON}, {K_NEW: KYOCERA}
+    assert check(net, st("ready", K_OLD), st("ready", K_OLD)) == [False, True]
+
+
+def test_sweep_finds_an_open_port_in_the_own_network():
+    with socket.socket() as srv:
+        srv.bind(("127.0.0.77", 0))
+        srv.listen(8)
+        assert pf.sweep_addresses("127.0.0.1", srv.getsockname()[1]) == ["127.0.0.77"]

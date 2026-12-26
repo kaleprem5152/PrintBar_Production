@@ -10,9 +10,9 @@
 #
 # Printer address, in priority order: flag > environment (KYOCERA_IP/CANON_IP) > value already in
 # /etc/printbar/printbar.env > network discovery (ippfind / lpinfo) > prompt (--interactive only).
-# Canon exception: its queue follows the printer to a new address by itself (printer_finder.py), so without a
-# flag the queue's own address wins while the printer answers there; when neither it nor the saved address
-# answers, the network is searched.
+# The agent moves a queue to the printer's new address by itself (printer_finder.py), so without a flag the
+# queue's own address wins over the saved one while something answers there; when neither answers, the network
+# is searched.
 # A printer that cannot be found or reached is a WARNING: the script continues, creates the other
 # queue and exits 0 (exit 3 with --strict). Nothing is ever deleted: an existing queue is only
 # modified in place, never removed first.
@@ -251,19 +251,22 @@ resolve_ip() {  # resolve_ip LABEL ENVKEY CURRENT REGEX
     printf '%s' "${ip}"
 }
 
-# current_canon_ip: the Canon's address when none was given on the command line; empty = unknown.
-current_canon_ip() {
+ipp_port_open() { tcp_open "$1" 631 || tcp_open "$1" 443; }
+
+# current_ip LABEL QUEUE ENVKEY REGEX: the address when none was given on the command line; empty = unknown.
+current_ip() {
     local queue_ip saved found
-    queue_ip="$(queue_host "${C_Q}")"
-    [[ "${queue_ip}" =~ ^[0-9.]+$ ]] && tcp_open "${queue_ip}" 631 && { printf '%s' "${queue_ip}"; return; }
-    saved="$(env_get "${PB_ENV_FILE}" CANON_IP)"
+    queue_ip="$(queue_host "$2")"
+    [[ "${queue_ip}" =~ ^[0-9.]+$ ]] && ipp_port_open "${queue_ip}" && { printf '%s' "${queue_ip}"; return; }
+    saved="$(env_get "${PB_ENV_FILE}" "$3")"
     [[ -n "${saved}" ]] || return 0
-    tcp_open "${saved}" 631 && { printf '%s' "${saved}"; return; }
-    info "Canon: no answer at ${saved}, searching the network..." >&2
-    found="$(discover '[Cc]anon|MAXIFY|GX6[0-9]{3}')"
+    ipp_port_open "${saved}" && { printf '%s' "${saved}"; return; }
+    info "$1: no answer at ${saved}, searching the network..." >&2
+    found="$(discover "$4")"
     printf '%s' "${found:-${saved}}"
 }
-[[ -n "${C_IP}" ]] || C_IP="$(current_canon_ip)"
+[[ -n "${K_IP}" ]] || K_IP="$(current_ip Kyocera "${K_Q}" KYOCERA_IP '[Kk]yocera|ECOSYS|PA3500')"
+[[ -n "${C_IP}" ]] || C_IP="$(current_ip Canon "${C_Q}" CANON_IP '[Cc]anon|MAXIFY|GX6[0-9]{3}')"
 
 [[ "${K_IP}" =~ ^[0-9.]*$ && "${C_IP}" =~ ^[0-9.]*$ ]] || die "printer IPs must be IPv4 addresses (use a DHCP reservation)"
 
