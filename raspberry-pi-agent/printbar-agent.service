@@ -18,6 +18,9 @@ WorkingDirectory=@AGENT_DIR@
 EnvironmentFile=/etc/printbar/printbar.env
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONPATH=@AGENT_DIR@
+# Root step ("+"): the servo output for a flap on the Pi itself. Does nothing unless FLAP_ENABLED=true; "-": never
+# keeps the agent from starting.
+ExecStartPre=-+@AGENT_DIR@/venv/bin/python -B @AGENT_DIR@/pi_flap.py prepare @SERVICE_USER@
 ExecStart=@AGENT_DIR@/venv/bin/python -u @AGENT_DIR@/agent.py
 Restart=always
 RestartSec=10

@@ -34,7 +34,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, List, Optional, Tuple, Union
 
 from config import (
     CLOUD_API_URL,
@@ -102,6 +102,7 @@ import cloud_http
 from board_link import BoardFanDriver, BoardLink, load_board_config
 from cups_manager import CupsManager
 from fan_config import load_fan_config
+from pi_flap import PiFlap, load_flap_config
 from thermal_controller import ThermalController
 from printer_finder import PrinterFinder
 from printer_job import PrinterJob
@@ -259,14 +260,23 @@ class PrintBarAgent:
         # known, safe state (ON) before the slower startup work below. It never raises into the print path.
         self._thermal_stop = threading.Event()
         self._thermal_thread: Optional[threading.Thread] = None
-        self.board = BoardLink(load_board_config(), request_file=BOARD_REQUEST_FILE)
+        board_cfg = load_board_config()
+        flap_cfg = load_flap_config()
+        for w in flap_cfg.warnings:
+            logger.warning("Flap config: %s", w)
+        # Who moves the flap: the control board, or the Pi itself while there is no board.
+        self.board: Union[BoardLink, PiFlap]
+        if flap_cfg.enabled and not board_cfg.enabled:
+            self.board = PiFlap(flap_cfg, request_file=BOARD_REQUEST_FILE)
+        else:
+            self.board = BoardLink(board_cfg, request_file=BOARD_REQUEST_FILE)
         self.board.start()
         try:
             fan_cfg = load_fan_config()
             on_board: Dict[str, Any] = {}
-            if self.board.cfg.enabled and fan_cfg.backend == "board":
+            if board_cfg.enabled and fan_cfg.backend == "board":
                 on_board["driver"] = BoardFanDriver(self.board)
-            if self.board.cfg.enabled and fan_cfg.temp_source == "board":
+            if board_cfg.enabled and fan_cfg.temp_source == "board":
                 on_board["temp_reader"] = lambda: self.board.read_temp("air")
                 on_board["printer_reader"] = lambda: self.board.read_temp("printer")
             self.thermal = ThermalController(fan_cfg, **on_board)
@@ -1980,6 +1990,8 @@ class PrintBarAgent:
                             order_id, expected_impressions, time.monotonic() - t_print,
                             "the printer" if prog.get("source") == "printer" else "CUPS")
                 t_out = time.monotonic()
+                if idx == len(downloaded_files) - 1 and not deferred_attempt_pks:
+                    self.board.end()    # all paper is out: the flap does not wait for the reports below
                 total_pages_printed = min(pages_to_print, total_pages_printed + (expected_doc_pages - min(expected_doc_pages, doc_impr_completed * number_up)))
                 if attempt_id:
                     update_print_attempt(
@@ -2290,6 +2302,7 @@ class PrintBarAgent:
                 "pending_outbox": stats.get("pending_events", 0),
                 "parked_outbox": stats.get("parked_events", 0),
                 "printers": {k: (v or {}).get("state") for k, v in snap.items()},
+                "flap": self.board.status() if isinstance(self.board, PiFlap) else None,
                 "thermal": self.thermal_telemetry(),   # local view of a fan fault even while DEGRADED
             }
             tmp = Path(str(AGENT_STATE_FILE) + ".tmp")

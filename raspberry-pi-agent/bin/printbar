@@ -27,6 +27,7 @@ printbar $(release_version "${REL_DIR}")  -  PrintBar kiosk management
   printbar test-print [kyocera|canon] print a test page through the real CUPS queue
   printbar board COMMAND              control board: flash | status | watch | test | setup | cycle | on | off
                                       (sudo printbar board  explains each)
+  printbar flap on|off|test           flap servo connected to the Pi itself (no control board)
   printbar screen [kiosk|desktop]     kiosk: only the PrintBar screen (normal); desktop: open the Pi desktop for maintenance
   printbar pair [CODE] [--server URL] pair with an admin-issued pairing code
   printbar version                    installed releases and component versions
@@ -291,8 +292,9 @@ if not ready:
     print("refusing to print: the printer is not verified ready. Run: printbar printers")
     sys.exit(2)
 cups = CupsManager()
-if os.getenv("BOARD_ENABLED", "").lower() in ("true", "1", "yes", "on"):
-    # The running agent owns the control board: ask it to open the flap (and run the roller).
+flap = any(os.getenv(k, "").lower() in ("true", "1", "yes", "on") for k in ("BOARD_ENABLED", "FLAP_ENABLED"))
+if flap:
+    # The running agent owns the flap (and the roller): ask it to open.
     BOARD_REQUEST_FILE.write_text(f"{which} {time.time() + 60:.0f}")
     print("opening the flap...")
     time.sleep(4)
@@ -311,6 +313,8 @@ for _ in range(40):
     if prog["state"] in ("completed", "canceled", "aborted", "stopped"):
         break
     time.sleep(3)
+if flap:
+    BOARD_REQUEST_FILE.unlink(missing_ok=True)  # the print is over: the flap may close
 print("Now check the physical output tray. If impressions stayed 'None', this printer/CUPS does not report progress: the kiosk will show 'printing' without a percentage.")
 sys.exit(0 if (last and last[0] == "completed") else 3)
 PY
@@ -456,6 +460,85 @@ PY
     esac
 }
 
+flap_positions() {  # prints "CLOSED OPEN" (ns) from the file saved by flap2.py
+    python3 - "$1" <<'PY'
+import json, sys
+s = json.load(open(sys.argv[1]))
+print(int(s["closed"]), int(s["open"]))
+PY
+}
+
+cmd_flap() {
+    local what="${1:-}" active
+    case "${what}" in on|off|test) need_root flap "$@" ;; *)
+        echo "sudo printbar flap on [FILE]           use the flap with real prints; FILE: the positions saved by flap2.py (default ~/flap2.json)"
+        echo "sudo printbar flap test [SECONDS]      open the flap as if a print ran for SECONDS (default 5), then let it close"
+        echo "sudo printbar flap off                 stop using the flap"
+        return ;;
+    esac
+    if [[ "${what}" != test ]]; then
+        active=$(agent_active_job)
+        [[ -z "${active}" ]] || die "A print job (${active}) is in progress. Try again when it has finished."
+    fi
+    case "${what}" in
+        on)
+            local file="${2:-}" pos closed opened home
+            [[ "$(env_get "${PB_ENV_FILE}" BOARD_ENABLED)" != true ]] || die "The control board moves the flap. To use the Pi instead: sudo printbar board off"
+            if [[ -z "${file}" ]]; then
+                home=$(getent passwd "${SUDO_USER:-root}" | cut -d: -f6)
+                file="${home}/flap2.json"
+            fi
+            if [[ -r "${file}" ]]; then
+                pos=$(flap_positions "${file}") || die "cannot read the positions in ${file}. Save them again: sudo python3 ~/flap2.py set"
+                read -r closed opened <<<"${pos}"
+                env_set "${PB_ENV_FILE}" FLAP_CLOSED_NS "${closed}"
+                env_set "${PB_ENV_FILE}" FLAP_OPEN_NS "${opened}"
+                info "positions from ${file}: closed ${closed}, open ${opened}"
+            elif [[ -n "${2:-}" || -z "$(env_get "${PB_ENV_FILE}" FLAP_OPEN_NS)" ]]; then
+                die "${file} not found. Save the positions first: sudo python3 ~/flap2.py set"
+            fi
+            env_set "${PB_ENV_FILE}" FLAP_ENABLED true
+            systemctl restart printbar-agent || die "agent did not start: printbar logs agent"
+            pass "the flap now works with real prints. Try it: sudo printbar flap test" ;;
+        off)
+            env_set "${PB_ENV_FILE}" FLAP_ENABLED false
+            systemctl restart printbar-agent && pass "the flap is no longer used" ;;
+        test)
+            local secs="${2:-5}"
+            [[ "${secs}" =~ ^[0-9]+$ && ${secs} -ge 3 && ${secs} -le 300 ]] || die "usage: printbar flap test [SECONDS 3-300]"
+            [[ "$(env_get "${PB_ENV_FILE}" FLAP_ENABLED)" == true ]] || die "Switch the flap on first: sudo printbar flap on"
+            pb_python_user - "${secs}" <<'PY'
+import json, sys, time
+from config import AGENT_STATE_FILE, BOARD_REQUEST_FILE
+secs = int(sys.argv[1])
+
+def flap():
+    try:
+        s = json.load(open(AGENT_STATE_FILE))
+        return s["ts"], s.get("flap") or {}
+    except (OSError, ValueError, KeyError):
+        return 0, {}
+
+moved = False
+start = time.time()
+BOARD_REQUEST_FILE.write_text(f"kyocera {start + secs:.2f}")
+print(f"The flap opens now, stays open for {secs} s, and closes a few seconds after that.", flush=True)
+while time.time() < start + secs + 45:
+    ts, f = flap()                      # the agent writes it about every 5 s
+    if ts > start:
+        if f.get("error"):
+            sys.exit(f"The flap did not work: {f['error']}")
+        moved = moved or f.get("state") in ("opening", "open", "closing")
+        if moved and f.get("state") == "closed":
+            print("Done: the agent has opened and closed the flap. Check that it really moved.")
+            sys.exit(0)
+    time.sleep(1)
+sys.exit(f"No confirmation from the agent (flap: {flap()[1] or 'not in use'}). See: sudo printbar logs agent -n 40")
+PY
+            ;;
+    esac
+}
+
 cmd_screen() {
     case "${1:-}" in
         kiosk|desktop) need_root screen "$@"; bash "${REL_DIR}/kiosk-screen.sh" "$1" ;;
@@ -504,6 +587,7 @@ case "${sub}" in
     screen)      cmd_screen "$@" ;;
     pair)        cmd_pair "$@" ;;
     board)       cmd_board "$@" ;;
+    flap)        cmd_flap "$@" ;;
     version|--version|-V) cmd_version ;;
     help|-h|--help) usage ;;
     *) usage; exit 2 ;;

@@ -162,7 +162,7 @@ Maintenance flag: `/etc/printbar/kiosk-maintenance` (see `docs/KIOSK_OPERATIONS.
 ## CLI (`/usr/local/bin/printbar`)
 
 `status [--json]`, `diagnose [--raw]`, `printers [--json|--raw]`, `restart`, `logs [agent|kiosk|cups|update|install] [-f] [-n N]`,
-`update`, `repair [--requeue-parked]`, `test-print`, `pair CODE --server URL`, `version`.
+`update`, `repair [--requeue-parked]`, `test-print`, `flap on|off|test` (`docs/PI_FLAP.md`), `pair CODE --server URL`, `version`.
 
 ## Updating and rolling back
 
