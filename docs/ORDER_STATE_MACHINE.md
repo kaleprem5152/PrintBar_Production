@@ -41,7 +41,10 @@ Writers routed through it: device routes (processing, bind, progress, complete, 
 claim), `updateOrderStatus`, `updateOrderPaymentState` (only from the payable statuses), admin cancel / refund /
 refund-gateway result / manual-review resolution, the stuck sweep. Writers that already carry their own CAS and
 match the table: `markOrderPaid`, `settleOnce` (payable -> paid), `markPaymentFailed`. Not yet migrated (other lanes):
-`payments/webhook/handler.ts`, `server/refunds.ts`, `kiosk/verify-pin` (paid -> pin_accepted), `cleanup.ts`.
+`payments/webhook/handler.ts`, `server/refunds.ts`, `cleanup.ts`.
+
+`paid -> pin_accepted` is written by `POST /api/kiosk/jobs/[orderId]`, the kiosk's "Continue to print" button. A correct PIN
+(`kiosk/verify-pin`) only shows the order: it stays `paid`, prints nothing, and its PIN keeps working.
 
 ## Device events
 

@@ -26,14 +26,10 @@ test("the break opens only while the job is preparing or printing, and Back retu
   for (const screen of ["welcome", "pin", "print_confirm", "completed", "failed"]) assert.equal(open(at(screen, "printing")).onBreak, false);
 });
 
-test("the break also opens from the summary, so a one-page print does not finish first", () => {
-  const s = at("summary", "claimed");
-  assert.equal(enterAction(s).id, "continue");
-  const b = open(s);
-  assert.deepEqual([b.screen, b.onBreak], ["preparing", true]);
-  assert.ok(shouldPollOrder(b));
-  const done = update(b, "completed");
-  assert.deepEqual([done.screen, done.onBreak], ["completed", true]);
+test("no break on the summary: the print starts only with the print button", () => {
+  const s = at("summary", "paid");
+  assert.deepEqual(actionsFor(s).map((a) => a.id), ["home", "continue"]);
+  assert.equal(open(s), s);
 });
 
 test("the kiosk loads a new deploy by itself, but only when nobody is using it", () => {

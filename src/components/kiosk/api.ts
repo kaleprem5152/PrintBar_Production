@@ -61,7 +61,7 @@ export async function verifyPinRequest(pin: string): Promise<VerifyResult> {
   }
 }
 
-/** Idempotent: the server only reports the job's state (and checks the printer); safe to repeat after a reload. */
+/** Starts the print. Idempotent: a job that has already started is only reported, so repeating it is safe. */
 export async function startJobRequest(orderId: string, action: "start" | "resume"): Promise<StartResult> {
   try {
     const r = await fetch(`/api/kiosk/jobs/${encodeURIComponent(orderId)}`, {

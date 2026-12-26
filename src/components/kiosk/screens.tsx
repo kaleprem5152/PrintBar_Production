@@ -449,10 +449,9 @@ export function SummaryScreen({ order, printer, online, actions, onAction }: Com
             </p>
           </div>
           <p className="px-2 py-1 text-[24px] leading-snug" style={{ color: MUTED }}>
-            Your job is already with this kiosk&apos;s printer. Continue to follow it.
+            Check the details. Printing starts when you press the button.
           </p>
-          <Act id="continue" actions={actions} onAction={onAction} look="accent" icon="arrow" className="h-[112px] w-full text-[36px]" />
-          <Act id="break" actions={actions} onAction={onAction} look="ink" className="h-[84px] w-full px-4 text-[25px]" />
+          <Act id="continue" actions={actions} onAction={onAction} look="accent" icon="arrow" className="h-[112px] w-full px-4 text-[31px]" />
           <Act id="home" actions={actions} onAction={onAction} look="ghost" className="h-[84px] w-full text-[28px]" />
         </div>
       </div>

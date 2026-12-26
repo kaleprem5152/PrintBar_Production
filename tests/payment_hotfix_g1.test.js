@@ -245,8 +245,11 @@ test("verify-pin route source: reserve before lookup, fail closed, no order lock
   assert.doesNotMatch(src, /recordWrongPinAtomic/);
   assert.doesNotMatch(src, /status: 42[3]|status: 410|status: 409/, "locked / expired / used all look like a miss");
   assert.doesNotMatch(src, /or\(eq\(auditEvents\.deviceId, deviceId\), eq\(auditEvents\.ipAddress/, "no device-OR-ip lock");
-  assert.match(src, /transitionOrder\(/);
-  assert.doesNotMatch(src, /\.update\(orders\)[\s\S]{0,80}pin_accepted/);
+  assert.doesNotMatch(src, /transitionOrder\(|\.update\(orders\)|announceJob/, "a PIN alone never starts a print");
+  const start = readFileSync(new URL("../src/app/api/kiosk/jobs/[orderId]/route.ts", import.meta.url), "utf8");
+  assert.match(start, /o\.status === "paid" \? await pinVerifiedOnDevice\(/, "the print button needs the PIN on the same kiosk");
+  assert.match(start, /transitionOrder\(\{[\s\S]{0,120}from: \["paid"\]/);
+  assert.doesNotMatch(start, /\.update\(orders\)/);
 });
 
 test("webhook: unreadable / missing secret gives the documented 503, not a crash", async () => {
