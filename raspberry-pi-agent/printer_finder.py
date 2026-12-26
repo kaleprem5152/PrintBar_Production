@@ -12,6 +12,9 @@ must never go to somebody else's printer, so anything ambiguous is logged and le
 Only the queue's address changes (`lpadmin -p QUEUE -v URI`): options, PPD and other queues are untouched and
 CUPS is not restarted. The queue must be idle: CUPS restarts a running job when the address changes, which
 could print pages twice.
+
+As a command, for configure-printers.sh:  printer_finder.py MODEL_REGEX IP [IP...]
+prints the address of the only printer of that model: one of the given addresses, else found on the network.
 """
 import ipaddress
 import json
@@ -20,6 +23,7 @@ import os
 import re
 import socket
 import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -62,9 +66,9 @@ def read_identity(uri: str) -> Optional[Dict[str, str]]:
     return found if any(found.values()) else None
 
 
-def discover_addresses(scheme: str) -> List[str]:
+def discover_addresses(*schemes: str) -> List[str]:
     """IPv4 addresses of the IPP printers that announce themselves on the network."""
-    cmd = ["ippfind", "-T", "6", f"_{scheme}._tcp", "--exec", "printf", "%s\\n", "{service_hostname}", ";"]
+    cmd = ["ippfind", "-T", "6", *(f"_{s}._tcp" for s in schemes), "--exec", "printf", "%s\\n", "{service_hostname}", ";"]
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -103,6 +107,37 @@ def sweep_addresses(old_host: str, port: int) -> List[str]:
     ips = [str(ip) for ip in net.hosts() if str(ip) != own]
     with ThreadPoolExecutor(max_workers=64) as pool:
         return [ip for ip, ok in zip(ips, pool.map(is_open, ips)) if ok]
+
+
+def model_at(ip: str) -> str:
+    """Model of the printer at this address, asked over plain and secure IPP; empty when nobody tells."""
+    for port, uri in ((631, f"ipp://{ip}:631/ipp/print"), (443, f"ipps://{ip}:443/ipp/print")):
+        try:
+            socket.create_connection((ip, port), timeout=2.0).close()
+        except OSError:
+            continue
+        who = read_identity(uri)
+        if who and who["model"]:
+            return who["model"]
+    return ""
+
+
+def locate(model_pattern: str, known_ips: List[str]) -> str:
+    """See the module text. Empty when not found, or when several printers of the model answer."""
+    model = re.compile(model_pattern, re.I)
+    for ip in known_ips:
+        if model.search(model_at(ip)):
+            return ip
+    asked = set(known_ips)
+    for find in (lambda: discover_addresses("ipp", "ipps"),
+                 lambda: sweep_addresses(known_ips[0], 631) + sweep_addresses(known_ips[0], 443)):
+        ips = [ip for ip in dict.fromkeys(find()) if ip not in asked]
+        asked.update(ips)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            found = [ip for ip, name in zip(ips, pool.map(model_at, ips)) if model.search(name)]
+        if found:
+            return found[0] if len(found) == 1 else ""
+    return ""
 
 
 class PrinterFinder:
@@ -244,3 +279,7 @@ class PrinterFinder:
         logger.warning("%s moved from %s to %s: queue %s updated", self.printer_id, uri, new_uri, queue)
         self._failed = self._searches = 0
         return True
+
+
+if __name__ == "__main__":
+    print(locate(sys.argv[1], sys.argv[2:]) if len(sys.argv) > 2 else "")

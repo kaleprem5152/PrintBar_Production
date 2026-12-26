@@ -26,7 +26,8 @@ case "$MODE:$uri" in
   tls12:ipps://*:443/*) capped || exec sleep 60 ;;
   *) echo "status-code = server-error-service-unavailable"; exit 1 ;;
 esac
-echo "        printer-state (enum) = idle"''',
+echo "        printer-state (enum) = idle"
+for m in $MODELS; do [[ "$uri" == *"//${m%%=*}:"* ]] && echo "        printer-make-and-model (textWithoutLanguage) = ${m#*=}"; done; true''',
     "lpadmin": r'''
 echo "$*" >> "$T/lpadmin.log"
 [[ "$*" == *"-m everywhere"* ]] || exit 0
@@ -42,7 +43,9 @@ case "$1" in
 esac''',
     "systemctl": 'echo "$*" >> "$T/systemctl.log"',
     "cupsenable": "true", "cupsaccept": "true",
-    "ippfind": '[[ -n "$FOUND" ]] && echo "$FOUND"', "lpinfo": "true",
+    "ippfind": "true",
+    # stands in for printer_finder.py MODEL_REGEX IP... (tested in test_printer_finder.py)
+    "python3": 'echo "$*" >> "$T/finder.log"; echo "$LOCATED"', "lpinfo": "true",
 }
 
 
@@ -64,7 +67,7 @@ def pi(tmp_path):
         p.chmod(0o755)
 
     def run(mode, *args, kyocera=("--kyocera-ip", "10.0.0.5"), **env):
-        e = {**os.environ, "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}", "T": str(tmp_path), "MODE": mode, "CLOSED": "",
+        e = {**os.environ, "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}", "T": str(tmp_path), "MODE": mode, "CLOSED": "", "MODELS": "",
              "HOME": str(tmp_path), "PB_CUPS_DIR": str(tmp_path / "cups"), "PB_ENV_FILE": str(tmp_path / "none.env"),
              "PB_PROBE_TIMEOUT": "1", "PB_LPADMIN_TIMEOUT": "2", **env}
         e.pop("KYOCERA_IP", None)
@@ -157,24 +160,36 @@ def canon_setup(pi, tmp_path, queue_ip, saved_ip, **env):
 
 
 def test_repair_keeps_the_address_the_canon_moved_to(pi, tmp_path):
-    uri, env = canon_setup(pi, tmp_path, "10.0.0.8", "10.0.0.7")   # .7 may be another device now
+    uri, env = canon_setup(pi, tmp_path, "10.0.0.8", "10.0.0.7", LOCATED="10.0.0.8")
+    assert "10.0.0.8 10.0.0.7" in pi.read("finder.log")            # the queue's own address is asked first
     assert uri == "ipp://10.0.0.8:631/ipp/print" and "CANON_IP=10.0.0.8" in env
 
 
-def test_repair_uses_the_saved_canon_address_when_the_queue_address_is_dead(pi, tmp_path):
-    assert canon_setup(pi, tmp_path, "10.0.0.8", "10.0.0.7", CLOSED="10.0.0.8")[0] == "ipp://10.0.0.7:631/ipp/print"
+def test_repair_uses_the_address_found_on_the_network(pi, tmp_path):
+    uri, env = canon_setup(pi, tmp_path, "10.0.0.8", "10.0.0.7", LOCATED="10.0.0.9")
+    assert uri == "ipp://10.0.0.9:631/ipp/print" and "CANON_IP=10.0.0.9" in env
 
 
-def test_repair_searches_for_a_canon_that_answers_nowhere(pi, tmp_path):
-    uri, env = canon_setup(pi, tmp_path, "10.0.0.8", "10.0.0.7", CLOSED="10.0.0.8 10.0.0.7",
-                           FOUND="Canon GX6100 series|127.0.0.1|631")
-    assert uri == "ipp://127.0.0.1:631/ipp/print" and "CANON_IP=127.0.0.1" in env
+def test_repair_keeps_the_queue_of_a_printer_that_is_off(pi, tmp_path):
+    uri, env = canon_setup(pi, tmp_path, "10.0.0.8", "10.0.0.8", CLOSED="10.0.0.8")
+    assert uri == "ipp://10.0.0.8:631/ipp/print" and "CANON_IP=10.0.0.8" in env
+
+
+@pytest.mark.parametrize("args", [(), ("--kyocera-ip", "10.0.0.7", "--force")])
+def test_kyocera_queue_is_never_set_to_the_canon(pi, tmp_path, args):
+    # 2026-12-26: the router gave the Kyocera's address to the Canon, and a reinstall pointed B&W there.
+    (tmp_path / "queue.PRINTBAR_KYOCERA").write_text("ipps://10.0.0.7:443/ipp/print\n")
+    (tmp_path / "pb.env").write_text("KYOCERA_IP=10.0.0.5\n")
+    out = pi("plain", kyocera=args, PB_ENV_FILE=str(tmp_path / "pb.env"), MODELS="10.0.0.7=Canon_GX6100")
+    assert "10.0.0.7 belongs to another printer (Canon_GX6100)" in out
+    assert pi.read("queue.PRINTBAR_KYOCERA").strip() == "ipps://10.0.0.7:443/ipp/print" and setups(pi) == []
+    assert "KYOCERA_IP=10.0.0.5" in pi.read("pb.env")
 
 
 def test_repair_keeps_the_secure_address_the_kyocera_moved_to(pi, tmp_path):
     (tmp_path / "queue.PRINTBAR_KYOCERA").write_text("ipps://10.0.0.8:443/ipp/print\n")
     (tmp_path / "cups" / "ppd" / "PRINTBAR_KYOCERA.ppd").write_text("*InputSlot Tray1/Tray 1: \"\"\n")
     (tmp_path / "pb.env").write_text("KYOCERA_IP=10.0.0.7\n")
-    pi("tls12", kyocera=(), PB_ENV_FILE=str(tmp_path / "pb.env"))
+    pi("tls12", kyocera=(), LOCATED="10.0.0.8", PB_ENV_FILE=str(tmp_path / "pb.env"))
     assert pi.read("queue.PRINTBAR_KYOCERA").strip() == "ipps://10.0.0.8:443/ipp/print"
     assert "KYOCERA_IP=10.0.0.8" in pi.read("pb.env") and setups(pi) == []
