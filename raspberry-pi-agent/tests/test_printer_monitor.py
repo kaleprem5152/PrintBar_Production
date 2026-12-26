@@ -228,3 +228,20 @@ def test_empty_multipurpose_tray_is_not_paper_out(monitor, state, main_sheets, e
             "input_trays": [{"name": "Tray 1", "sheets": main_sheets},
                             {"name": "Multi Purpose Tray", "sheets": 50 if main_sheets == 0 else 0}]}
     assert monitor._classify_ipp(info) == expected
+
+
+@pytest.mark.parametrize("printer,model,state", [
+    ("kyocera", "Canon GX6100 series", STATE_OFFLINE),
+    ("canon", "Kyocera ECOSYS PA3500x", STATE_OFFLINE),
+    ("kyocera", "Kyocera ECOSYS PA3500x", STATE_READY),
+    ("canon", "Canon GX6100 series", STATE_READY),
+    ("kyocera", None, STATE_READY),
+])
+def test_the_other_printer_at_the_address_is_never_ready(monitor, printer, model, state):
+    uri = "ipp://192.168.1.101:631/ipp/print"
+    ipp = {"success": True, "printer_state": 3, "printer_state_reasons": "none", "model": model}
+    with patch.object(monitor, "_check_cups_queue", return_value={"state": "idle", "device_uri": uri}), \
+         patch.object(monitor, "_check_tcp", return_value=True), \
+         patch.object(monitor, "_check_ipp_status", return_value=ipp):
+        assert monitor.is_printer_ready(printer)[0] == (state == STATE_READY)
+        assert monitor.get_unified_status(printer, "", "Q")["state"] == state

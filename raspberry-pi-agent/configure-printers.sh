@@ -11,8 +11,8 @@
 # Printer address, in priority order: flag > environment (KYOCERA_IP/CANON_IP) > value already in
 # /etc/printbar/printbar.env > network discovery (ippfind / lpinfo) > prompt (--interactive only).
 # The agent moves a queue to the printer's new address by itself (printer_finder.py), so without a flag the
-# queue's own address wins over the saved one while something answers there; when neither answers, the network
-# is searched.
+# queue's own address wins over the saved one. Either counts only while the right printer model answers there;
+# otherwise the network is searched. A queue is never set to the address of the other PrintBar printer.
 # A printer that cannot be found or reached is a WARNING: the script continues, creates the other
 # queue and exits 0 (exit 3 with --strict). Nothing is ever deleted: an existing queue is only
 # modified in place, never removed first.
@@ -110,17 +110,25 @@ cat > "${WORK_DIR}/probe.test" <<'IPP'
 }
 IPP
 
-# ipp_answers URI [HOME]: true when the printer really returns its state over this address.
+# ipp_answers URI [HOME]: true when the printer really returns its state over this address. Sets MODEL.
 ipp_answers() {
     local out
     out="$(HOME="${2:-${HOME:-/root}}" timeout -k 2 "${PROBE_TIMEOUT}" ipptool -tv "$1" "${WORK_DIR}/probe.test" 2>/dev/null)"
+    MODEL="$(sed -n -E 's/^[[:space:]]*printer-make-and-model \([^)]*\) = (.*)$/\1/p' <<<"${out}" | head -n1)"
     [[ "${out}" =~ printer-state[[:space:]]*\(enum\) ]]
+}
+
+# is_foreign: the printer that just answered is the OTHER PrintBar printer (addresses can change hands).
+is_foreign() {
+    [[ -n "${FOREIGN_RE:-}" && "${MODEL}" =~ ${FOREIGN_RE} ]] || return 1
+    WHY="${ip} belongs to another printer (${MODEL})."
+    FOUND_URI=""; WRONG_PRINTER=1
 }
 
 # find_uri IP CURRENT_URI: sets FOUND_URI, FOUND_TLS12 (1 = only works with TLS capped at 1.2) and WHY.
 find_uri() {
     local ip="$1" current="$2" uri port open=0 candidates=()
-    FOUND_URI=""; FOUND_TLS12=0; WHY=""
+    FOUND_URI=""; FOUND_TLS12=0; WHY=""; WRONG_PRINTER=0; MODEL=""
     [[ ${FORCE} -eq 0 && "${current}" =~ ^ipps?://${ip//./\\.}[:/] ]] && candidates+=("${current}")
     candidates+=("ipp://${ip}:631/ipp/print" "ipps://${ip}:443/ipp/print" "ipps://${ip}:631/ipp/print")
     for uri in "${candidates[@]}"; do
@@ -131,8 +139,9 @@ find_uri() {
         if ! command -v ipptool >/dev/null 2>&1; then   # cannot verify: keep the plain address
             FOUND_URI="${uri}"; return 0
         fi
-        if ipp_answers "${uri}"; then FOUND_URI="${uri}"; return 0; fi
+        if ipp_answers "${uri}"; then is_foreign && return 1; FOUND_URI="${uri}"; return 0; fi
         if [[ "${uri}" == ipps://* ]] && ipp_answers "${uri}" "${WORK_DIR}/tls12"; then
+            is_foreign && return 1
             FOUND_URI="${uri}"; FOUND_TLS12=1; return 0
         fi
     done
@@ -251,22 +260,23 @@ resolve_ip() {  # resolve_ip LABEL ENVKEY CURRENT REGEX
     printf '%s' "${ip}"
 }
 
-ipp_port_open() { tcp_open "$1" 631 || tcp_open "$1" 443; }
-
 # current_ip LABEL QUEUE ENVKEY REGEX: the address when none was given on the command line; empty = unknown.
+# An address counts only when the printer there is of the right model; otherwise the network is searched. A
+# printer that cannot be identified keeps its old address: setup then says what is wrong with it.
 current_ip() {
     local queue_ip saved found
-    queue_ip="$(queue_host "$2")"
-    [[ "${queue_ip}" =~ ^[0-9.]+$ ]] && ipp_port_open "${queue_ip}" && { printf '%s' "${queue_ip}"; return; }
+    queue_ip="$(queue_host "$2")"; [[ "${queue_ip}" =~ ^[0-9.]+$ ]] || queue_ip=""
     saved="$(env_get "${PB_ENV_FILE}" "$3")"
-    [[ -n "${saved}" ]] || return 0
-    ipp_port_open "${saved}" && { printf '%s' "${saved}"; return; }
-    info "$1: no answer at ${saved}, searching the network..." >&2
-    found="$(discover "$4")"
-    printf '%s' "${found:-${saved}}"
+    [[ -n "${saved}${queue_ip}" ]] || return 0
+    info "$1: checking its address..." >&2
+    # HOME: with the TLS cap, which some printers need (see find_uri).
+    # shellcheck disable=SC2086
+    found="$(HOME="${WORK_DIR}/tls12" timeout 90 python3 "${SELF_DIR}/printer_finder.py" "$4" ${queue_ip} ${saved} 2>/dev/null)"
+    [[ -z "${found}" || "${found}" == "${saved}" ]] || info "$1: found at ${found}" >&2
+    printf '%s' "${found:-${queue_ip:-${saved}}}"
 }
-[[ -n "${K_IP}" ]] || K_IP="$(current_ip Kyocera "${K_Q}" KYOCERA_IP '[Kk]yocera|ECOSYS|PA3500')"
-[[ -n "${C_IP}" ]] || C_IP="$(current_ip Canon "${C_Q}" CANON_IP '[Cc]anon|MAXIFY|GX6[0-9]{3}')"
+[[ -n "${K_IP}" ]] || K_IP="$(current_ip Kyocera "${K_Q}" KYOCERA_IP 'Kyocera|ECOSYS|PA3500')"
+[[ -n "${C_IP}" ]] || C_IP="$(current_ip Canon "${C_Q}" CANON_IP 'Canon|MAXIFY|GX6[0-9]{3}')"
 
 [[ "${K_IP}" =~ ^[0-9.]*$ && "${C_IP}" =~ ^[0-9.]*$ ]] || die "printer IPs must be IPv4 addresses (use a DHCP reservation)"
 
@@ -274,19 +284,21 @@ K_IP="$(resolve_ip 'Kyocera ECOSYS PA3500x' KYOCERA_IP "${K_IP}" '[Kk]yocera|ECO
 C_IP="$(resolve_ip 'Canon MAXIFY GX6170' CANON_IP "${C_IP}" '[Cc]anon|MAXIFY|GX6170|GX6000')"
 
 if [[ -n "${K_IP}" ]]; then
+    FOREIGN_RE='[Cc]anon|MAXIFY'
     if ensure_queue "${K_Q}" "${K_IP}" "Kyocera"; then
         prefer_main_tray "${K_Q}" "Kyocera"
     else
         MISSING=$((MISSING+1))
     fi
-    [[ -f "${PB_ENV_FILE}" ]] && env_set "${PB_ENV_FILE}" KYOCERA_IP "${K_IP}"
+    [[ -f "${PB_ENV_FILE}" && ${WRONG_PRINTER} -eq 0 ]] && env_set "${PB_ENV_FILE}" KYOCERA_IP "${K_IP}"
 else
     warn "Kyocera not found: B&W jobs will fall back to Canon only if Canon is ready. Set it later: printbar repair  (or configure-printers.sh --kyocera-ip IP)"
     MISSING=$((MISSING+1))
 fi
 if [[ -n "${C_IP}" ]]; then
+    FOREIGN_RE='[Kk]yocera|ECOSYS'
     ensure_queue "${C_Q}" "${C_IP}" "Canon" || MISSING=$((MISSING+1))
-    [[ -f "${PB_ENV_FILE}" ]] && env_set "${PB_ENV_FILE}" CANON_IP "${C_IP}"
+    [[ -f "${PB_ENV_FILE}" && ${WRONG_PRINTER} -eq 0 ]] && env_set "${PB_ENV_FILE}" CANON_IP "${C_IP}"
 else
     warn "Canon not found: colour jobs cannot print until it is configured."
     MISSING=$((MISSING+1))

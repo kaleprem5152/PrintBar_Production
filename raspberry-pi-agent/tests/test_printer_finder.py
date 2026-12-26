@@ -174,3 +174,22 @@ def test_sweep_finds_an_open_port_in_the_own_network():
         srv.bind(("127.0.0.77", 0))
         srv.listen(8)
         assert pf.sweep_addresses("127.0.0.1", srv.getsockname()[1]) == ["127.0.0.77"]
+
+
+@pytest.fixture
+def lan(monkeypatch):
+    """lan = {ip: model}; mDNS shows only the Canon."""
+    models = {}
+    monkeypatch.setattr(pf, "model_at", lambda ip: models.get(ip, ""))
+    monkeypatch.setattr(pf, "discover_addresses", lambda *s: [i for i, m in models.items() if "Canon" in m])
+    monkeypatch.setattr(pf, "sweep_addresses", lambda host, port: list(models))
+    return models
+
+
+def test_locate_does_not_trust_an_address_that_changed_hands(lan):
+    lan.update({"192.168.1.101": CANON["model"], "192.168.1.104": KYOCERA["model"]})
+    assert pf.locate("Kyocera|ECOSYS", ["192.168.1.101"]) == "192.168.1.104"
+    assert pf.locate("Canon", ["192.168.1.103", "192.168.1.101"]) == "192.168.1.101"
+    lan["192.168.1.105"] = KYOCERA["model"]
+    assert pf.locate("Kyocera|ECOSYS", ["192.168.1.101"]) == ""      # two of them: no guess
+    assert pf.locate("Epson", ["192.168.1.101"]) == ""

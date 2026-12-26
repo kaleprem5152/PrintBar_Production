@@ -96,6 +96,9 @@ _REASON_MAP = dict(_REASON_PRIORITY)  # backwards-compatible view
 # printer-input-tray names of trays that are fed by hand, not the normal paper supply.
 _SIDE_TRAY = re.compile(r"multi|by-?pass|manual|^mp|^auto$", re.I)
 
+# Model names that prove another printer answers at this printer's address (the router gave it away).
+_FOREIGN_MODEL = {"kyocera": re.compile(r"canon|maxify", re.I), "canon": re.compile(r"kyocera|ecosys", re.I)}
+
 _USB_VENDORS = {"kyocera": ("0482", "kyocera"), "canon": ("04a9", "canon")}
 
 
@@ -239,6 +242,14 @@ class PrinterMonitor:
 
             if ipp_info.get("success"):
                 result["methods"]["ipp"] = ipp_info.get("method", "ok")
+                model, foreign = str(ipp_info.get("model") or ""), _FOREIGN_MODEL.get(printer_id)
+                if foreign and foreign.search(model):
+                    # Never "ready": this queue's jobs would come out of the other printer.
+                    result.update(
+                        state=STATE_OFFLINE, source="ipp", reachable=False,
+                        reason=f"Another printer ({model}) has the address {host}. If this stays: sudo printbar repair",
+                    )
+                    return result
                 result["ipp_state"] = ipp_info.get("printer_state")
                 result["markers"] = ipp_info.get("markers", {}) or {}
                 if "toner" in ipp_info:
