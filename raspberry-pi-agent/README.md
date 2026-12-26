@@ -198,7 +198,8 @@ Build a release (maintainers): `release/build-release.sh` creates `printbar-pi-<
   "ready". Measured paper and estimated paper are reported separately.
 - When a printer gets a new IP address, the agent finds it again within about a minute and updates its queue
   (`printer_finder.py`): first by mDNS, then by trying every address of the kiosk's own /24 network. It
-  recognises the machine by its UUID or serial number and never moves a queue that has a job. When the other
+  recognises the machine by its UUID or serial number and never moves a queue whose job has
+  already reached the printer. When the other
   printer answers at the address, the queue is `offline`, never `ready`. Log:
   `printbar logs agent | grep moved`. A DHCP reservation in the router
   is still recommended.

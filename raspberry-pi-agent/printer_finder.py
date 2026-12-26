@@ -10,8 +10,8 @@ seen. Until an identity was stored, the only printer of the expected model is ac
 must never go to somebody else's printer, so anything ambiguous is logged and left alone.
 
 Only the queue's address changes (`lpadmin -p QUEUE -v URI`): options, PPD and other queues are untouched and
-CUPS is not restarted. The queue must be idle: CUPS restarts a running job when the address changes, which
-could print pages twice.
+CUPS is not restarted. A queue with a job is moved only while that job never reached the printer: CUPS restarts
+the job when the address changes, which could otherwise print pages twice.
 
 As a command, for configure-printers.sh:  printer_finder.py MODEL_REGEX IP [IP...]
 prints the address of the only printer of that model: one of the given addresses, else found on the network.
@@ -38,6 +38,10 @@ logger = logging.getLogger("printbar.finder")
 FAILED_CHECKS_BEFORE_SEARCH = 2      # one missed check is not a moved printer
 SEARCH_INTERVALS = (30, 60, 120, 300)  # seconds between searches while it stays away; the last one repeats
 IDENTITY_REFRESH_SECONDS = 24 * 3600
+
+# What the CUPS ipp backend says between the start of a job and its first connection to the printer. Not
+# "not responding": that also comes after the connection, when pages may be out already.
+NEVER_CONNECTED = re.compile(r"connecting to printer|may not exist or is unavailable|unreachable at this time", re.I)
 
 _IDENTITY_TEST = """{
   NAME "printbar identity"
@@ -181,7 +185,9 @@ class PrinterFinder:
         now = time.monotonic()
         if self._failed < FAILED_CHECKS_BEFORE_SEARCH or now < self._next_search:
             return False
-        if job_active or status.get("cups_state") != "idle":
+        # A job that is still trying to connect printed nothing yet, and moving the queue is what gets it printed.
+        unsent = status.get("cups_state") == "processing" and bool(NEVER_CONNECTED.search(status.get("cups_message", "")))
+        if not unsent and (job_active or status.get("cups_state") != "idle"):
             return False
         moved = self._search(uri, str(status.get("queue") or ""))
         self._next_search = time.monotonic() + SEARCH_INTERVALS[min(self._searches, len(SEARCH_INTERVALS) - 1)]
