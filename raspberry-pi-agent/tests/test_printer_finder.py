@@ -27,7 +27,7 @@ def net(monkeypatch, tmp_path):
 
     n.now = 1000.0
     monkeypatch.setattr(pf, "discover_addresses", discover)
-    monkeypatch.setattr(pf, "sweep_addresses", lambda host, port: [u.split("/")[2].split(":")[0] for u in n.silent])
+    monkeypatch.setattr(pf, "sweep_addresses", lambda host, port: [u.split("/")[2].split(":")[0] for u in n.silent if f":{port}/" in u])
     monkeypatch.setattr(pf, "read_identity", lambda uri: n.at.get(uri) or n.silent.get(uri))
     monkeypatch.setattr(pf.subprocess, "run", run)
     monkeypatch.setattr(pf.time, "monotonic", lambda: n.now)
@@ -209,3 +209,38 @@ def test_only_a_job_that_never_reached_the_printer_lets_the_queue_move(net, job,
     net.at = {NEW: CANON}
     stuck = st(cups="processing", message=message)
     assert check(net, stuck, stuck, job=job) == [False, moves]
+
+
+def test_plain_queue_finds_a_printer_that_accepts_secure_ipp_only(net, tmp_path, monkeypatch):
+    # Setup ran while the Kyocera was away and left its queue on plain IPP, made for the Canon.
+    monkeypatch.setattr(pf, "PPD_DIR", tmp_path)
+    (tmp_path / "PRINTBAR_KYOCERA.ppd").write_text('*InputSlot ByPassTray/MP: ""\n*InputSlot Tray1/Tray 1: ""\n')
+    net.finder = pf.PrinterFinder("kyocera", r"PA3500", tmp_path / "id.json")
+    net.at, net.silent = {"ipp://192.168.1.100:631/ipp/print": CANON}, {K_NEW: KYOCERA}
+    lost = {**st(uri="ipp://192.168.1.101:631/ipp/print"), "queue": "PRINTBAR_KYOCERA"}
+    assert check(net, lost, lost) == [False, True]
+    assert net.moves[0][:7] == ["lpadmin", "-p", "PRINTBAR_KYOCERA", "-v", K_NEW, "-m", "everywhere"]
+    assert net.moves[1][-1] == "InputSlot-default=Tray1"
+    net.moves, net.rc = [], 1                          # setup fails: back to the old address, never half
+    net.finder = pf.PrinterFinder("kyocera", r"PA3500", tmp_path / "id.json")
+    assert check(net, lost, lost) == [False, False] and net.moves[-1][-1] == lost["device_uri"]
+
+
+def paused(reason="cups-pki-invalid, paused"):
+    return {**st("unavailable", K_OLD, "disabled"), "queue": "PRINTBAR_KYOCERA", "reason": reason}
+
+
+@pytest.mark.parametrize("who,status,job,opened", [
+    (KYOCERA, paused(), False, True),
+    (KYOCERA, paused(), True, False),                  # restarting CUPS would hit the running print
+    (CANON, paused(), False, False),
+    (None, paused(), False, False),
+    (KYOCERA, paused("paused"), False, False),         # paused by staff
+])
+def test_queue_paused_over_a_certificate_is_reopened_for_our_own_printer(net, tmp_path, who, status, job, opened):
+    restarts = []
+    net.finder = pf.PrinterFinder("kyocera", r"PA3500", tmp_path / "id.json", lambda: (restarts.append(1) or True, ""))
+    net.at = {K_OLD: who} if who else {}
+    assert check(net, status, job=job) == [opened]
+    assert len(restarts) == opened and net.moves == ([["cupsenable", "PRINTBAR_KYOCERA"]] if opened else [])
+    assert check(net, status, job=job) == [False]      # not again within ten minutes

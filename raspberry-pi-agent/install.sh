@@ -424,6 +424,10 @@ fi
 install -d -m 0755 /etc/polkit-1/rules.d
 install -m 0644 -o root -g root "${PB_CURRENT}/packaging/50-printbar-cups.rules" /etc/polkit-1/rules.d/50-printbar-cups.rules
 rm -f /etc/sudoers.d/printbar-cups /etc/sudoers.d/printbar
+# Forget stored printer certificates when CUPS starts (see the file).
+install -d -m 0755 /etc/systemd/system/cups.service.d
+install -m 0644 -o root -g root "${PB_CURRENT}/packaging/cups-printbar.conf" /etc/systemd/system/cups.service.d/printbar.conf
+systemctl daemon-reload
 
 # --- 8. logging config ------------------------------------------------------------------------------
 install -m 0644 -o root -g root "${PB_CURRENT}/packaging/printbar.logrotate" /etc/logrotate.d/printbar

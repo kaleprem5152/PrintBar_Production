@@ -30,6 +30,7 @@ echo "        printer-state (enum) = idle"
 for m in $MODELS; do [[ "$uri" == *"//${m%%=*}:"* ]] && echo "        printer-make-and-model (textWithoutLanguage) = ${m#*=}"; done; true''',
     "lpadmin": r'''
 echo "$*" >> "$T/lpadmin.log"
+[[ "$*" == *"-v ipp"* && "$*" != *"-m "* ]] && echo "$4" > "$T/queue.$2"
 [[ "$*" == *"-m everywhere"* ]] || exit 0
 [[ -n "$LPADMIN_HANGS" ]] && exec sleep 60
 while [[ $# -gt 0 ]]; do case "$1" in -p) q="$2"; shift;; -v) u="$2"; shift;; esac; shift; done
@@ -68,7 +69,7 @@ def pi(tmp_path):
 
     def run(mode, *args, kyocera=("--kyocera-ip", "10.0.0.5"), **env):
         e = {**os.environ, "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}", "T": str(tmp_path), "MODE": mode, "CLOSED": "", "MODELS": "",
-             "HOME": str(tmp_path), "PB_CUPS_DIR": str(tmp_path / "cups"), "PB_ENV_FILE": str(tmp_path / "none.env"),
+             "HOME": str(tmp_path), "PB_CUPS_DIR": str(tmp_path / "cups"), "PB_CUPS_TMP": str(tmp_path / "spool"), "PB_ENV_FILE": str(tmp_path / "none.env"),
              "PB_PROBE_TIMEOUT": "1", "PB_LPADMIN_TIMEOUT": "2", **env}
         e.pop("KYOCERA_IP", None)
         e.pop("CANON_IP", None)
@@ -193,3 +194,20 @@ def test_repair_keeps_the_secure_address_the_kyocera_moved_to(pi, tmp_path):
     pi("tls12", kyocera=(), LOCATED="10.0.0.8", PB_ENV_FILE=str(tmp_path / "pb.env"))
     assert pi.read("queue.PRINTBAR_KYOCERA").strip() == "ipps://10.0.0.8:443/ipp/print"
     assert "KYOCERA_IP=10.0.0.8" in pi.read("pb.env") and setups(pi) == []
+
+
+def test_failed_setup_goes_back_to_the_old_address(pi, tmp_path):
+    (tmp_path / "queue.PRINTBAR_KYOCERA").write_text("ipp://10.0.0.7:631/ipp/print\n")
+    (tmp_path / "cups" / "ppd" / "PRINTBAR_KYOCERA.ppd").write_text("options of the Canon\n")
+    assert "lpadmin failed" in pi("secure", LPADMIN_FAILS="1")
+    assert pi.read("queue.PRINTBAR_KYOCERA").strip() == "ipp://10.0.0.7:631/ipp/print"
+    assert "->" in pi("secure") and pi.read("queue.PRINTBAR_KYOCERA").strip() == SECURE
+
+
+def test_remembered_certificate_of_the_address_is_forgotten(pi, tmp_path):
+    ssl = tmp_path / "spool" / ".cups" / "ssl"
+    ssl.mkdir(parents=True)
+    for ip in ("10.0.0.5", "10.0.0.6"):
+        (ssl / f"{ip}.crt").write_text("x")
+    pi("secure")
+    assert [p.name for p in ssl.iterdir()] == ["10.0.0.6.crt"]

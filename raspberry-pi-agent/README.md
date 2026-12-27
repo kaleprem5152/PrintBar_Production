@@ -203,6 +203,8 @@ Build a release (maintainers): `release/build-release.sh` creates `printbar-pi-<
   printer answers at the address, the queue is `offline`, never `ready`. Log:
   `printbar logs agent | grep moved`. A DHCP reservation in the router
   is still recommended.
+- CUPS pauses a queue for good when the certificate at an `ipps://` address changes. The agent opens it again when its own
+  printer answers there; `cups-printbar.conf` makes CUPS forget stored certificates at each start.
 
 ### Pre-print failure event (auto-refund contract)
 

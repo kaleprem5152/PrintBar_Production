@@ -308,12 +308,15 @@ set_symlink "${NEW_DIR}" "${PB_CURRENT}"
 if ! bash "${NEW_DIR}/install.sh" --units-only; then
     rollback "could not render systemd units"
 fi
+install -d -m 0755 /etc/systemd/system/cups.service.d
 for pair in "packaging/50-printbar-cups.rules:/etc/polkit-1/rules.d/50-printbar-cups.rules" \
+            "packaging/cups-printbar.conf:/etc/systemd/system/cups.service.d/printbar.conf" \
             "packaging/printbar.logrotate:/etc/logrotate.d/printbar" \
             "packaging/journald-printbar.conf:/etc/systemd/journald.conf.d/printbar.conf"; do
     src="${NEW_DIR}/${pair%%:*}"; dst="${pair#*:}"
     if [[ -f "${src}" && -d "$(dirname "${dst}")" ]]; then install -m 0644 -o root -g root "${src}" "${dst}" || warn "could not refresh ${dst}"; fi
 done
+systemctl daemon-reload || true
 # The Chromium policy was rendered by install.sh --units-only above. Never copy the template over it: its
 # placeholders are not web addresses, so the browser would block PrintBar itself.
 
