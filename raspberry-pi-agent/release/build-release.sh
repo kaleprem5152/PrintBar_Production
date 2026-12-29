@@ -43,7 +43,7 @@ SH_FILES=(install.sh upgrade.sh uninstall.sh doctor.sh configure-printers.sh min
 DATA_FILES=(VERSION requirements.txt printbar-agent.service printbar-kiosk.service printbar-kiosk-maintenance.path .env.example README.md)
 
 for f in "${PY_FILES[@]}" "${SH_FILES[@]}" "${DATA_FILES[@]}" lib/common.sh bin/printbar \
-         packaging/50-printbar-cups.rules packaging/chromium-policy-printbar.json \
+         packaging/50-printbar-cups.rules packaging/cups-printbar.conf packaging/chromium-policy-printbar.json \
          packaging/journald-printbar.conf packaging/printbar.logrotate packaging/offline.html \
          packaging/kiosk-session/{rc.xml,menu.xml,environment,autostart,printbar-kiosk.desktop,blank_cursors.py}; do
     [[ -f "${SRC}/${f}" ]] || { echo "missing required file: ${f}" >&2; exit 1; }

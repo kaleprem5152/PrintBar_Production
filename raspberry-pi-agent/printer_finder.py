@@ -13,6 +13,13 @@ Only the queue's address changes (`lpadmin -p QUEUE -v URI`): options, PPD and o
 CUPS is not restarted. A queue with a job is moved only while that job never reached the printer: CUPS restarts
 the job when the address changes, which could otherwise print pages twice.
 
+When the queue uses plain IPP and the printer accepts secure IPP only, the queue was made for something else: it
+is then set up again completely, as configure-printers.sh does.
+
+CUPS also remembers the certificate it saw at each address and pauses the queue ("cups-pki-invalid") when another
+one appears there. When our own printer answers at the address, the queue is opened again: restarting CUPS clears
+the remembered certificates (packaging/cups-printbar.conf).
+
 As a command, for configure-printers.sh:  printer_finder.py MODEL_REGEX IP [IP...]
 prints the address of the only printer of that model: one of the given addresses, else found on the network.
 """
@@ -27,7 +34,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set
 from urllib.parse import urlparse
 
 import ipp_query
@@ -38,6 +45,8 @@ logger = logging.getLogger("printbar.finder")
 FAILED_CHECKS_BEFORE_SEARCH = 2      # one missed check is not a moved printer
 SEARCH_INTERVALS = (30, 60, 120, 300)  # seconds between searches while it stays away; the last one repeats
 IDENTITY_REFRESH_SECONDS = 24 * 3600
+REOPEN_INTERVAL = 600                # seconds between attempts to reopen a queue paused over a certificate
+PPD_DIR = Path("/etc/cups/ppd")
 
 # What the CUPS ipp backend says between the start of a job and its first connection to the printer. Not
 # "not responding": that also comes after the connection, when pages may be out already.
@@ -147,7 +156,10 @@ def locate(model_pattern: str, known_ips: List[str]) -> str:
 class PrinterFinder:
     """Watches the status of one printer; see the module text. Never raises."""
 
-    def __init__(self, printer_id: str, model_pattern: str, state_file: Path):
+    def __init__(self, printer_id: str, model_pattern: str, state_file: Path,
+                 restart_cups: Optional[Callable[[], Any]] = None):
+        self.restart_cups = restart_cups     # () -> (ok, message)
+        self._next_reopen = 0.0
         self.printer_id = printer_id
         self.model = re.compile(model_pattern, re.I)
         self.state_file = Path(state_file)
@@ -170,6 +182,8 @@ class PrinterFinder:
         if not uri.startswith(("ipp://", "ipps://")):
             return False   # USB or not set up
         state = status.get("state")
+        if status.get("cups_state") == "disabled" and "cups-pki-" in str(status.get("reason")):
+            return not job_active and self._reopen(uri, str(status.get("queue") or ""))
         if state in PRINTABLE_STATES:
             if job_active or self._remember(uri):
                 self._failed = self._searches = 0
@@ -246,21 +260,34 @@ class PrinterFinder:
         logger.warning("%s does not answer at %s: searching the network for it", self.printer_id, parsed.hostname)
         matches: Dict[str, Dict[str, str]] = {}
         others: Set[str] = set()
-        asked: Set[str] = {str(parsed.hostname)}
+        old = str(parsed.hostname)
         port = parsed.port or (443 if parsed.scheme == "ipps" else 631)
-        for find in (lambda: discover_addresses(parsed.scheme), lambda: sweep_addresses(str(parsed.hostname), port)):
-            ips = [ip for ip in find() if ip not in asked]
-            asked.update(ips)
-            uris = [parsed._replace(netloc=f"{ip}:{parsed.port}" if parsed.port else ip).geturl() for ip in ips]
+
+        def same_kind(ip: str) -> str:
+            return parsed._replace(netloc=f"{ip}:{parsed.port}" if parsed.port else ip).geturl()
+
+        def secure(ip: str) -> str:
+            return f"ipps://{ip}:443/ipp/print"
+
+        rounds: List[Any] = [
+            (lambda: discover_addresses(parsed.scheme), same_kind),
+            (lambda: sweep_addresses(old, port), same_kind),
+        ]
+        if parsed.scheme == "ipp":
+            rounds.append((lambda: [old] + sweep_addresses(old, 443), secure))
+        asked: Set[str] = {uri}
+        for find, address in rounds:
+            uris = [u for u in dict.fromkeys(address(ip) for ip in find()) if u not in asked]
+            asked.update(uris)
             with ThreadPoolExecutor(max_workers=4) as pool:   # a device that is no printer can take seconds
                 answers = list(pool.map(read_identity, uris))
-            for ip, candidate, who in zip(ips, uris, answers):
+            for candidate, who in zip(uris, answers):
                 if not who:
                     continue
                 if self._is_same(who, known) if known else self.model.search(who["model"]):
                     matches[candidate] = who
                 else:
-                    others.add(f"{who['model'] or 'unknown model'} at {ip}")
+                    others.add(f"{who['model'] or 'unknown model'} at {urlparse(candidate).hostname}")
             if matches:
                 break
         # The same printer can answer twice (Wi-Fi and cable); two different ones are a guess.
@@ -272,18 +299,65 @@ class PrinterFinder:
                            self.printer_id, f". Other printers: {', '.join(sorted(others))}" if others else "")
             return False
         new_uri, who = next(iter(matches.items()))
-        try:
-            res = subprocess.run(["lpadmin", "-p", queue, "-v", new_uri],
-                                 capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
-        except (OSError, subprocess.SubprocessError) as exc:
-            logger.error("%s found at %s, but its queue could not be changed: %s", self.printer_id, new_uri, exc)
+        rebuild = urlparse(new_uri).scheme != parsed.scheme
+        setup = ["-m", "everywhere", "-o", "printer-error-policy=abort-job"] if rebuild else []
+        error = self._run("lpadmin", "-p", queue, "-v", new_uri, *setup)
+        if error:
+            logger.error("%s found at %s, but its queue could not be changed: %s", self.printer_id, new_uri, error)
+            if rebuild:   # not half: the new address with the options of another printer
+                self._run("lpadmin", "-p", queue, "-v", uri)
             return False
-        if res.returncode != 0:
-            logger.error("%s found at %s, but its queue could not be changed: %s",
-                         self.printer_id, new_uri, (res.stderr or res.stdout or "").strip()[:300])
-            return False
+        if rebuild:
+            self._use_main_tray(queue)
         logger.warning("%s moved from %s to %s: queue %s updated", self.printer_id, uri, new_uri, queue)
         self._failed = self._searches = 0
+        return True
+
+    @staticmethod
+    def _run(*cmd: str) -> str:
+        """Error text, empty on success."""
+        try:
+            res = subprocess.run(list(cmd), capture_output=True, text=True, timeout=90, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return str(exc)
+        return "" if res.returncode == 0 else (res.stderr or res.stdout or f"exit {res.returncode}").strip()[:300]
+
+    def _use_main_tray(self, queue: str) -> None:
+        """Kyocera: paper from the cassette, not the multipurpose tray (prefer_main_tray in configure-printers.sh)."""
+        if self.printer_id != "kyocera":
+            return
+        try:
+            slot = re.search(r"^\*InputSlot (Tray1|Main)[/:]", (PPD_DIR / f"{queue}.ppd").read_text(errors="replace"), re.M)
+        except OSError:
+            slot = None
+        error = self._run("lpadmin", "-p", queue, "-o", f"InputSlot-default={slot.group(1)}") if slot else "tray not found"
+        if error:
+            logger.warning("%s: main tray not set: %s", self.printer_id, error)
+
+    def _reopen(self, uri: str, queue: str) -> bool:
+        """CUPS paused the queue because the certificate at this address changed. True when it is open again."""
+        now = time.monotonic()
+        if self.restart_cups is None or now < self._next_reopen:
+            return False
+        self._next_reopen = now + REOPEN_INTERVAL
+        who, known = read_identity(uri), self._load()
+        if not who or not (self._is_same(who, known) if known else self.model.search(who["model"])):
+            logger.warning("%s: queue paused, and the printer at %s is not the known one. Run: sudo printbar repair",
+                           self.printer_id, uri)
+            return False
+        ok, message = self.restart_cups()
+        error = "" if ok else str(message)
+        for _ in range(10):
+            if not ok:
+                break
+            error = self._run("cupsenable", queue)
+            if not error:
+                break
+            time.sleep(1)
+        if error:
+            logger.error("%s: queue paused over a new certificate, not reopened: %s", self.printer_id, error)
+            return False
+        logger.warning("%s: queue reopened after the printer changed its certificate", self.printer_id)
         return True
 
 

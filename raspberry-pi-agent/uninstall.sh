@@ -43,7 +43,7 @@ systemctl daemon-reload
 bash "${SELF_DIR}/kiosk-screen.sh" remove || warn "could not switch the screen back to the desktop"
 pass "services stopped, disabled and removed"
 
-rm -f /etc/polkit-1/rules.d/50-printbar-cups.rules /etc/logrotate.d/printbar \
+rm -f /etc/systemd/system/cups.service.d/printbar.conf /etc/polkit-1/rules.d/50-printbar-cups.rules /etc/logrotate.d/printbar \
       /etc/systemd/journald.conf.d/printbar.conf \
       /etc/chromium/policies/managed/printbar.json /etc/chromium-browser/policies/managed/printbar.json \
       /etc/sudoers.d/printbar /etc/sudoers.d/printbar-cups /usr/local/bin/printbar

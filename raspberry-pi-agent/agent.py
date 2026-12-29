@@ -217,8 +217,8 @@ class PrintBarAgent:
             canon_queue=CANON_QUEUE,
         )
         self.finders = [
-            PrinterFinder("kyocera", r"PA3500", PRINTER_IDENTITY_FILE),
-            PrinterFinder("canon", r"GX6\d{3}", PRINTER_IDENTITY_FILE),
+            PrinterFinder("kyocera", r"PA3500", PRINTER_IDENTITY_FILE, self.cups.restart_cups),
+            PrinterFinder("canon", r"GX6\d{3}", PRINTER_IDENTITY_FILE, self.cups.restart_cups),
         ]
 
         self.last_heartbeat_time = 0.0

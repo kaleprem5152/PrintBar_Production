@@ -214,6 +214,9 @@ ensure_queue() {
         return 1
     fi
     uri="${FOUND_URI}"
+    # The printer was just identified. A certificate that CUPS remembers from an earlier device at this address
+    # would make it pause the queue at the next job.
+    [[ "${uri}" != ipps://* ]] || rm -f "${PB_CUPS_TMP:-/var/spool/cups/tmp}/.cups/ssl/${ip}.crt" "/tmp/.cups/ssl/${ip}.crt"
     if tls12_needed "${uri}" && ! cap_tls12; then
         warn "${label}: could not apply the TLS 1.2 cap (files in ${CUPS_DIR}, cups restart) - queue '${queue}' NOT (re)configured."
         return 1
@@ -237,6 +240,8 @@ ensure_queue() {
         pass "${label}: queue '${queue}' -> ${uri}"
         return 0
     fi
+    # Not half: the new address with the options of the printer before it would look finished to the next run.
+    [[ -z "${current}" || "${current}" == "${uri}" ]] || lpadmin -p "${queue}" -v "${current}" 2>/dev/null || true
     if [[ ${rc} -eq 124 || ${rc} -eq 137 ]]; then
         warn "${label}: setting up '${queue}' at ${uri} took longer than ${LPADMIN_TIMEOUT}s and was stopped. Re-run: sudo printbar repair"
     else
