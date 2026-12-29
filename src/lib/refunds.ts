@@ -30,17 +30,17 @@ export function computeEligibility(job: Job, payment: Payment | undefined, rs: P
   const blockers: string[] = [];
   const total = job.pages * job.copies;
   const printed = Math.min(job.pagesPrinted, total);
-  if (payment?.status === "refunded") blockers.push("This payment is already fully refunded");
-  else if (!payment || payment.status !== "success") blockers.push("No confirmed payment exists for this job");
+  if (payment?.status === "refunded") blockers.push("All the money was already returned");
+  else if (!payment || payment.status !== "success") blockers.push("There is no confirmed payment for this order");
   const active = rs.find((r) => r.status === "requested" || r.status === "processing");
-  if (active) blockers.push(`Refund ${active.refundRef} is already ${active.status} — duplicate refunds are blocked`);
-  if (PENDING_JOB_STATUSES.includes(job.status)) blockers.push("Job is still pending/queued/printing — cancel it first");
-  if (printed >= total && job.status === "completed") blockers.push("All pages were printed — not eligible for a refund");
+  if (active) blockers.push(`Refund ${active.refundRef} is already ${active.status}, so it cannot be started twice`);
+  if (PENDING_JOB_STATUSES.includes(job.status)) blockers.push("The order is still waiting or printing, so cancel it first");
+  if (printed >= total && job.status === "completed") blockers.push("All pages were printed");
   const committed = rs.filter((r) => r.status !== "failed").reduce((s, r) => s + r.amountPaise, 0);
   const amount = payment?.amountPaise ?? 0;
   const proportional = total > 0 ? Math.round((amount * (total - printed)) / total) : 0;
   const eligible = Math.max(0, Math.min(proportional - committed, amount - committed));
-  if (!blockers.length && eligible < 100) blockers.push("Nothing left to refund for the unprinted pages");
+  if (!blockers.length && eligible < 100) blockers.push("Nothing is left to return for the pages that did not print");
   return {
     ok: blockers.length === 0,
     blockers,
