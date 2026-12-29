@@ -21,9 +21,9 @@ export const POST = route("users.manage", async ({ user, ip, body }) => {
     await clearDemo();
     await setSetting("demo_seeded", true);
     await audit({ user, ip }, "demo.clear", "system", "demo");
-    return { ok: true, message: "All fleet, job, payment and inventory data removed. Admin accounts, pricing and audit history were kept." };
+    return { ok: true, message: "All kiosk data is deleted. Team accounts, prices and the activity history stay." };
   }
   await loadDemo();
   await audit({ user, ip }, "demo.load", "system", "demo");
-  return { ok: true, message: "Demo dataset loaded (replaces existing operational data)." };
+  return { ok: true, message: "Sample data is loaded." };
 });

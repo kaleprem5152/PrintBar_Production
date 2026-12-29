@@ -13,7 +13,10 @@
   --color-ok: #14925f;
   --color-ok-soft: #e6f6ee;
   --color-warn: #d98a00;
+  --color-warn-strong: #8a5600; /* amber dark enough for text */
+  --color-warn-soft: #fdf3df;
   --color-bad: #d6342c;
+  --color-bad-soft: #fdecea;
   --color-navy-950: #070c18;
   --color-navy-900: #0b1220;
   --color-navy-800: #111a2e;
@@ -205,3 +208,5 @@ input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; }
 
 /* Keyboard focus: visible on every interactive element */
 :focus-visible { outline: 3px solid #1d4ed8; outline-offset: 2px; }
+/* Admin and login (dialogs included) use the ink colour instead of blue. */
+:root:has(.pb-admin) :focus-visible { outline-color: var(--color-ink); }

@@ -10,5 +10,5 @@ export const POST = route<{ id: string }>("kiosks.configure", async ({ params, u
   if (b.confirm !== true) throw new ApiError(400, "Revoking a device requires confirmation");
   const ok = await revokeDevice(identityStore, params.id, user.email || user.name, ip);
   if (!ok) throw new ApiError(404, "Device not found");
-  return { ok: true, message: "Device revoked. Its requests are rejected immediately; issue a new pairing code to re-enable it." };
+  return { ok: true, message: "Kiosk disconnected. Make a new code to connect it again." };
 });

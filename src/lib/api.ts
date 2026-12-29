@@ -87,7 +87,7 @@ export function route<P = Record<string, string>>(
 
 /** Super Admin only. Used for actions that can grant access or end other people's access (users.manage alone is not enough). */
 export function requireSuperAdmin(user: Pick<AuthUser, "role">, what = "This action") {
-  if (user.role !== "super_admin") throw new ApiError(403, `${what} is limited to Super Admins`);
+  if (user.role !== "super_admin") throw new ApiError(403, `${what} is only for the owner`);
 }
 
 export async function audit(

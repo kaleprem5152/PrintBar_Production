@@ -18,7 +18,7 @@ export const POST = route(null, async ({ user, ip, body }) => {
   if (action === "check_connectivity") {
     const stale = await getStaleMs();
     const v = ks.map((k) => kioskView(k, stale));
-    return { ok: true, message: `${v.filter((k) => k.online).length}/${v.length} kiosks reporting heartbeats`, kiosks: v.map((k) => ({ id: k.id, name: k.name, online: k.online, lastHeartbeat: k.lastHeartbeat })) };
+    return { ok: true, message: `${v.filter((k) => k.online).length} of ${v.length} kiosks connected`, kiosks: v.map((k) => ({ id: k.id, name: k.name, online: k.online, lastHeartbeat: k.lastHeartbeat })) };
   }
   if (action === "test_all") {
     const ps = await db.select().from(printers).where(and(eq(printers.enabled, true)));
@@ -28,7 +28,7 @@ export const POST = route(null, async ({ user, ip, body }) => {
       if (!r.duplicate) queued++;
     }
     await audit({ user, ip }, "quick.test_all", "printer", "*", { queued });
-    return { ok: true, message: `${queued} test print command(s) queued. Results appear in each printer's command history once agents report back.` };
+    return { ok: true, message: `Test page sent to ${queued} ${queued === 1 ? "printer" : "printers"}. It prints in about a minute.` };
   }
   const patch =
     action === "pause_all" ? { printingPaused: true }
@@ -37,5 +37,5 @@ export const POST = route(null, async ({ user, ip, body }) => {
     : { maintenance: false };
   await db.update(kiosks).set(patch).where(eq(kiosks.enabled, true));
   await audit({ user, ip }, `quick.${action}`, "kiosk", "*", { kiosks: ks.length });
-  return { ok: true, message: `Applied to ${ks.length} enabled kiosk(s). Agents and the customer app pick it up on their next sync.` };
+  return { ok: true, message: `Done for ${ks.length} ${ks.length === 1 ? "kiosk" : "kiosks"}. It starts in about a minute.` };
 });

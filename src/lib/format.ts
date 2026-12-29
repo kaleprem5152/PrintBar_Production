@@ -41,12 +41,12 @@ export function relTime(d: string | Date | null | undefined, now = Date.now()): 
   const s = Math.round((now - new Date(d).getTime()) / 1000);
   if (s < 0) return "just now";
   if (s < 10) return "just now";
-  if (s < 60) return `${s}s ago`;
+  if (s < 60) return `${s} sec ago`;
   const m = Math.round(s / 60);
-  if (m < 60) return `${m}m ago`;
+  if (m < 60) return `${m} min ago`;
   const h = Math.round(m / 60);
-  if (h < 48) return `${h}h ago`;
-  return `${Math.round(h / 24)}d ago`;
+  if (h < 48) return h === 1 ? "1 hour ago" : `${h} hours ago`;
+  return `${Math.round(h / 24)} days ago`;
 }
 
 export function pct(n: number, d: number, digits = 0): string {

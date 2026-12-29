@@ -38,27 +38,27 @@ export default function Selfies() {
   };
 
   return (
-    <div className="space-y-4">
-      <PageHeader title="Selfies" subtitle={data ? `${num(data.rows.length)} ${data.rows.length === 1 ? "photo" : "photos"}, ${mb(data.usedBytes)} of ${mb(data.limitBytes)} used` : "Photos sent from the landing page"}
+    <div className="space-y-6">
+      <PageHeader title="Selfies" subtitle={data ? `${num(data.rows.length)} ${data.rows.length === 1 ? "photo" : "photos"} from customers. ${mb(data.usedBytes)} of ${mb(data.limitBytes)} space used.` : "Photos customers sent from your website."}
         actions={<UpdatedAt updatedAt={updatedAt} refreshing={refreshing} onRefresh={reload} failed={!!error} />} />
-      <Notice tone="info" title="Everyone here agreed to advertising use">Each person confirmed that everyone in the photo agrees to PrintBar using it in advertisements. If someone sends their code and asks for removal, delete the photo here and stop using it.</Notice>
+      <Notice tone="info" title="You can use these in your advertisements">The person who sent each photo confirmed that everyone in it agrees. If someone sends their code and asks you to remove it, delete the photo and stop using it.</Notice>
       <Card>
-        <SearchInput value={q} onChange={(v) => { setQ(v); setShown(STEP); }} placeholder="Search selfie code" />
+        <SearchInput value={q} onChange={(v) => { setQ(v); setShown(STEP); }} placeholder="Search photo code" />
         <div className="mt-4">
           {error && !data ? <ErrorState error={error} retry={reload} /> : loading && !data ? <Skeleton className="h-64" /> : rows.length === 0 ? (
-            <EmptyState icon="camera" title={code ? "No selfie has this code" : "No selfies yet"} hint={code ? "Check the code and try again." : "Photos appear here when people upload them on the landing page."} />
+            <EmptyState icon="camera" title={code ? "No selfie has this code" : "No selfies yet"} hint={code ? "Check the code and try again." : "Photos appear here when people send them on the website."} />
           ) : (
             <ul className="grid grid-cols-2 gap-4 sm:grid-cols-3 xl:grid-cols-4">
               {rows.slice(0, shown).map((s) => (
                 <li key={s.name}>
-                  <a href={photoUrl(s)} target="_blank" rel="noreferrer" aria-label={`Open selfie ${s.code}`} className={cx("block rounded-lg", FOCUS)}>
+                  <a href={photoUrl(s)} target="_blank" rel="noreferrer" aria-label={`Open selfie ${s.code}`} className={cx("block rounded-2xl", FOCUS)}>
                     {/* eslint-disable-next-line @next/next/no-img-element -- private photo behind the admin login */}
-                    <img src={photoUrl(s)} alt={`Selfie ${s.code}`} loading="lazy" className="aspect-[1296/1804] w-full rounded-lg bg-slate-100 object-contain" />
+                    <img src={photoUrl(s)} alt={`Selfie ${s.code}`} loading="lazy" className="aspect-[1296/1804] w-full rounded-2xl bg-paper-2 object-contain" />
                   </a>
-                  <p className="mt-2 font-mono text-[13px] font-medium text-slate-900">{s.code}</p>
-                  <p className="text-xs text-slate-500">{dateTime(s.takenAt)}</p>
+                  <p className="mt-3 text-[15.5px] font-semibold text-ink">{s.code}</p>
+                  <p className="text-[13.5px] text-mute">{dateTime(s.takenAt)}</p>
                   <div className="mt-1.5 flex flex-wrap gap-1.5">
-                    <a href={`${photoUrl(s)}?download`} className={cx("inline-flex min-h-9 items-center gap-2 rounded-md px-3 text-[13px] font-medium text-slate-800 ring-1 ring-inset ring-slate-300 hover:bg-slate-50", FOCUS)}>
+                    <a href={`${photoUrl(s)}?download`} className={cx("inline-flex min-h-11 items-center gap-2 rounded-full border border-ink/15 bg-white px-4 text-[14.5px] font-semibold text-ink hover:border-ink/35", FOCUS)}>
                       <Icon name="download" className="h-4 w-4" /> Download
                     </a>
                     {canDelete && <Button size="sm" variant="ghost" loading={deleting === s.name} disabled={deleting !== null} onClick={() => void remove(s)}>Delete</Button>}

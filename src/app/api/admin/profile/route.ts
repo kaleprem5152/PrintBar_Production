@@ -12,7 +12,7 @@ export const PATCH = route(null, async ({ user, ip, body }) => {
   const name = str(b.name, "Name", { min: 2, max: 80 });
   await db.update(adminUsers).set({ name }).where(eq(adminUsers.id, user.id));
   await audit({ user, ip }, "profile.update", "user", user.id, { name });
-  return { ok: true, message: "Profile updated" };
+  return { ok: true, message: "Your name is saved" };
 });
 
 export const POST = route(null, async ({ user, ip, body }) => {

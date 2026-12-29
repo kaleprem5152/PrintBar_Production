@@ -26,6 +26,6 @@ export const POST = route<{ id: string }>("alerts.manage", async ({ params, user
   await audit({ user, ip }, `alert.${action}`, "alert", id, { type: a.type, printer: a.printerId, kiosk: a.kioskId });
   return {
     ok: true,
-    message: action === "resolve" ? "Marked resolved. If the hardware condition persists, the next agent report will raise it again." : action === "acknowledge" ? "Acknowledged" : "Reopened",
+    message: action === "resolve" ? "Marked as fixed. If the problem is still there, the alert comes back." : action === "acknowledge" ? "Your team can see that you are on it" : "Alert is open again",
   };
 });

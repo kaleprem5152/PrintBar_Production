@@ -38,37 +38,37 @@ export const REFUND_STATUS: Record<string, { label: string; tone: Tone }> = {
 
 export type Severity = "critical" | "warning" | "info";
 export const SEVERITY: Record<Severity, { label: string; tone: Tone; rank: number }> = {
-  critical: { label: "Critical", tone: "red", rank: 3 },
-  warning: { label: "Warning", tone: "amber", rank: 2 },
-  info: { label: "Info", tone: "blue", rank: 1 },
+  critical: { label: "Urgent", tone: "red", rank: 3 },
+  warning: { label: "Needs attention", tone: "amber", rank: 2 },
+  info: { label: "For your information", tone: "blue", rank: 1 },
 };
 
 export const ALERT_TYPES: Record<string, { label: string; severity: Severity; action: string }> = {
-  paper_out: { label: "Paper out", severity: "critical", action: "Load up to 250 sheets in the paper tray, then press resume on the printer. Mark the tray as refilled in PrintBar." },
-  paper_low: { label: "Low paper", severity: "warning", action: "Top up the paper tray soon. Check the paper stock in Inventory and reorder if needed." },
-  paper_jam: { label: "Paper jam", severity: "critical", action: "Open the rear and front covers, remove jammed sheets carefully, close covers and send a test print. Do not clear the queue until the jam is cleared." },
-  printer_disconnected: { label: "Printer disconnected", severity: "critical", action: "Check the USB/network cable and printer power. If the printer is on, restart the printing service from the kiosk page." },
-  toner_low: { label: "Toner low", severity: "warning", action: "Order a replacement cartridge. Print quality may degrade; plan to swap within a few days." },
-  ink_low: { label: "Ink low", severity: "warning", action: "Order replacement ink. Avoid colour jobs if the colour level is critically low." },
-  drum_warning: { label: "Drum warning", severity: "warning", action: "Drum is near end of life. Schedule a drum replacement and log it as a maintenance record." },
-  printer_error: { label: "Printer error", severity: "critical", action: "Open the CUPS queue and diagnostics for details. Power-cycle the printer if the error persists." },
-  pi_offline: { label: "Raspberry Pi offline", severity: "critical", action: "Check Pi power and network. If the kiosk has a UPS, check its status. Restart the kiosk agent remotely once it is back." },
-  kiosk_offline: { label: "Kiosk offline", severity: "critical", action: "No heartbeat received. Check mains power, router and mobile data. On-site visit may be needed." },
-  power_warning: { label: "Power warning", severity: "warning", action: "UPS reports battery or mains issues. Verify mains supply and UPS battery health." },
-  network_issue: { label: "Network issue", severity: "warning", action: "Kiosk reports unstable connectivity. Check Wi-Fi signal / router; consider switching to Ethernet or backup LTE." },
-  thermal_warning: { label: "Kiosk cooling or paper flap fault", severity: "warning", action: "Check the cabinet fans, the cabinet temperature sensor and enclosure airflow (the fault text names the problem). For a flap fault, look for paper or an object in the flap and check the paper sensor. If cabinet temperature stays at 45 C or CPU at 75 C or above, power the kiosk down and inspect it on site." },
-  info: { label: "Information", severity: "info", action: "No action required." },
+  paper_out: { label: "No paper", severity: "critical", action: "Put paper in the tray, then press Start on the printer if it asks. After that, press Add paper in PrintBar." },
+  paper_low: { label: "Paper is low", severity: "warning", action: "Add paper to the tray soon. Check how many sheets you have in store and buy more if needed." },
+  paper_jam: { label: "Paper is stuck", severity: "critical", action: "Open the front and back covers and pull the stuck paper out slowly. Close the covers and print a test page." },
+  printer_disconnected: { label: "Printer is not connected", severity: "critical", action: "Check that the printer is switched on and its cable is pushed in. If it is on, restart printing from the Kiosks page." },
+  toner_low: { label: "Black toner is low", severity: "warning", action: "Buy a new toner cartridge and change it in the next few days. Prints may look faded until then." },
+  ink_low: { label: "Ink is low", severity: "warning", action: "Buy new ink. If the ink is very low, stop colour prints until you change it." },
+  drum_warning: { label: "Printer drum is getting old", severity: "warning", action: "The drum will need changing soon. Call your printer technician, and write the change down as a repair." },
+  printer_error: { label: "Printer has a problem", severity: "critical", action: "Switch the printer off, wait 10 seconds and switch it on again. If the problem stays, call your technician." },
+  pi_offline: { label: "Kiosk computer is off", severity: "critical", action: "Check that the kiosk has power and internet. When it is back, restart printing from the Kiosks page." },
+  kiosk_offline: { label: "Kiosk is not connected", severity: "critical", action: "Check the main power, the internet router and the mobile data. Someone may need to visit the kiosk." },
+  power_warning: { label: "Power problem", severity: "warning", action: "Check the main power supply and the backup battery (UPS)." },
+  network_issue: { label: "Internet is weak", severity: "warning", action: "Check the Wi-Fi signal and restart the router. If it keeps happening, use a network cable or a backup SIM." },
+  thermal_warning: { label: "Kiosk is too hot, or the paper flap has a problem", severity: "warning", action: "Read the message above to see which one it is. Too hot: check that both fans are running and nothing blocks the air. If the cabinet stays at 45 °C or more, or the computer at 75 °C or more, switch the kiosk off and have it checked. Paper flap: remove any paper or object stuck in it and check the paper sensor." },
+  info: { label: "Information", severity: "info", action: "You do not need to do anything." },
 };
 
 export const NOTIFICATION_TYPES: Record<string, string> = {
-  printer_offline: "Printer offline",
-  paper_out: "Paper out",
-  low_consumable: "Low consumable",
-  print_failure: "Print failures",
-  payment_failure: "Payment failures",
-  refund_update: "Refund updates",
-  pi_offline: "Raspberry Pi disconnection",
-  kiosk_offline: "Kiosk offline",
+  printer_offline: "Printer not connected",
+  paper_out: "No paper",
+  low_consumable: "Paper or ink is low",
+  print_failure: "Orders that did not print",
+  payment_failure: "Payments that did not work",
+  refund_update: "Money returned to customers",
+  pi_offline: "Kiosk computer is off",
+  kiosk_offline: "Kiosk not connected",
 };
 
 export const ALERT_TO_NOTIFICATION: Record<string, string> = {

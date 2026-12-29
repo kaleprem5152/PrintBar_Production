@@ -70,7 +70,7 @@ export const PATCH = route("users.manage", async ({ user, ip, body }) => {
   if (id === user.id && (patch.role || patch.active === false)) throw new ApiError(400, "You can't change your own role or deactivate yourself");
   if ((patch.role && patch.role !== "super_admin" && target.role === "super_admin") || (patch.active === false && target.role === "super_admin")) {
     const supers = await db.select({ id: adminUsers.id }).from(adminUsers).where(and(eq(adminUsers.role, "super_admin"), eq(adminUsers.active, true), ne(adminUsers.id, id)));
-    if (!supers.length) throw new ApiError(409, "At least one active Super Admin is required");
+    if (!supers.length) throw new ApiError(409, "Keep at least one active owner");
   }
   if (!Object.keys(patch).length) throw new ApiError(400, "Nothing to update");
   await db.update(adminUsers).set(patch).where(eq(adminUsers.id, id));
@@ -100,14 +100,14 @@ export const PUT = route("users.manage", async ({ user, ip, body }) => {
   requireSuperAdmin(user, "Editing role permissions");
   const b = await body();
   const role = oneOf(b.role, "Role", roleKeys);
-  if (role === "super_admin") throw new ApiError(400, "Super Admin permissions can't be reduced");
+  if (role === "super_admin") throw new ApiError(400, "The owner can always do everything");
   const perms = (Array.isArray(b.permissions) ? b.permissions : []).filter((p: string) => ALL_PERMISSIONS.includes(p as Permission));
   const overrides = await getSetting<Record<string, string[]>>("role_permissions", {});
   const before = (await allRolePermissions())[role];
   overrides[role] = perms;
   await setSetting("role_permissions", overrides, user.name);
   await audit({ user, ip }, "role.permissions", "role", role, { before, after: perms });
-  return { ok: true, message: `${ROLES[role]} permissions updated. Applies on the next request.` };
+  return { ok: true, message: `Saved. This changes what ${ROLES[role]} can do from now on.` };
 });
 
 void desc; void gt;

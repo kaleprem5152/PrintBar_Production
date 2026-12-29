@@ -2,12 +2,12 @@
 
 import { useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useState } from "react";
-import { NOTIFICATION_TYPES, SEVERITY, type Severity } from "@/lib/constants";
+import { ALERT_TYPES, NOTIFICATION_TYPES, SEVERITY, type Severity } from "@/lib/constants";
 import { api, qs, useApi, useCan, useDebounced, useMe } from "@/lib/client";
 import { pushRegistration, subscribeDevice, withTimeout } from "@/lib/push-client";
-import { dateTime, relTime } from "@/lib/format";
+import { relTime } from "@/lib/format";
 import { AlertRow, type Row } from "../domain";
-import { Badge, Button, Card, EmptyState, ErrorState, Field, FOCUS, Icon, Input, Modal, Notice, PageHeader, Pagination, SearchInput, Segmented, Select, Skeleton, StaleBanner, Tabs, Toggle, UpdatedAt, cx, toTone, usePage, useUi } from "../ui";
+import { Badge, Button, Card, EmptyState, ErrorState, Field, FOCUS, Icon, Input, Modal, Notice, PageHeader, Pagination, SearchInput, Segmented, Select, Skeleton, StaleBanner, Tabs, Toggle, UpdatedAt, cx, usePage, useUi } from "../ui";
 
 type Tab = "alerts" | "inbox" | "prefs";
 
@@ -17,9 +17,9 @@ export default function Notifications() {
   const [tab, setTab] = useState<Tab>(want === "inbox" || want === "prefs" ? want : "alerts");
   const { me } = useMe();
   return (
-    <div className="space-y-4">
-      <PageHeader title="Notifications and alerts" subtitle="Hardware alerts, event notifications and your delivery preferences" />
-      <Tabs<Tab> label="Notification views" value={tab} onChange={setTab} tabs={[{ value: "alerts", label: "Hardware alerts", badge: me?.alerts.total || undefined }, { value: "inbox", label: "Notification centre", badge: me?.unread || undefined }, { value: "prefs", label: "Preferences" }]} />
+    <div className="space-y-6">
+      <PageHeader title="Alerts" subtitle="Problems at your kiosk, and messages about your orders." />
+      <Tabs<Tab> label="Sections" value={tab} onChange={setTab} tabs={[{ value: "alerts", label: "Problems", badge: me?.alerts.total || undefined }, { value: "inbox", label: "Messages", badge: me?.unread || undefined }, { value: "prefs", label: "Choose alerts" }]} />
       {tab === "alerts" && <Alerts initialSeverity={sp.get("severity") ?? ""} />}
       {tab === "inbox" && <Inbox />}
       {tab === "prefs" && <NotificationPrefs />}
@@ -40,7 +40,6 @@ function Alerts({ initialSeverity }: { initialSeverity: string }) {
   const [resolving, setResolving] = useState<Row | null>(null);
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState<number | null>(null);
-  const [open, setOpen] = useState<number | null>(null);
 
   const act = async (a: Row, action: string, n?: string) => {
     setBusy(a.id);
@@ -53,57 +52,45 @@ function Alerts({ initialSeverity }: { initialSeverity: string }) {
 
   if (error && !data) return <Card><ErrorState error={error} retry={reload} /></Card>;
   return (
-    <div className="space-y-3">
-      <div className="grid grid-cols-3 gap-3">
-        {(["critical", "warning", "info"] as Severity[]).map((s) => (
-          <button key={s} type="button" aria-pressed={severity === s} onClick={() => setSeverity(severity === s ? "" : s)}
-            className={cx("rounded-lg border bg-white p-3 text-left", FOCUS, severity === s ? "border-blue-600 ring-2 ring-blue-600/20" : "border-slate-200 hover:border-slate-300")}>
-            <p className="text-xs font-medium text-slate-500">{SEVERITY[s].label} (open)</p>
-            <p className={cx("mt-1 text-xl font-semibold tabular", s === "critical" && count(s) > 0 ? "text-red-700" : "text-slate-900")}>{count(s)}</p>
-          </button>
-        ))}
-      </div>
+    <div className="space-y-5">
       <StaleBanner error={data ? error : null} updatedAt={updatedAt} retry={reload} />
-      <Card padded={false}>
-        <div className="flex flex-col gap-2 border-b border-slate-100 p-4 md:flex-row md:items-center">
-          <Segmented label="Alert status" value={status} onChange={setStatus} options={[{ value: "active", label: "Active" }, { value: "resolved", label: "History" }, { value: "all", label: "All" }]} />
-          <SearchInput value={q} onChange={setQ} placeholder="Search printer, kiosk or text" />
-          <div className="md:ml-auto"><UpdatedAt updatedAt={updatedAt} refreshing={refreshing} onRefresh={reload} failed={!!error} /></div>
-        </div>
-        <div className="space-y-3 p-4">
-          {loading && !data ? <div aria-busy="true"><Skeleton className="h-24" /></div> : !data?.rows.length ? (
-            <EmptyState icon="checkCircle" title={status === "active" ? "No active alerts" : "No alerts found"} hint={status === "active" ? "No hardware condition is currently raised." : undefined} />
-          ) : data.rows.map((a: Row) => (
-            <AlertRow key={a.id} a={a}>
-              {a.status === "resolved" && <p className="mt-1 text-xs text-slate-500">Resolved by {a.resolvedBy}, {relTime(a.resolvedAt)}{a.resolutionNote ? `: ${a.resolutionNote}` : ""}</p>}
-              {a.status === "acknowledged" && <p className="mt-1 text-xs text-slate-500">Acknowledged by {a.acknowledgedBy}, {relTime(a.acknowledgedAt)}</p>}
-              <button type="button" aria-expanded={open === a.id} onClick={() => setOpen(open === a.id ? null : a.id)} className={cx("mt-2 inline-flex min-h-9 items-center gap-1 rounded text-[13px] font-medium text-blue-700", FOCUS)}>
-                {open === a.id ? "Hide" : "Suggested action"} <Icon name={open === a.id ? "chevronUp" : "chevronDown"} className="h-3.5 w-3.5" />
-              </button>
-              {open === a.id && (
-                <div className="mt-1 rounded-md bg-white p-3 text-[13px] text-slate-700 ring-1 ring-slate-200">
-                  <p className="font-medium text-slate-900">What to do</p>
-                  <p className="mt-0.5">{a.suggestedAction ?? "No suggestion recorded."}</p>
-                  <p className="mt-2 text-xs text-slate-500">Raised {dateTime(a.createdAt)}, source {a.source ?? "unknown"}{a.printerId ? `, printer ${a.printerId}` : ""}{a.kioskId ? `, kiosk ${a.kioskId}` : ""}</p>
-                </div>
-              )}
-              {can("alerts.manage") && a.status !== "resolved" && (
-                <div className="mt-3 flex flex-wrap gap-2">
-                  {a.status === "open" && <Button size="sm" icon="check" loading={busy === a.id} onClick={() => act(a, "acknowledge")}>Acknowledge</Button>}
-                  <Button size="sm" variant="primary" onClick={() => { setResolving(a); setNote(""); }}>Resolve</Button>
-                </div>
-              )}
-              {can("alerts.manage") && a.status === "resolved" && <Button size="sm" className="mt-2" loading={busy === a.id} onClick={() => act(a, "reopen")}>Reopen</Button>}
-            </AlertRow>
+      <div className="flex flex-col gap-3 md:flex-row md:items-center">
+        <Segmented label="Show" value={status} onChange={setStatus} options={[{ value: "active", label: "Now" }, { value: "resolved", label: "Fixed" }, { value: "all", label: "All" }]} />
+        <SearchInput value={q} onChange={setQ} placeholder="Search alerts" />
+        <Select aria-label="How serious" value={severity} onChange={(e) => setSeverity(e.target.value)} className="md:w-60">
+          <option value="">All levels</option>
+          {(["critical", "warning", "info"] as Severity[]).map((s) => <option key={s} value={s}>{SEVERITY[s].label} ({count(s)} now)</option>)}
+        </Select>
+        <div className="md:ml-auto"><UpdatedAt updatedAt={updatedAt} refreshing={refreshing} onRefresh={reload} failed={!!error} /></div>
+      </div>
+      {loading && !data ? <Skeleton className="h-40 rounded-[24px]" /> : !data?.rows.length ? (
+        <Card><EmptyState icon="checkCircle" title={status === "active" ? "Everything is fine" : "No alerts here"} hint={status === "active" ? "There is nothing to fix right now." : undefined} /></Card>
+      ) : (
+        <ul className="space-y-4">
+          {data.rows.map((a: Row) => (
+            <li key={a.id}><Card>
+              <AlertRow a={a}>
+                {a.status !== "resolved" && (ALERT_TYPES[a.type]?.action ?? a.suggestedAction) && <p className="mt-4 rounded-2xl bg-paper px-4 py-3 text-[15.5px] leading-relaxed text-ink"><b className="font-semibold">What to do: </b>{ALERT_TYPES[a.type]?.action ?? a.suggestedAction}</p>}
+                {a.status === "resolved" && <p className="mt-2 text-[14.5px] text-mute">Fixed by {a.resolvedBy}, {relTime(a.resolvedAt)}{a.resolutionNote ? `. ${a.resolutionNote}` : ""}</p>}
+                {a.status === "acknowledged" && <p className="mt-2 text-[14.5px] text-mute">{a.acknowledgedBy} is on it, since {relTime(a.acknowledgedAt)}</p>}
+                {can("alerts.manage") && (
+                  <div className="mt-4 flex flex-wrap gap-2">
+                    {a.status !== "resolved" && <Button size="sm" variant="primary" onClick={() => { setResolving(a); setNote(""); }}>It is fixed</Button>}
+                    {a.status === "open" && <Button size="sm" loading={busy === a.id} onClick={() => act(a, "acknowledge")}>I am on it</Button>}
+                    {a.status === "resolved" && <Button size="sm" loading={busy === a.id} onClick={() => act(a, "reopen")}>Not fixed yet</Button>}
+                  </div>
+                )}
+              </AlertRow>
+            </Card></li>
           ))}
-        </div>
-        {data && <Pagination page={data.page} size={data.size} total={data.total} onPage={setPage} />}
-      </Card>
-      <Modal open={!!resolving} onClose={() => setResolving(null)} title="Resolve alert" size="sm"
-        footer={<><Button onClick={() => setResolving(null)}>Cancel</Button><Button variant="primary" loading={busy === resolving?.id} onClick={() => resolving && act(resolving, "resolve", note)}>Mark resolved</Button></>}>
-        <p className="mb-3 text-[13px] text-slate-600">{resolving?.title}</p>
-        <Field label="Resolution note" hint="Optional. Recorded in the alert history and the audit log."><Input value={note} onChange={(e) => setNote(e.target.value)} maxLength={200} placeholder="For example: cleared jam, test print OK" /></Field>
-        <p className="mt-3 text-xs text-slate-500">If the hardware condition is still present, the next kiosk report raises the alert again.</p>
+        </ul>
+      )}
+      {data && data.total > data.size && <Pagination page={data.page} size={data.size} total={data.total} onPage={setPage} />}
+      <Modal open={!!resolving} onClose={() => setResolving(null)} title="Is it fixed?" size="sm"
+        footer={<><Button onClick={() => setResolving(null)}>Not yet</Button><Button variant="primary" loading={busy === resolving?.id} onClick={() => resolving && act(resolving, "resolve", note)}>Yes, it is fixed</Button></>}>
+        <p className="mb-4 text-[16px] font-semibold text-ink">{resolving?.title}</p>
+        <Field label="What did you do? (optional)"><Input value={note} onChange={(e) => setNote(e.target.value)} maxLength={200} placeholder="For example: removed the stuck paper" /></Field>
+        <p className="mt-3 text-[14.5px] text-mute">If the problem is still there, the alert comes back by itself.</p>
       </Modal>
     </div>
   );
@@ -124,38 +111,38 @@ function Inbox() {
     try { await api("/api/admin/notifications", { method: "POST", body: { action: "read", id: n.id } }); reload(); reloadMe(); } catch (e) { toast("error", (e as Error).message); }
   };
   const readAll = async () => {
-    if (!(await confirm({ title: "Mark all notifications as read?", message: "Every unread notification on your account is marked read, including ones not shown on this page.", confirmLabel: "Mark all read", tone: "primary" }))) return;
+    if (!(await confirm({ title: "Mark all messages as read?", message: "This also covers older messages on other pages.", confirmLabel: "Mark all as read", tone: "primary" }))) return;
     setBusy(true);
-    try { await api("/api/admin/notifications", { method: "POST", body: { action: "read_all" } }); toast("success", "All notifications marked as read"); reload(); reloadMe(); } catch (e) { toast("error", (e as Error).message); } finally { setBusy(false); }
+    try { await api("/api/admin/notifications", { method: "POST", body: { action: "read_all" } }); toast("success", "All messages marked as read"); reload(); reloadMe(); } catch (e) { toast("error", (e as Error).message); } finally { setBusy(false); }
   };
 
   if (error && !data) return <Card><ErrorState error={error} retry={reload} /></Card>;
   return (
-    <div className="space-y-3">
+    <div className="space-y-4">
       <StaleBanner error={data ? error : null} updatedAt={updatedAt} retry={reload} />
       <Card padded={false}>
-        <div className="flex flex-col gap-2 border-b border-slate-100 p-4 sm:flex-row sm:items-center">
-          <Segmented label="Read state" value={unread ? "unread" : "all"} onChange={(v) => setUnread(v === "unread")} options={[{ value: "all", label: "All" }, { value: "unread", label: "Unread" }]} />
-          <Select aria-label="Type" value={type} onChange={(e) => setType(e.target.value)} className="sm:w-56"><option value="">All types</option>{Object.entries(NOTIFICATION_TYPES).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</Select>
+        <div className="flex flex-col gap-2 border-b border-line/70 p-4 sm:flex-row sm:items-center">
+          <Segmented label="Show" value={unread ? "unread" : "all"} onChange={(v) => setUnread(v === "unread")} options={[{ value: "all", label: "All" }, { value: "unread", label: "Unread" }]} />
+          <Select aria-label="About" value={type} onChange={(e) => setType(e.target.value)} className="sm:w-56"><option value="">About anything</option>{Object.entries(NOTIFICATION_TYPES).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</Select>
           <div className="flex items-center gap-2 sm:ml-auto">
             <UpdatedAt updatedAt={updatedAt} refreshing={refreshing} onRefresh={reload} failed={!!error} />
-            <Button size="sm" icon="check" loading={busy} onClick={readAll}>Mark all read</Button>
+            <Button size="sm" icon="check" loading={busy} onClick={readAll}>Mark all as read</Button>
           </div>
         </div>
-        {loading && !data ? <div className="p-4" aria-busy="true"><Skeleton className="h-16" /></div> : !data?.rows.length ? <EmptyState icon="bell" title={unread ? "You are all caught up" : "No notifications"} /> : (
-          <ul className="divide-y divide-slate-100">
+        {loading && !data ? <div className="p-4" aria-busy="true"><Skeleton className="h-16" /></div> : !data?.rows.length ? <EmptyState icon="bell" title={unread ? "No new messages" : "No messages yet"} /> : (
+          <ul className="divide-y divide-line/70">
             {data.rows.map((n: Row) => (
               <li key={n.id}>
                 <button type="button" aria-label={`${n.read ? "" : "Unread: "}${n.title}${n.link ? ". Opens the related page" : ""}`}
                   onClick={async () => { await markRead(n); if (typeof n.link === "string" && n.link.startsWith("/admin")) router.push(n.link); }}
-                  className={cx("flex min-h-16 w-full items-start gap-3 px-4 py-3 text-left hover:bg-slate-50", FOCUS, !n.read && "bg-blue-50/50")}>
-                  <span className={cx("mt-1.5 h-2 w-2 shrink-0 rounded-full", n.read ? "bg-transparent" : "bg-blue-600")} aria-hidden />
+                  className={cx("flex min-h-16 w-full items-start gap-4 px-5 py-4 text-left md:px-6 hover:bg-paper", FOCUS)}>
+                  <span className={cx("grid h-10 w-10 shrink-0 place-items-center rounded-2xl", n.read ? "bg-paper-2 text-mute" : "bg-ink text-white")} aria-hidden><Icon name="bell" className="h-[18px] w-[18px]" /></span>
                   <span className="min-w-0 flex-1">
-                    <span className="flex flex-wrap items-center gap-2"><span className={cx("text-[13px] text-slate-900", !n.read && "font-semibold")}>{n.title}</span><Badge tone={toTone(SEVERITY[n.severity as Severity]?.tone)}>{NOTIFICATION_TYPES[n.type] ?? n.type}</Badge></span>
-                    {n.body && <span className="mt-0.5 block text-[13px] text-slate-600">{n.body}</span>}
-                    <span className="mt-0.5 block text-xs text-slate-500">{relTime(n.createdAt)}</span>
+                    <span className={cx("block text-[16px] text-ink", !n.read && "font-semibold")}>{n.title}</span>
+                    {n.body && <span className="mt-0.5 block text-[15px] text-ink/70">{n.body}</span>}
+                    <span className="mt-0.5 block text-[13.5px] text-mute">{relTime(n.createdAt)}</span>
                   </span>
-                  {n.link && <Icon name="chevronRight" className="mt-1 h-4 w-4 text-slate-400" />}
+                  {n.link && <Icon name="chevronRight" className="mt-1 h-4 w-4 text-mute" />}
                 </button>
               </li>
             ))}
@@ -191,14 +178,14 @@ function PushCard({ onRegistered }: { onRegistered: () => void }) {
   const enable = async () => {
     setBusy(true);
     try {
-      if (!data?.vapidPublicKey) throw new Error("The backend has no VAPID keys configured, so push cannot be enabled yet.");
+      if (!data?.vapidPublicKey) throw new Error("Phone alerts are not set up on the server yet.");
       const p = await Notification.requestPermission();
       setSt((s) => ({ ...s, perm: p }));
-      if (p !== "granted") throw new Error("Permission was not granted. Allow notifications in your browser settings.");
+      if (p !== "granted") throw new Error("Your phone did not allow it. Allow notifications for PrintBar in your browser settings.");
       const sub = await subscribeDevice(data.vapidPublicKey);
       await api("/api/admin/push", { method: "POST", body: { subscription: sub.toJSON() } });
       setSt((s) => ({ ...s, endpoint: sub.endpoint }));
-      toast("success", "This device is registered for push");
+      toast("success", "Alerts are on for this device");
       reload();
       onRegistered();
     } catch (e) { toast("error", (e as Error).message); } finally { setBusy(false); }
@@ -210,7 +197,7 @@ function PushCard({ onRegistered }: { onRegistered: () => void }) {
       const sub = await reg.pushManager.getSubscription();
       if (sub) { await api("/api/admin/push", { method: "DELETE", body: { endpoint: sub.endpoint } }); await sub.unsubscribe(); }
       setSt((s) => ({ ...s, endpoint: null }));
-      toast("info", "Push disabled on this device");
+      toast("info", "Alerts are off on this device");
       reload();
     } catch (e) { toast("error", (e as Error).message); } finally { setBusy(false); }
   };
@@ -222,31 +209,32 @@ function PushCard({ onRegistered }: { onRegistered: () => void }) {
 
   const active = subscribed && data?.backendConfigured && perm === "granted";
   const steps: [string, boolean, string][] = [
-    ["Browser supports push", perm !== "unsupported", perm === "unsupported" ? "Not supported here. On iPhone, add PrintBar Admin to the Home Screen first (iOS 16.4 or later)." : "Supported"],
-    ["Backend push sender configured", !!data?.backendConfigured, data ? (data.backendConfigured ? "VAPID keys present" : "Needs VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY on the server") : error ? "Could not check" : "Checking"],
-    ["Notification permission", perm === "granted", perm === "granted" ? "Granted" : perm === "denied" ? "Blocked in browser settings" : "Not requested yet"],
-    ["This device registered", !!subscribed, subscribed === null ? "Checking" : subscribed ? "Registered" : "Not registered"],
+    ["This browser can show alerts", perm !== "unsupported", perm === "unsupported" ? "Not here. On iPhone, first add PrintBar to the Home Screen, then open it from there." : "Yes"],
+    ["The server can send alerts", !!data?.backendConfigured, data ? (data.backendConfigured ? "Yes" : "Not set up yet. Ask PrintBar support.") : error ? "Could not check" : "Checking"],
+    ["You allowed alerts", perm === "granted", perm === "granted" ? "Yes" : perm === "denied" ? "Blocked in your browser settings" : "Not asked yet"],
+    ["Turned on for this device", !!subscribed, subscribed === null ? "Checking" : subscribed ? "Yes" : "Not yet"],
   ];
   return (
-    <Card title="Mobile push notifications" action={active ? <Badge tone="good" dot>Active</Badge> : <Badge>Not active</Badge>}>
+    <Card title="Alerts on this device" action={active ? <Badge tone="good" status>On</Badge> : <Badge>Off</Badge>}>
+      <p className="mb-5 text-[15.5px] text-ink/75">Get a message on your phone or computer when something needs you, even when this page is closed.</p>
       <ul className="space-y-2.5">
         {steps.map(([t, ok, d]) => (
-          <li key={t} className="flex items-start gap-3 text-[13px]">
-            <Icon name={ok ? "checkCircle" : "xCircle"} className={cx("mt-0.5 h-4 w-4", ok ? "text-emerald-600" : "text-slate-400")} />
-            <div><p className="font-medium text-slate-800">{t}</p><p className="text-slate-500">{d}</p></div>
+          <li key={t} className="flex items-start gap-3 text-[15px]">
+            <Icon name={ok ? "checkCircle" : "xCircle"} className={cx("mt-0.5 h-4 w-4", ok ? "text-ok" : "text-mute")} />
+            <div><p className="font-medium text-ink">{t}</p><p className="text-mute">{d}</p></div>
           </li>
         ))}
       </ul>
-      {subscribed && data && !data.backendConfigured && <div className="mt-3"><Notice tone="warn" title="Registered, but not delivering">Push stays inactive until the server has its VAPID keys. No notifications will arrive yet.</Notice></div>}
+      {subscribed && data && !data.backendConfigured && <div className="mt-3"><Notice tone="warn" title="Alerts cannot reach you yet">The server is not set up to send them. Ask PrintBar support.</Notice></div>}
       <div className="mt-4">
         {!subscribed
-          ? <Button variant="primary" icon="bell" loading={busy} disabled={perm === "unsupported" || perm === "denied" || !data?.backendConfigured} onClick={enable}>Enable push on this device</Button>
+          ? <Button variant="primary" icon="bell" loading={busy} disabled={perm === "unsupported" || perm === "denied" || !data?.backendConfigured} onClick={enable}>Turn on alerts</Button>
           : <div className="flex flex-wrap gap-2">
-              <Button variant="primary" icon="bell" loading={testing} disabled={!data?.backendConfigured} onClick={sendTest}>Send a test</Button>
-              <Button loading={busy} onClick={disable}>Disable on this device</Button>
+              <Button variant="primary" icon="bell" loading={testing} disabled={!data?.backendConfigured} onClick={sendTest}>Send a test alert</Button>
+              <Button loading={busy} onClick={disable}>Turn off</Button>
             </div>}
       </div>
-      <p className="mt-2 text-xs text-slate-500">{data?.deviceCount ?? 0} device(s) registered on your account.</p>
+      <p className="mt-3 text-[14.5px] text-mute">Alerts are on for {data?.deviceCount ?? 0} {data?.deviceCount === 1 ? "device" : "devices"} of yours.</p>
     </Card>
   );
 }
@@ -271,21 +259,21 @@ function PrefsForm({ saved, reload }: { saved: Row; reload: () => void }) {
   // The server turns the push preference on with the device. Unsaved edits stay in the form instead of being reloaded away.
   const onRegistered = () => { if (dirty) setP((d) => ({ ...d, push: true })); else reload(); };
   return (
-    <div className="grid gap-4 lg:grid-cols-2">
+    <div className="grid gap-5 lg:grid-cols-2 lg:items-start">
       <div className="space-y-4">
-        <Card title="Delivery">
-          <Toggle checked={p.inApp} onChange={(v) => setP({ ...p, inApp: v })} label="In-dashboard notifications" hint="Bell icon, notification centre and unread badges" />
-          <Toggle checked={p.push} onChange={(v) => setP({ ...p, push: v })} label="Mobile push notifications" hint="Wanted on my devices (needs the push card to show Active)" />
-          <div className="mt-2"><Field label="Minimum severity"><Select value={p.minSeverity} onChange={(e) => setP({ ...p, minSeverity: e.target.value })}><option value="info">Everything</option><option value="warning">Warnings and critical</option><option value="critical">Critical only</option></Select></Field></div>
+        <Card title="How to tell you">
+          <Toggle checked={p.inApp} onChange={(v) => setP({ ...p, inApp: v })} label="Show messages here" hint="At the bell on top of the page" />
+          <Toggle checked={p.push} onChange={(v) => setP({ ...p, push: v })} label="Send to my phone" hint="Alerts must also be turned on for that device" />
+          <div className="mt-2"><Field label="Which ones"><Select value={p.minSeverity} onChange={(e) => setP({ ...p, minSeverity: e.target.value })}><option value="info">Everything</option><option value="warning">Problems only</option><option value="critical">Only urgent problems</option></Select></Field></div>
         </Card>
-        <Card title="Notify me about">
-          <div className="divide-y divide-slate-100">
+        <Card title="Tell me about">
+          <div className="divide-y divide-line/70">
             {Object.entries(NOTIFICATION_TYPES).map(([k, label]) => <Toggle key={k} checked={!!p.types[k]} onChange={(v) => setP({ ...p, types: { ...p.types, [k]: v } })} label={label} />)}
           </div>
         </Card>
         <div className="flex gap-2">
-          <Button variant="primary" loading={busy} disabled={!dirty} onClick={save}>Save preferences</Button>
-          <Button disabled={!dirty || busy} onClick={() => setP(saved)}>Discard</Button>
+          <Button variant="primary" loading={busy} disabled={!dirty} onClick={save}>Save</Button>
+          <Button disabled={!dirty || busy} onClick={() => setP(saved)}>Undo</Button>
         </div>
       </div>
       <PushCard onRegistered={onRegistered} />

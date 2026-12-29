@@ -2,7 +2,7 @@ import { desc, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { connectivityEvents, deviceCommands, devices, kioskLogs, kiosks, printers } from "@/db/schema";
 import { ApiError, audit, oneOf, route, str } from "@/lib/api";
-import { COMMAND_LABELS, enqueueCommand } from "@/lib/commands";
+import { enqueueCommand } from "@/lib/commands";
 import { parseFanOverride } from "@/lib/fan-command";
 import { getStaleMs, kioskView, printerView } from "@/lib/live";
 import { computeUptime } from "@/lib/uptime";
@@ -51,7 +51,7 @@ export const PATCH = route<{ id: string }>(["kiosks.configure", "kiosks.control"
   if (!Object.keys(patch).length) throw new ApiError(400, "Nothing to update");
   await db.update(kiosks).set(patch).where(eq(kiosks.id, k.id));
   await audit({ user, ip }, "kiosk.config", "kiosk", k.id, { to: patch });
-  return { ok: true, message: "Saved. The kiosk agent and customer app read this state from the backend — it applies on their next sync." };
+  return { ok: true, message: "Saved. The kiosk gets the change in about a minute." };
 });
 
 export const POST = route<{ id: string }>("kiosks.control", async ({ params, user, ip, body }) => {
@@ -73,7 +73,7 @@ export const POST = route<{ id: string }>("kiosks.control", async ({ params, use
   return {
     ok: true,
     message: duplicate
-      ? "The same command is already queued for this kiosk."
-      : `${COMMAND_LABELS[command]} queued. It is delivered when the kiosk agent next polls the backend${kioskView(k).online ? "" : " — the kiosk is currently OFFLINE, so it will wait until it reconnects"}.`,
+      ? "This was already sent. Wait a minute for it to finish."
+      : kioskView(k).online ? "Sent to the kiosk. It happens in about a minute." : "Saved. The kiosk is not connected now, so it happens when it connects again.",
   };
 });

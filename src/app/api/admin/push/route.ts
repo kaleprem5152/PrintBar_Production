@@ -28,7 +28,7 @@ export const POST = route(null, async ({ user, ip, body, req }) => {
     if (!subs.length) throw new ApiError(409, "No device is registered on your account");
     const r = await sendPush(subs, { title: "PrintBar test", body: "Alerts will reach this device.", url: "/admin/notifications?tab=alerts", tag: "test" });
     if (!r.sent) throw new ApiError(502, `The test could not be delivered: ${r.reason ?? "unknown error"}`);
-    return { ok: true, message: `Test sent to ${r.sent} device(s)` };
+    return { ok: true, message: `Test alert sent to ${r.sent} ${r.sent === 1 ? "device" : "devices"}` };
   }
   const sub = b.subscription as { endpoint?: string; keys?: { p256dh?: string; auth?: string } } | undefined;
   const endpoint = str(sub?.endpoint, "endpoint", { max: 1000 });

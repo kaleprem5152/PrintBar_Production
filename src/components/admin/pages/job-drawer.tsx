@@ -3,9 +3,9 @@
 import { useMemo, useState } from "react";
 import { api, useApi, useCan } from "@/lib/client";
 import { dateTime, inr, relTime } from "@/lib/format";
-import { JobBadge, ModeText, PayBadge, paymentBadge, RefundBadge, type Row } from "../domain";
-import { Badge, Button, Drawer, ErrorState, Field, Input, KV, Notice, Select, Skeleton, Textarea, useUi } from "../ui";
-import { isManualReviewJob, toMs } from "../logic";
+import { JobBadge, ModeText, PayBadge, pagesText, paymentBadge, RefundBadge, type Row } from "../domain";
+import { Badge, Button, Drawer, ErrorState, Field, Icon, Input, KV, MoreDetails, Notice, Skeleton, Textarea, useUi } from "../ui";
+import { failureText, isManualReviewJob, toMs } from "../logic";
 
 type TimelineItem = { at: number; label: string; detail?: string; tone: "good" | "bad" | "warn" | "info" | "neutral"; kind: string };
 
@@ -15,27 +15,27 @@ function buildTimeline(data: Row): TimelineItem[] {
     const t = toMs(at as string);
     if (t !== null) items.push({ at: t, kind, label, tone, detail });
   };
-  add(data.job.createdAt, "job", "Job created", "neutral");
+  add(data.job.createdAt, "job", "Order started", "neutral");
   if (data.payment) {
-    add(data.payment.createdAt, "payment", "Payment order created", "neutral", data.payment.orderId);
-    add(data.payment.paidAt, "payment", "Payment confirmed", "good", data.payment.method ? `via ${String(data.payment.method).toUpperCase()}` : undefined);
-    add(data.payment.reconciledAt, "payment", "Payment reconciled with gateway", "info");
+    add(data.payment.createdAt, "payment", "Payment opened", "neutral", data.payment.orderId);
+    add(data.payment.paidAt, "payment", "Customer paid", "good", data.payment.method ? `by ${String(data.payment.method).toUpperCase()}` : undefined);
+    add(data.payment.reconciledAt, "payment", "Payment checked with Cashfree", "info");
     if (data.payment.status === "failed") add(data.payment.createdAt, "payment", "Payment failed", "bad", data.payment.failureReason ?? undefined);
   }
   for (const a of data.attempts as Row[]) {
-    add(a.startedAt, "attempt", `Print attempt #${a.attemptNo} started`, "info", `${a.printerId ?? "no printer"}${a.cupsJobId ? ` · CUPS ${a.cupsJobId}` : ""}`);
-    if (a.endedAt) add(a.endedAt, "attempt", `Attempt #${a.attemptNo} ${a.status}`, a.status === "succeeded" ? "good" : a.status === "failed" ? "bad" : "warn", `${a.pagesPrinted} pages printed${a.error ? ` · ${a.error}` : ""}`);
+    add(a.startedAt, "attempt", `Printing started${a.attemptNo > 1 ? ` (try ${a.attemptNo})` : ""}`, "info", `${a.printerId ?? "no printer"}${a.cupsJobId ? ` · CUPS ${a.cupsJobId}` : ""}`);
+    if (a.endedAt) add(a.endedAt, "attempt", `${a.status === "succeeded" ? "Printing finished" : a.status === "failed" ? "Printing failed" : a.status === "partial" ? "Only some pages printed" : `Printing ${a.status}`}${a.attemptNo > 1 ? ` (try ${a.attemptNo})` : ""}`, a.status === "succeeded" ? "good" : a.status === "failed" ? "bad" : "warn", `${a.pagesPrinted} pages printed${a.error ? ` · ${a.error}` : ""}`);
   }
   for (const r of data.refunds as Row[]) {
-    add(r.createdAt, "refund", `Refund ${r.refundRef} requested`, "warn", `${inr(r.amountPaise)} by ${r.initiatedBy ?? "unknown"}`);
-    if (r.status === "success") add(r.updatedAt ?? r.createdAt, "refund", `Refund ${r.refundRef} confirmed by gateway`, "good");
-    if (r.status === "failed") add(r.updatedAt ?? r.createdAt, "refund", `Refund ${r.refundRef} failed`, "bad", r.gatewayMessage ?? undefined);
+    add(r.createdAt, "refund", "Refund started", "warn", `${inr(r.amountPaise)}, ${r.refundRef}, by ${r.initiatedBy ?? "unknown"}`);
+    if (r.status === "success") add(r.updatedAt ?? r.createdAt, "refund", "Money returned to the customer", "good", r.refundRef);
+    if (r.status === "failed") add(r.updatedAt ?? r.createdAt, "refund", "Refund failed", "bad", r.gatewayMessage ?? r.refundRef);
   }
   for (const l of data.logs as Row[]) add(l.createdAt, "log", l.message, l.level === "error" ? "bad" : l.level === "warn" ? "warn" : "neutral");
   return items.sort((a, b) => a.at - b.at);
 }
 
-const DOT = { good: "bg-emerald-500", bad: "bg-red-500", warn: "bg-amber-500", info: "bg-sky-500", neutral: "bg-slate-400" };
+const DOT = { good: "bg-ok", bad: "bg-bad", warn: "bg-warn", info: "bg-ink", neutral: "bg-ink/30" };
 
 export function JobDrawer({ id, onClose, onChanged }: { id: string | null; onClose: () => void; onChanged?: () => void }) {
   const { data, error, loading, reload } = useApi<Row>(id ? `/api/admin/jobs/${encodeURIComponent(id)}` : null);
@@ -80,188 +80,186 @@ export function JobDrawer({ id, onClose, onChanged }: { id: string | null; onClo
   const total = job ? job.pages * job.copies : 0;
   const reasonOk = reason.trim().length >= 5;
 
+  const h3 = "mb-3 text-[19px] font-semibold tracking-tight text-ink";
+  const canRefund = !!data?.refund.ok && can("refunds.manage");
+  const choose = (v: "printed" | "not_printed") => {
+    setResolution(v);
+    // A ready note the person can change; the server needs a reason for the history.
+    if (!note.trim() || note === NOTES.printed || note === NOTES.not_printed) setNote(NOTES[v]);
+  };
+
   return (
-    <Drawer open={!!id} onClose={close} title={job ? <span className="font-mono">{job.id}</span> : "Job"}
-      subtitle={job && <div className="flex flex-wrap items-center gap-2"><JobBadge s={job.status} /><PayBadge s={job.paymentStatus} /><span className="text-xs text-slate-500">{dateTime(job.createdAt)} ({relTime(job.createdAt)})</span></div>}>
+    <Drawer open={!!id} onClose={close} title={job ? <>{pagesText(total)}, <ModeText mode={job.colorMode} /></> : "Order"}
+      subtitle={job && <p className="text-[15px] text-mute">Order {job.id}, {dateTime(job.createdAt)}</p>}>
       {error && !data ? <ErrorState error={error} retry={reload} /> : loading || !job ? (
         <div className="space-y-3"><Skeleton className="h-8 w-1/2" /><Skeleton className="h-32" /><Skeleton className="h-32" /></div>
       ) : (
-        <div className="space-y-6">
-          {job.errorMessage && <Notice tone="bad" title={`Failure reason: ${job.errorCode ?? "print_error"}`}>{job.errorMessage}</Notice>}
+        <div className="space-y-8 pb-6">
+          <div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-3 rounded-[22px] bg-paper p-5">
+            <div><p className="text-[15px] text-ink/70">{job.paymentStatus === "pending" ? "Price" : "Customer paid"}</p><p className="mt-1 text-[40px] font-semibold leading-none tracking-tight tabular">{inr(job.amountPaise)}</p></div>
+            <div className="flex flex-col items-start gap-1.5 sm:items-end"><JobBadge job={job} /><PayBadge s={data.payment ? paymentBadge(data.payment) : job.paymentStatus} /></div>
+          </div>
 
-          <dl className="grid grid-cols-2 gap-x-4 gap-y-3 md:grid-cols-3">
-            <KV label="Customer ref" mono>{job.customerRef}</KV>
-            <KV label="File">{job.fileName}</KV>
-            <KV label="Mode"><ModeText mode={job.colorMode} /></KV>
-            <KV label="Pages x copies">{job.pages} x {job.copies} = {total}</KV>
-            <KV label="Verified printed">{job.pagesPrinted} of {total}</KV>
-            <KV label="Layout">{job.sided === "double" ? "Double-sided" : "Single-sided"}, {job.pagesPerSheet}-up</KV>
-            <KV label="Assigned printer">{job.printerId ?? "Not assigned"}</KV>
-            <KV label="Kiosk">{job.kioskId ?? "Unknown"}</KV>
-            <KV label="Amount">{inr(job.amountPaise)}</KV>
-          </dl>
-
-          <Notice tone="neutral" title="Customer document">
-            {data.documentPolicy.deleted ? "The uploaded file has been deleted under the retention policy." : `The uploaded file is auto-deleted ${data.documentPolicy.deleteAfterMin} min after processing.`} Admins cannot open customer documents; only metadata is shown.
-          </Notice>
-
-          <section aria-label="Actions">
-            <h3 className="mb-2 text-sm font-semibold text-slate-900">Actions</h3>
-            <div className="grid gap-2 sm:grid-cols-2">
-              <Button variant="secondary" icon="ban" disabled={!data.cancel.ok || !can("jobs.manage")} loading={busy === "cancel"}
-                onClick={async () => { if (await confirm({ title: "Cancel this job?", message: "The job will not be printed. If it was paid, the customer becomes eligible for a refund.", confirmLabel: "Cancel job", tone: "danger" })) void act("cancel"); }}>Cancel job</Button>
-              <Button variant="secondary" icon="refresh" disabled={!can("jobs.manage")} loading={busy === "reconcile"}
-                onClick={async () => { if (await confirm({ title: "Reconcile this job?", message: "Re-checks the job, print attempts and payment records for inconsistencies and applies safe fixes. Findings are shown afterwards.", confirmLabel: "Reconcile", tone: "primary" })) void act("reconcile"); }}>Reconcile records</Button>
-              <Button variant="secondary" icon="undo" disabled={!data.refund.ok || !can("refunds.manage")}
-                onClick={() => { setAmount((data.refund.eligiblePaise / 100).toFixed(2)); setReason("Print failed: refund for unprinted pages"); setRefundOpen((o) => !o); }} aria-expanded={refundOpen}>Refund...</Button>
-            </div>
-            <ul className="mt-2 space-y-1 text-xs text-slate-500">
-              {!data.retry.ok && <li>Retry unavailable: {data.retry.reason}</li>}
-              {!data.cancel.ok && data.cancel.reason && <li>Cancel unavailable: {data.cancel.reason}</li>}
-              {!data.refund.ok && data.refund.blockers?.[0] && <li>Refund unavailable: {data.refund.blockers[0]}</li>}
-              {!can("jobs.manage") && <li>Your role cannot manage jobs (jobs.manage).</li>}
-              {!can("refunds.manage") && <li>Your role cannot issue refunds (refunds.manage).</li>}
-            </ul>
-          </section>
+          {job.errorMessage && !inReview && <Notice tone="bad" title="What went wrong">{failureText(job.errorMessage)}</Notice>}
 
           {inReview && (
-            <section aria-label="Resolve manual review" className="space-y-3 rounded-lg border border-amber-200 bg-amber-50/50 p-4">
-              <h3 className="text-sm font-semibold text-slate-900">Resolve manual review</h3>
-              <p className="text-xs text-slate-600">The kiosk could not prove how many pages printed. Check the physical output, then record what happened. The job is never reprinted automatically.</p>
-              {!can("jobs.manage") ? <p className="text-xs text-slate-500">Your role cannot resolve manual reviews (jobs.manage).</p> : (
+            <section aria-label="Did it print?" className="rounded-[22px] bg-warn-soft p-5">
+              <h3 className="text-[19px] font-semibold tracking-tight text-ink">Did this order print?</h3>
+              <p className="mt-1 text-[15px] leading-relaxed text-ink/75">The kiosk is not sure. Look in the tray or ask the customer, then choose. It will not print again on its own.</p>
+              {!can("jobs.manage") ? <p className="mt-3 text-[15px] text-ink/75">Your account cannot answer this. Ask an admin.</p> : (
                 <>
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <Field label="Outcome" hint={printedBlocked ? "Marking as printed is blocked because a refund exists or is in progress." : undefined}>
-                      <Select value={resolution} onChange={(e) => setResolution(e.target.value as "" | "printed" | "not_printed")}>
-                        <option value="">Choose an outcome</option>
-                        <option value="printed" disabled={printedBlocked}>It was printed (complete the order)</option>
-                        <option value="not_printed">It was not printed (fail the order)</option>
-                      </Select>
-                    </Field>
-                    <Field label="Note (audit trail, at least 10 characters)" error={note && !noteOk ? "At least 10 characters" : undefined}>
-                      <Textarea rows={2} value={note} onChange={(e) => setNote(e.target.value)} maxLength={300} />
-                    </Field>
+                  <div role="group" aria-label="Answer" className="mt-4 grid gap-2 sm:grid-cols-2">
+                    <Button variant={resolution === "printed" ? "primary" : "secondary"} aria-pressed={resolution === "printed"} disabled={printedBlocked} icon="check" onClick={() => choose("printed")}>It printed</Button>
+                    <Button variant={resolution === "not_printed" ? "primary" : "secondary"} aria-pressed={resolution === "not_printed"} icon="x" onClick={() => choose("not_printed")}>It did not print</Button>
                   </div>
-                  {resolveError && <p role="alert" className="text-xs text-red-700">{resolveError}</p>}
-                  <Button variant="primary" icon="check" loading={busy === "resolve_review"} disabled={!resolution || !noteOk} onClick={async () => {
-                    if (!resolution) return;
-                    const printed = resolution === "printed";
-                    const ok = await confirm({
-                      title: printed ? "Mark this order as printed?" : "Mark this order as not printed?",
-                      message: printed
-                        ? <>The order becomes <b>Completed</b>. No refund will be offered for it. This cannot be undone from this console. Note: <i>{note.trim()}</i></>
-                        : <>The order becomes <b>Failed</b> and is eligible for a refund. It will not be reprinted automatically; issue the refund separately. Note: <i>{note.trim()}</i></>,
-                      confirmLabel: printed ? "Mark printed" : "Mark not printed",
-                      tone: "danger",
-                    });
-                    if (!ok) return;
-                    setResolveError(null);
-                    if (await act("resolve_review", { resolution, note: note.trim() }, setResolveError)) { setResolution(""); setNote(""); }
-                  }}>Resolve review</Button>
+                  {printedBlocked && <p className="mt-2 text-[14px] text-ink/70">&quot;It printed&quot; is locked because money is already being returned for this order.</p>}
+                  {resolution && (
+                    <div className="mt-4 space-y-3">
+                      <Field label="Note for the history" error={!noteOk ? "Write at least 10 letters" : undefined}><Textarea rows={2} value={note} onChange={(e) => setNote(e.target.value)} maxLength={300} /></Field>
+                      {resolveError && <p role="alert" className="text-[15px] text-bad">{resolveError}</p>}
+                      <Button variant="primary" loading={busy === "resolve_review"} disabled={!noteOk} onClick={async () => {
+                        const printed = resolution === "printed";
+                        const ok = await confirm({
+                          title: printed ? "Save as printed?" : "Save as not printed?",
+                          message: printed ? "The order is finished and no money is returned. You cannot change this later." : "You can then return the money to the customer. You cannot change this later.",
+                          confirmLabel: printed ? "Yes, it printed" : "Yes, it did not print", tone: "danger",
+                        });
+                        if (!ok) return;
+                        setResolveError(null);
+                        if (await act("resolve_review", { resolution, note: note.trim() }, setResolveError)) { setResolution(""); setNote(""); }
+                      }}>Save answer</Button>
+                    </div>
+                  )}
                 </>
               )}
             </section>
           )}
 
-          {refundOpen && data.refund.ok && (
-            <section aria-label="Refund" className="space-y-3 rounded-lg border border-amber-200 bg-amber-50/50 p-4">
-              <h3 className="text-sm font-semibold text-slate-900">Refund calculation</h3>
-              <dl className="grid grid-cols-2 gap-3 md:grid-cols-4">
-                <KV label="Paid">{inr(data.refund.paidPaise)}</KV>
-                <KV label="Verified printed">{data.refund.printedPages} / {data.refund.totalPages} pages</KV>
-                <KV label="Unprinted pages">{data.refund.unprintedPages}</KV>
-                <KV label="Eligible refund"><b>{inr(data.refund.eligiblePaise)}</b></KV>
-              </dl>
-              <p className="text-xs text-slate-600">Printed pages come from the attempt records below. Eligible = amount x unprinted / total, minus refunds already made or in flight.</p>
-              <div className="grid gap-3 sm:grid-cols-2">
-                <Field label="Refund amount (INR)" hint={`Maximum ${inr(data.refund.eligiblePaise)}. Partial refunds are allowed.`}><Input type="number" inputMode="decimal" step="0.01" min="1" value={amount} onChange={(e) => setAmount(e.target.value)} /></Field>
-                <Field label="Reason (recorded in the audit trail)" error={reason && !reasonOk ? "At least 5 characters" : undefined}><Input value={reason} onChange={(e) => setReason(e.target.value)} maxLength={200} /></Field>
+          <section aria-label="What you can do">
+            <h3 className={h3}>What you can do</h3>
+            <div className="flex flex-wrap gap-2">
+              <Button variant={canRefund && !refundOpen ? "primary" : "secondary"} icon="undo" disabled={!canRefund} aria-expanded={refundOpen}
+                onClick={() => { setAmount((data.refund.eligiblePaise / 100).toFixed(2)); setReason("Print failed: refund for unprinted pages"); setRefundOpen((o) => !o); }}>Return the money</Button>
+              <Button icon="ban" disabled={!data.cancel.ok || !can("jobs.manage")} loading={busy === "cancel"}
+                onClick={async () => { if (await confirm({ title: "Cancel this order?", message: "It will not print. If the customer has paid, you can then return the money.", confirmLabel: "Cancel order", tone: "danger" })) void act("cancel"); }}>Cancel order</Button>
+              <Button icon="refresh" disabled={!can("jobs.manage")} loading={busy === "reconcile"}
+                onClick={async () => { if (await confirm({ title: "Check this order again?", message: "PrintBar compares the print and payment records and fixes what is safe to fix. You see the result here.", confirmLabel: "Check again", tone: "primary" })) void act("reconcile"); }}>Check again</Button>
+            </div>
+            <ul className="mt-3 space-y-1 text-[14.5px] text-mute">
+              {!data.refund.ok && data.refund.blockers?.[0] && <li>Money cannot be returned: {lower(data.refund.blockers[0])}.</li>}
+              {data.refund.ok && !can("refunds.manage") && <li>Your account cannot return money. Ask an admin.</li>}
+              {!data.cancel.ok && data.cancel.reason && <li>Cannot cancel: {lower(data.cancel.reason)}.</li>}
+            </ul>
+
+            {refundOpen && data.refund.ok && (
+              <div className="mt-5 space-y-4 rounded-[22px] border border-line p-5">
+                <h4 className="text-[17px] font-semibold text-ink">Return money to the customer</h4>
+                <p className="text-[15px] leading-relaxed text-ink/75">
+                  The customer paid {inr(data.refund.paidPaise)}. {data.refund.printedPages} of {data.refund.totalPages} pages printed, so you can return up to <b className="font-semibold text-ink">{inr(data.refund.eligiblePaise)}</b>.
+                </p>
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <Field label="How much (₹)"><Input type="number" inputMode="decimal" step="0.01" min="1" value={amount} onChange={(e) => setAmount(e.target.value)} /></Field>
+                  <Field label="Why" error={reason && !reasonOk ? "Write at least 5 letters" : undefined}><Input value={reason} onChange={(e) => setReason(e.target.value)} maxLength={200} /></Field>
+                </div>
+                {!data.gateway && <Notice tone="warn" title="Cashfree is not connected">The refund is only written down. No money moves until Cashfree is connected.</Notice>}
+                <Button variant="primary" loading={busy === "refund"} disabled={!reasonOk} onClick={async () => {
+                  const paise = Math.round(Number(amount) * 100);
+                  if (!(paise >= 100)) return toast("error", "Enter at least ₹1");
+                  if (paise > data.refund.eligiblePaise) return toast("error", `You can return at most ${inr(data.refund.eligiblePaise)}`);
+                  if (await confirm({ title: `Return ${inr(paise)}?`, message: "The money goes back to the customer through Cashfree. You cannot take it back.", confirmLabel: `Return ${inr(paise)}`, tone: "danger" })) {
+                    if (await act("refund", { amountPaise: paise, reason: reason.trim() })) setRefundOpen(false);
+                  }
+                }}>Return the money</Button>
               </div>
-              {!data.gateway && <Notice tone="warn" title="Cashfree is not configured on this backend">The refund is recorded as Requested and is not sent or marked successful until gateway credentials are set and it is reconciled.</Notice>}
-              <Button variant="primary" icon="undo" loading={busy === "refund"} disabled={!reasonOk} onClick={async () => {
-                const paise = Math.round(Number(amount) * 100);
-                if (!(paise >= 100)) return toast("error", "Enter a valid amount (minimum INR 1)");
-                if (paise > data.refund.eligiblePaise) return toast("error", `Amount exceeds the eligible ${inr(data.refund.eligiblePaise)}`);
-                if (await confirm({ title: `Refund ${inr(paise)}?`, message: <>Creates a {paise === data.refund.paidPaise ? "full" : "partial"} refund through Cashfree. It cannot be duplicated and shows as Refunded only after gateway confirmation. Reason: <i>{reason}</i></>, confirmLabel: "Initiate refund", tone: "danger" })) {
-                  if (await act("refund", { amountPaise: paise, reason: reason.trim() })) setRefundOpen(false);
-                }
-              }}>Initiate refund</Button>
-            </section>
-          )}
+            )}
 
-          {findings && (
-            <section aria-label="Reconciliation result" className="rounded-lg border border-slate-200 p-4">
-              <h3 className="mb-2 text-sm font-semibold text-slate-900">Reconciliation result</h3>
-              <ul className="space-y-1.5 text-[13px]">{findings.map((f, i) => <li key={i} className="flex gap-2"><Badge tone={f.level === "ok" ? "good" : f.level === "warn" ? "warn" : f.level === "fixed" ? "info" : "neutral"}>{f.level}</Badge><span className="min-w-0">{f.text}</span></li>)}</ul>
-            </section>
-          )}
-
-          <section aria-label="Payment">
-            <h3 className="mb-2 text-sm font-semibold text-slate-900">Payment</h3>
-            {data.payment ? (
-              <>
-                <dl className="grid grid-cols-2 gap-x-4 gap-y-3 rounded-lg border border-slate-200 p-3 md:grid-cols-3">
-                  <KV label="Order reference" mono>{data.payment.orderId}</KV>
-                  <KV label="Gateway transaction" mono>{data.payment.transactionId ?? "Not recorded"}</KV>
-                  <KV label="Status"><PayBadge s={paymentBadge(data.payment)} /></KV>
-                  <KV label="Method">{data.payment.method ? String(data.payment.method).toUpperCase() : "Not recorded"}</KV>
-                  <KV label="Amount">{inr(data.payment.amountPaise)}</KV>
-                  <KV label="Gateway fee">{inr(data.payment.feePaise)}</KV>
-                  <KV label="Refunded">{inr(data.payment.refundedPaise)}</KV>
-                  <KV label="Paid at">{data.payment.paidAt ? dateTime(data.payment.paidAt) : "Not paid"}</KV>
-                  <KV label="Last reconciled">{data.payment.reconciledAt ? dateTime(data.payment.reconciledAt) : "Never"}</KV>
-                  {data.payment.failureReason && <KV label="Gateway failure">{data.payment.failureReason}</KV>}
-                </dl>
-                {data.refunds.length > 0 && (
-                  <ul className="mt-2 space-y-2">
-                    {data.refunds.map((r: Row) => (
-                      <li key={r.key} className="rounded-md border border-slate-200 p-3 text-[13px]">
-                        <div className="flex flex-wrap items-center justify-between gap-2"><span className="font-mono text-xs">{r.refundRef}</span><RefundBadge s={r.status} /></div>
-                        <p className="mt-1 text-slate-600">{inr(r.amountPaise)} ({r.type}) by {r.initiatedBy ?? "unknown"}, {relTime(r.createdAt)}</p>
-                        <p className="text-xs text-slate-500">{r.reason}{r.gatewayMessage ? `. Gateway: ${r.gatewayMessage}` : ""}</p>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </>
-            ) : can("payments.view") ? <p className="text-[13px] text-slate-500">No payment record exists for this job.</p> : <p className="text-[13px] text-slate-500">Payment details are hidden: your role lacks payments.view.</p>}
-          </section>
-
-          <section aria-label="Print attempts">
-            <h3 className="mb-2 text-sm font-semibold text-slate-900">Print attempts</h3>
-            {data.attempts.length === 0 ? <p className="text-[13px] text-slate-500">No print attempt has started yet.</p> : (
-              <ul className="space-y-2">
-                {data.attempts.map((a: Row) => (
-                  <li key={a.id} className="rounded-md border border-slate-200 p-3 text-[13px]">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="font-medium text-slate-900">Attempt #{a.attemptNo} on {a.printerId ?? "unassigned printer"}</span>
-                      <Badge tone={a.status === "succeeded" ? "good" : a.status === "failed" ? "bad" : a.status === "partial" ? "warn" : "info"} dot>{a.status}</Badge>
-                    </div>
-                    <p className="mt-1 text-xs text-slate-500">{a.pagesPrinted} pages printed. CUPS job {a.cupsJobId ?? "none"}. {dateTime(a.startedAt)}{a.endedAt ? ` to ${dateTime(a.endedAt)}` : ", still running"}</p>
-                    {a.error && <p className="mt-1 text-xs text-red-700">{a.error}</p>}
-                  </li>
-                ))}
-              </ul>
+            {findings && (
+              <div className="mt-5 rounded-[22px] bg-paper p-5">
+                <h4 className="mb-2 text-[17px] font-semibold text-ink">Result of the check</h4>
+                <ul className="space-y-2 text-[15px]">{findings.map((f, i) => <li key={i} className="flex gap-3"><Badge tone={f.level === "ok" ? "good" : f.level === "warn" ? "warn" : "info"}>{f.level === "ok" ? "Fine" : f.level === "warn" ? "Look" : f.level === "fixed" ? "Fixed" : "Note"}</Badge><span className="min-w-0 text-ink/80">{f.text}</span></li>)}</ul>
+              </div>
             )}
           </section>
 
-          <section aria-label="Timeline">
-            <h3 className="mb-2 text-sm font-semibold text-slate-900">Timeline</h3>
-            {timeline.length === 0 ? <p className="text-[13px] text-slate-500">No events recorded.</p> : (
-              <ol className="relative space-y-3 border-l border-slate-200 pl-4">
+          <section aria-label="Order details">
+            <h3 className={h3}>Order details</h3>
+            <dl className="grid grid-cols-2 gap-x-4 gap-y-4">
+              <KV label="File">{job.fileName}</KV>
+              <KV label="Pages printed">{job.pagesPrinted} of {total}</KV>
+              <KV label="Copies">{job.copies}</KV>
+              <KV label="Sides">{job.sided === "double" ? "Both sides" : "One side"}{job.pagesPerSheet > 1 ? `, ${job.pagesPerSheet} pages on each` : ""}</KV>
+              {data.payment && <KV label="Paid by">{data.payment.method ? String(data.payment.method).toUpperCase() : "Not recorded"}</KV>}
+              {data.payment && <KV label="Paid on">{data.payment.paidAt ? dateTime(data.payment.paidAt) : "Not paid"}</KV>}
+            </dl>
+            <p className="mt-4 flex gap-2 text-[14.5px] leading-relaxed text-mute"><Icon name="lock" className="mt-0.5 h-[17px] w-[17px]" />
+              {data.documentPolicy.deleted ? "The customer's file has been deleted. Nobody can open it." : `Nobody can open the customer's file. It is deleted ${data.documentPolicy.deleteAfterMin} minutes after printing.`}
+            </p>
+          </section>
+
+          {data.refunds.length > 0 && (
+            <section aria-label="Money returned">
+              <h3 className={h3}>Money returned</h3>
+              <ul className="divide-y divide-line/70">
+                {data.refunds.map((r: Row) => (
+                  <li key={r.key} className="py-3 text-[15px] first:pt-0">
+                    <div className="flex flex-wrap items-center justify-between gap-2"><span className="text-[17px] font-semibold tabular">{inr(r.amountPaise)}</span><RefundBadge s={r.status} /></div>
+                    <p className="mt-0.5 text-ink/70">{r.reason}</p>
+                    <p className="text-[14px] text-mute">{r.refundRef}, by {r.initiatedBy ?? "unknown"}, {relTime(r.createdAt)}{r.gatewayMessage ? `. Cashfree says: ${r.gatewayMessage}` : ""}</p>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+
+          <section aria-label="What happened">
+            <h3 className={h3}>What happened</h3>
+            {timeline.length === 0 ? <p className="text-[15px] text-mute">Nothing recorded yet.</p> : (
+              <ol className="relative ml-1.5 space-y-4 border-l-2 border-line pl-5">
                 {timeline.map((t, i) => (
                   <li key={i} className="relative">
-                    <span className={`absolute -left-[21px] top-1.5 h-2 w-2 rounded-full ring-2 ring-white ${DOT[t.tone]}`} aria-hidden />
-                    <p className="text-[13px] text-slate-800">{t.label}</p>
-                    <p className="text-xs text-slate-500">{dateTime(new Date(t.at))}{t.detail ? ` · ${t.detail}` : ""}</p>
+                    <span className={`absolute -left-[27px] top-1.5 h-3 w-3 rounded-full ring-4 ring-white ${DOT[t.tone]}`} aria-hidden />
+                    <p className="break-words text-[15.5px] font-medium text-ink">{t.label}</p>
+                    <p className="break-words text-[14px] text-mute">{dateTime(new Date(t.at))}{t.detail ? `, ${t.detail}` : ""}</p>
                   </li>
                 ))}
               </ol>
             )}
-            {data.logs.length >= 200 && <p className="mt-2 text-xs text-slate-500">Showing the first 200 log entries only.</p>}
+            {data.logs.length >= 200 && <p className="mt-2 text-[14px] text-mute">Only the first 200 entries are shown.</p>}
           </section>
+
+          <MoreDetails>
+            <dl className="grid grid-cols-2 gap-x-4 gap-y-4">
+              <KV label="Customer code" mono>{job.customerRef}</KV>
+              <KV label="Kiosk">{job.kioskId ?? "Not known"}</KV>
+              <KV label="Printer">{job.printerId ?? "Not chosen yet"}</KV>
+              {job.errorCode && <KV label="Problem code" mono>{job.errorCode}</KV>}
+              {data.payment && <>
+                <KV label="Cashfree order" mono>{data.payment.orderId}</KV>
+                <KV label="Cashfree payment" mono>{data.payment.transactionId ?? "Not recorded"}</KV>
+                <KV label="Cashfree fee">{inr(data.payment.feePaise)}</KV>
+                <KV label="Last checked with Cashfree">{data.payment.reconciledAt ? dateTime(data.payment.reconciledAt) : "Never"}</KV>
+                {data.payment.failureReason && <KV label="Payment problem">{data.payment.failureReason}</KV>}
+              </>}
+            </dl>
+            {!data.payment && <p className="mt-3 text-[14.5px] text-mute">{can("payments.view") ? "There is no payment record for this order." : "Your account cannot see payment details."}</p>}
+            {data.attempts.length > 0 && (
+              <ul className="mt-5 divide-y divide-line/70 border-t border-line/70">
+                {data.attempts.map((a: Row) => (
+                  <li key={a.id} className="py-3 text-[14.5px]">
+                    <p className="font-medium text-ink">Print try {a.attemptNo} on {a.printerId ?? "no printer"}: {String(a.status).replace(/_/g, " ")}</p>
+                    <p className="text-mute">{pagesText(a.pagesPrinted)} printed, printer job {a.cupsJobId ?? "none"}, {dateTime(a.startedAt)}{a.endedAt ? ` to ${dateTime(a.endedAt)}` : ", still running"}</p>
+                    {a.error && <p className="text-bad">{a.error}</p>}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </MoreDetails>
         </div>
       )}
     </Drawer>
   );
 }
+
+const NOTES = { printed: "Checked by hand: the pages came out.", not_printed: "Checked by hand: the pages did not come out." };
+/** Server reasons start with a capital; they follow a colon here. */
+const lower = (t: string) => t.charAt(0).toLowerCase() + t.slice(1).replace(/\.$/, "");

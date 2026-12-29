@@ -4,7 +4,7 @@ import {
   alerts, deviceCommands, jobLogs, kiosks, maintenanceRecords, printAttempts, printerEvents, printers, printJobs,
 } from "@/db/schema";
 import { ApiError, audit, int, oneOf, route, str } from "@/lib/api";
-import { enqueueCommand, COMMAND_LABELS } from "@/lib/commands";
+import { enqueueCommand } from "@/lib/commands";
 import { evaluatePrinterAlerts, resolveAlerts } from "@/lib/alerts";
 import { MAINTENANCE_TYPES } from "@/lib/constants";
 import { getGroup } from "@/lib/settings";
@@ -75,7 +75,7 @@ export const PATCH = route<{ id: string }>("printers.configure", async ({ params
     await tx.insert(printerEvents).values({ printerId: p.id, kind: "config", message: `Config changed by ${user.name}: ${Object.entries(patch).map(([k, v]) => `${k}=${v}`).join(", ")}` });
   });
   await audit({ user, ip }, "printer.config", "printer", p.id, { from: Object.fromEntries(Object.keys(patch).map((k) => [k, (p as Record<string, unknown>)[k]])), to: patch });
-  return { ok: true, message: "Printer configuration saved. Kiosk agents pick it up on their next heartbeat." };
+  return { ok: true, message: "Saved. The kiosk gets the change in about a minute." };
 });
 
 export const POST = route<{ id: string }>(["printers.control"], async ({ params, user, ip, body }) => {
@@ -90,11 +90,11 @@ export const POST = route<{ id: string }>(["printers.control"], async ({ params,
   if (action === "pause" || action === "resume") {
     await db.update(printers).set({ paused: action === "pause" }).where(eq(printers.id, p.id));
     await db.insert(printerEvents).values({ printerId: p.id, kind: "config", message: `Printing ${action}d by ${user.name}` });
-    return done(action === "pause" ? "Printing paused. New jobs will not be routed to this printer." : "Printing resumed.");
+    return done(action === "pause" ? "Printer stopped. New orders will not print on it." : "Printer started.");
   }
   if (action === "test_print" || action === "fetch_cups_queue") {
     const { duplicate } = await enqueueCommand({ kioskId: p.kioskId, printerId: p.id, command: action, by: user.name });
-    return done(duplicate ? "An identical command is already queued." : `${COMMAND_LABELS[action]} queued. It runs when the kiosk agent next polls — check command history for the result.`);
+    return done(duplicate ? "This was already sent. Wait a minute for it to finish." : `Sent to the kiosk. It happens in about a minute.`);
   }
   if (action === "clear_queue") {
     const g = await getGroup("processing");
@@ -112,7 +112,7 @@ export const POST = route<{ id: string }>(["printers.control"], async ({ params,
       }
     });
     await enqueueCommand({ kioskId: p.kioskId, printerId: p.id, command: "clear_stuck_jobs", payload: { jobIds: stuck.map((s) => s.jobId) }, by: user.name });
-    return done(`${stuck.length} stuck job(s) marked failed and a CUPS clean-up command was queued.`, { jobs: stuck.map((s) => s.jobId) });
+    return done(`Cleared ${stuck.length} stuck ${stuck.length === 1 ? "print" : "prints"}. Check if the customers got their pages.`, { jobs: stuck.map((s) => s.jobId) });
   }
   if (action === "refill_paper" || action === "refill_250") {
     const refillQty = action === "refill_250" ? 250 : int(b.amount ?? 250, "Amount", { min: 1, max: 5000 });
@@ -128,7 +128,7 @@ export const POST = route<{ id: string }>(["printers.control"], async ({ params,
     const [fresh] = await db.select().from(printers).where(eq(printers.id, p.id));
     await resolveAlerts({ printerId: p.id, types: ["paper_out", "paper_low"] }, user.name, "Paper tray refilled");
     await evaluatePrinterAlerts(fresh);
-    return done(`Paper refilled with ${refillQty} sheets (Total remaining: ${newRemaining}).${sync.synced ? "" : " Warning: " + sync.reason + "."}`, { refillQty, newRemaining, deviceSynced: sync.synced });
+    return done(`Added ${refillQty} sheets. The printer has ${newRemaining} now.${sync.synced ? "" : " Warning: " + sync.reason + "."}`, { refillQty, newRemaining, deviceSynced: sync.synced });
   }
   if (action === "set_levels") {
     const patch: Partial<typeof printers.$inferInsert> = {};
@@ -142,7 +142,7 @@ export const POST = route<{ id: string }>(["printers.control"], async ({ params,
     const [fresh] = await db.select().from(printers).where(eq(printers.id, p.id));
     await evaluatePrinterAlerts(fresh);
     if (patch.paperRemaining != null) await setDevicePaperLevel(p.kioskId, p, patch.paperRemaining);
-    return done("Levels saved and marked as manually entered.", patch);
+    return done("Levels saved.", patch);
   }
   const type = oneOf(b.type, "Type", Object.keys(MAINTENANCE_TYPES) as [string, ...string[]]);
   await db.insert(maintenanceRecords).values({
@@ -156,5 +156,5 @@ export const POST = route<{ id: string }>(["printers.control"], async ({ params,
   if (type === "toner_replace") await db.update(printers).set({ tonerBlack: 100, tonerSource: "manual" }).where(eq(printers.id, p.id));
   const [fresh] = await db.select().from(printers).where(eq(printers.id, p.id));
   await evaluatePrinterAlerts(fresh);
-  return done("Maintenance record added.", { type });
+  return done("Repair saved.", { type });
 });

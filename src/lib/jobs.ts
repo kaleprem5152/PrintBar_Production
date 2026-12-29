@@ -28,7 +28,7 @@ export function retryEligibility(job: Job, payment: Payment | undefined, rs: { s
 
 export function cancelEligibility(job: Job) {
   if (["created", "uploaded", "awaiting_payment", "payment_successful", "queued"].includes(job.status)) return { ok: true as const, reason: undefined };
-  return { ok: false, reason: "Only jobs that have not started printing can be cancelled" };
+  return { ok: false, reason: "Printing has already started or finished" };
 }
 
 export async function retryJob(jobId: string, user: { name: string }) {

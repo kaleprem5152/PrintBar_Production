@@ -1,8 +1,21 @@
 "use client";
 
-import { useId, useState } from "react";
-import { Button, FOCUS, Input, cx } from "@/components/admin/ui";
+import Link from "next/link";
+import { useId, useState, useSyncExternalStore } from "react";
+import { Button, FOCUS, Icon, Input, cx } from "@/components/admin/ui";
+import { HeroScene } from "@/components/site/HeroScene";
+import { SUPPORT } from "@/components/site/site-config";
+import { Logo } from "@/components/ui/Icon";
 import { api } from "@/lib/client";
+
+const WIDE = "(min-width: 1024px)";
+/** The 3D kiosk is loaded only where it is shown, so phones get a light page. */
+const useWide = () =>
+  useSyncExternalStore(
+    (cb) => { const m = window.matchMedia(WIDE); m.addEventListener("change", cb); return () => m.removeEventListener("change", cb); },
+    () => window.matchMedia(WIDE).matches,
+    () => false,
+  );
 
 export default function LoginForm({ next }: { next: string }) {
   const [email, setEmail] = useState("");
@@ -12,6 +25,7 @@ export default function LoginForm({ next }: { next: string }) {
   const [error, setError] = useState("");
   const emailId = useId();
   const pwId = useId();
+  const wide = useWide();
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -31,39 +45,45 @@ export default function LoginForm({ next }: { next: string }) {
   }
 
   return (
-    <main className="flex min-h-dvh flex-col justify-center bg-slate-50 px-5 py-8 sm:px-10">
-      <div className="mx-auto w-full max-w-sm">
-        <div className="mb-6 flex items-center gap-3">
-          <div className="grid h-10 w-10 place-items-center rounded-md bg-slate-900 text-sm font-bold text-white" aria-hidden>PB</div>
-          <div>
-            <p className="font-semibold leading-tight text-slate-900">PrintBar</p>
-            <p className="text-xs text-slate-500">Admin console</p>
-          </div>
-        </div>
-        <h1 className="text-xl font-semibold tracking-tight text-slate-900">Sign in</h1>
-        <p className="mt-1 text-[13px] text-slate-600">Authorised PrintBar staff only. Administrative sessions are audited.</p>
+    <div className="pb-admin hero-glow flex min-h-dvh flex-col">
+      <header className="mx-auto flex h-16 w-full max-w-7xl items-center justify-between px-5 lg:px-8">
+        <Link href="/" aria-label="PrintBar home"><Logo /></Link>
+        <Link href="/" className="inline-flex min-h-11 items-center text-[15px] font-medium text-ink/75 hover:text-ink">Back to website</Link>
+      </header>
+      <main className="mx-auto grid w-full max-w-7xl flex-1 items-center px-5 pb-10 pt-6 lg:grid-cols-[1fr_1.05fr] lg:gap-10 lg:px-8 lg:py-4">
+        <div className="animate-fade-up w-full max-w-[460px] max-lg:mx-auto">
+          <h1 className="text-[40px] font-semibold leading-[1.05] tracking-tight sm:text-5xl lg:text-[60px]">
+            Sign in to <span className="block font-display font-normal italic text-signal">your PrintBar.</span>
+          </h1>
+          <p className="mt-4 text-[17px] leading-relaxed text-ink/70">See your earnings, your orders and how your kiosk is doing.</p>
 
-        <form onSubmit={submit} className="mt-5 space-y-4 rounded-lg border border-slate-200 bg-white p-5">
-          <div>
-            <label htmlFor={emailId} className="mb-1 block text-[13px] font-medium text-slate-700">Email or username</label>
-            <Input id={emailId} type="text" autoComplete="username" required value={email} onChange={(e) => setEmail(e.target.value)} autoCapitalize="off" spellCheck={false} />
-          </div>
-          <div>
-            <label htmlFor={pwId} className="mb-1 block text-[13px] font-medium text-slate-700">Password</label>
-            <div className="relative">
-              <Input id={pwId} type={show ? "text" : "password"} autoComplete="current-password" required value={password} onChange={(e) => setPassword(e.target.value)} className="pr-16" />
-              <button type="button" aria-pressed={show} aria-label="Show password" onClick={() => setShow((s) => !s)}
-                className={cx("absolute right-1 top-1/2 min-h-9 -translate-y-1/2 rounded px-3 text-xs font-medium text-blue-700 hover:text-blue-800", FOCUS)}>
-                {show ? "Hide" : "Show"}
-              </button>
+          <form onSubmit={submit} className="mt-8 space-y-5">
+            <div>
+              <label htmlFor={emailId} className="mb-1.5 block text-[15px] font-medium text-ink">Email or username</label>
+              <Input id={emailId} type="text" autoComplete="username" required value={email} onChange={(e) => setEmail(e.target.value)} autoCapitalize="off" spellCheck={false} className="min-h-14 text-[17px]" />
             </div>
-          </div>
+            <div>
+              <label htmlFor={pwId} className="mb-1.5 block text-[15px] font-medium text-ink">Password</label>
+              <div className="relative">
+                <Input id={pwId} type={show ? "text" : "password"} autoComplete="current-password" required value={password} onChange={(e) => setPassword(e.target.value)} className="min-h-14 pr-20 text-[17px]" />
+                <button type="button" aria-pressed={show} aria-label="Show password" onClick={() => setShow((s) => !s)}
+                  className={cx("absolute right-1.5 top-1/2 min-h-11 -translate-y-1/2 rounded-full px-4 text-[15px] font-semibold text-ink hover:bg-paper-2", FOCUS)}>
+                  {show ? "Hide" : "Show"}
+                </button>
+              </div>
+            </div>
 
-          {error && <p role="alert" className="rounded-md bg-red-50 p-3 text-[13px] font-medium text-red-800 ring-1 ring-red-200">{error}</p>}
+            {error && <p role="alert" className="flex gap-2.5 rounded-2xl bg-bad-soft p-4 text-[15px] font-medium text-bad"><Icon name="alert" className="mt-px h-5 w-5" />{error}</p>}
 
-          <Button type="submit" variant="primary" loading={busy} className="w-full font-semibold">{busy ? "Signing in" : "Sign in"}</Button>
-        </form>
-      </div>
-    </main>
+            <Button type="submit" variant="primary" loading={busy} className="min-h-14 w-full text-[17px] shadow-[0_12px_30px_-10px_rgba(16,18,22,0.6)]">{busy ? "Signing in" : "Sign in"}</Button>
+          </form>
+
+          <p className="mt-6 text-[15px] leading-relaxed text-ink/70">
+            Forgot your password? Ask the person who gave you this account{SUPPORT.phone && <>, or call <a href={`tel:${SUPPORT.phone}`} className="font-semibold text-ink underline underline-offset-2">{SUPPORT.phone}</a></>}.
+          </p>
+        </div>
+        {wide && <div className="h-[min(780px,calc(100svh-6rem))]"><HeroScene /></div>}
+      </main>
+    </div>
   );
 }

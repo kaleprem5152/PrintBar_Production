@@ -2,7 +2,7 @@ import { and, count, desc, eq, inArray, ne, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { alerts, kiosks, printers, printJobs } from "@/db/schema";
 import { dateRange, route } from "@/lib/api";
-import { PENDING_JOB_STATUSES, SEVERITY, TZ, type Severity } from "@/lib/constants";
+import { ALERT_TYPES, PENDING_JOB_STATUSES, SEVERITY, TZ, type Severity } from "@/lib/constants";
 import { REFUND_LEDGER, refundTotals } from "@/lib/server/refund-ledger";
 import { getSetting } from "@/lib/settings";
 import { getStaleMs, kioskView, printerView, sweepOffline } from "@/lib/live";
@@ -128,7 +128,8 @@ export const GET = route("overview.view", async ({ req }) => {
     hours,
     peakHours: peak.map((r) => ({ hour: num(r.h), jobs: num(r.jobs) })),
     kiosks: ks.map((k) => ({ ...k, uptimePct: uptime.perKiosk[k.id] ?? null, printers: printerViews.filter((p) => p.kioskId === k.id) })),
-    alerts: openAlerts.slice(0, 6),
+    // Current wording, so alerts raised before a text change read the same as new ones.
+    alerts: openAlerts.slice(0, 6).map((a) => ({ ...a, suggestedAction: ALERT_TYPES[a.type]?.action ?? a.suggestedAction })),
     demo: await getSetting("demo_mode", false),
     generatedAt: new Date().toISOString(),
   };

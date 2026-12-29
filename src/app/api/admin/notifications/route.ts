@@ -53,7 +53,7 @@ export const POST = route(null, async ({ user, ip, body }) => {
     };
     await db.update(adminUsers).set({ notifyPrefs: prefs }).where(eq(adminUsers.id, user.id));
     await audit({ user, ip }, "notifications.prefs", "user", user.id, { push: prefs.push });
-    return { ok: true, message: "Notification preferences saved" };
+    return { ok: true, message: "Your alert choices are saved" };
   }
   return { ok: true };
 });

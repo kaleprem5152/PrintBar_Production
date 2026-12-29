@@ -74,5 +74,5 @@ export const PATCH = route("settings.manage", async ({ user, ip, body }) => {
   }
   await setSetting(group, next, user.name);
   await audit({ user, ip }, "settings.update", "settings", group, { from: current, to: next });
-  return { ok: true, message: "Settings saved. Kiosk agents receive updated values with their next heartbeat." };
+  return { ok: true, message: "Settings saved" };
 });
