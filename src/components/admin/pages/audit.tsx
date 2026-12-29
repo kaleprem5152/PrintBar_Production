@@ -2,20 +2,17 @@
 
 import { useState } from "react";
 import { qs, useApi, useDebounced } from "@/lib/client";
-import { dateTime, relTime, titleCase } from "@/lib/format";
+import { dateTime, relTime } from "@/lib/format";
 import { ROLES } from "@/lib/rbac";
 import type { Row } from "../domain";
-import { Badge, Button, Card, DataTable, EmptyState, KV, Modal, PageHeader, Pagination, presetRange, RangePicker, SearchInput, Select, StaleBanner, UpdatedAt, usePage, type Col, type Range, type Tone } from "../ui";
+import { auditText } from "../logic";
+import { Button, Card, DataTable, EmptyState, KV, Modal, MoreDetails, PageHeader, Pagination, presetRange, RangePicker, SearchInput, Select, StaleBanner, UpdatedAt, usePage, type Col, type Range } from "../ui";
 
-const AREAS = ["auth", "job", "refund", "payment", "printer", "kiosk", "pricing", "inventory", "alert", "settings", "user", "role", "session", "quick", "report", "notifications", "push", "profile", "demo"];
-const tone = (a: string): Tone => (a.startsWith("refund") || a.startsWith("pricing") ? "warn" : a.includes("failed") || a.startsWith("user") || a.startsWith("role") ? "bad" : a.startsWith("auth") ? "neutral" : "info");
-const roleLabel = (r: string | null | undefined) => (r ? ROLES[r as keyof typeof ROLES] ?? r : "System");
+const AREAS: Record<string, string> = { auth: "Sign in", job: "Orders", refund: "Money returned", printer: "Printers", kiosk: "Kiosks", quick: "All machines at once", pricing: "Prices", inventory: "Paper and ink", alert: "Alerts", settings: "Settings", user: "Team", role: "Team permissions", session: "Signed-in devices", report: "Downloads", selfie: "Selfies" };
+const roleLabel = (r: string | null | undefined) => (r ? ROLES[r as keyof typeof ROLES] ?? r : "Automatic");
 
-function summarize(d: unknown) {
-  if (!d || typeof d !== "object") return "";
-  const s = JSON.stringify(d);
-  return s === "{}" ? "" : s.slice(0, 120);
-}
+/** The thing it happened to, when its code means something to a person (an order, printer or kiosk). */
+const about = (a: Row): string => (["job", "printer", "kiosk", "device", "selfie"].includes(a.entity) && a.entityId && a.entityId !== "*" ? String(a.entityId) : "");
 
 export default function Audit() {
   const [q, setQ] = useState("");
@@ -27,51 +24,46 @@ export default function Audit() {
   const { data, error, loading, refreshing, updatedAt, reload } = useApi<Row>(`/api/admin/audit${qs({ q: dq, area, page, size: 30, from: range?.from, to: range?.to })}`, { interval: 30000 });
 
   const cols: Col<Row>[] = [
-    { key: "action", header: "Action", primary: true, render: (a) => <div className="min-w-0"><Badge tone={tone(a.action)}>{a.action}</Badge>{a.entityId && <span className="ml-2 font-mono text-xs text-slate-500">{a.entity} {a.entityId}</span>}</div> },
-    { key: "when", header: "When", secondary: true, render: (a) => <span className="whitespace-nowrap text-xs text-slate-500" title={dateTime(a.createdAt)}>{relTime(a.createdAt)}</span> },
-    { key: "who", header: "Administrator", render: (a) => <span className="text-[13px]">{a.userName}<span className="text-slate-500"> ({roleLabel(a.role)})</span></span> },
-    { key: "ip", header: "IP address", hideBelow: "lg", render: (a) => <span className="font-mono text-xs text-slate-500">{a.ip ?? "Not recorded"}</span> },
-    { key: "details", header: "Details", hideBelow: "lg", render: (a) => <span className="line-clamp-1 max-w-xs text-xs text-slate-500">{summarize(a.details)}</span> },
+    { key: "action", header: "What happened", primary: true, render: (a) => <span className="text-[16px] font-semibold text-ink">{auditText(a.action)}{about(a) && <span className="font-normal text-mute"> {about(a)}</span>}</span> },
+    { key: "when", header: "When", secondary: true, render: (a) => <span className="whitespace-nowrap text-[14.5px] text-mute" title={dateTime(a.createdAt)}>{relTime(a.createdAt)}</span> },
+    { key: "who", header: "Who", render: (a) => a.userName ?? "Automatic" },
   ];
 
   return (
-    <div className="space-y-4">
-      <PageHeader title="Audit log" subtitle="Every pricing change, refund, printer and kiosk action: who, what and when."
+    <div className="space-y-6">
+      <PageHeader title="Activity history" subtitle="Who did what, and when. Nobody can change or delete this list."
         actions={<UpdatedAt updatedAt={updatedAt} refreshing={refreshing} onRefresh={reload} failed={!!error} />} />
       <StaleBanner error={data ? error : null} updatedAt={updatedAt} retry={reload} />
       <Card padded={false}>
-        <div className="space-y-3 border-b border-slate-100 p-4">
+        <div className="space-y-3 border-b border-line/70 p-4 md:px-6">
           <div className="flex flex-col gap-2 md:flex-row md:items-center">
-            <SearchInput value={q} onChange={setQ} placeholder="Search action, administrator or entity" />
-            <Select aria-label="Area" value={area} onChange={(e) => setArea(e.target.value)} className="md:w-52">
-              <option value="">All areas</option>
-              {AREAS.map((a) => <option key={a} value={a}>{titleCase(a)}</option>)}
+            <SearchInput value={q} onChange={setQ} placeholder="Search a person or order" />
+            <Select aria-label="About" value={area} onChange={(e) => setArea(e.target.value)} className="md:w-60">
+              <option value="">About anything</option>
+              {Object.entries(AREAS).map(([k, l]) => <option key={k} value={k}>{l}</option>)}
             </Select>
+            {!range && <Button icon="calendar" onClick={() => setRange(presetRange("7d"))}>Choose dates</Button>}
           </div>
-          {range
-            ? <div className="flex flex-wrap items-center gap-3"><RangePicker value={range} onChange={setRange} /><Button size="sm" variant="ghost" onClick={() => setRange(null)}>Clear dates</Button></div>
-            : <Button size="sm" icon="calendar" onClick={() => setRange(presetRange("7d"))}>Filter by date</Button>}
+          {range && <div className="flex flex-wrap items-center gap-3"><RangePicker value={range} onChange={setRange} /><Button size="sm" variant="ghost" onClick={() => setRange(null)}>Show all dates</Button></div>}
         </div>
-        <DataTable caption="Audit log entries" rows={data?.rows} cols={cols} rowKey={(a) => a.id} loading={loading} error={error} retry={reload}
-          onRowClick={setOpen} rowLabel={(a) => `Open audit entry ${a.action}`}
-          empty={<EmptyState icon="audit" title="No audit entries match" hint="Change the search, area or dates." />} />
+        <DataTable caption="Activity history" rows={data?.rows} cols={cols} rowKey={(a) => a.id} loading={loading} error={error} retry={reload}
+          onRowClick={setOpen} rowLabel={(a) => `Open ${auditText(a.action)}`}
+          empty={<EmptyState icon="audit" title="Nothing found" hint="Change the search or the dates." />} />
         {data && <Pagination page={data.page} size={data.size} total={data.total} onPage={setPage} />}
       </Card>
-      <p className="text-xs text-slate-500">Audit entries are append-only: this dashboard offers no way to edit or delete them.</p>
-      <Modal open={!!open} onClose={() => setOpen(null)} title={open?.action ?? ""} size="md" footer={<Button onClick={() => setOpen(null)}>Close</Button>}>
+      <Modal open={!!open} onClose={() => setOpen(null)} title={open ? auditText(open.action) : ""} size="md" footer={<Button onClick={() => setOpen(null)}>Close</Button>}>
         {open && (
-          <div className="space-y-4">
-            <dl className="grid grid-cols-2 gap-4">
-              <KV label="Administrator">{open.userName}</KV>
-              <KV label="Role">{roleLabel(open.role)}</KV>
-              <KV label="Entity">{open.entity ? `${open.entity} ${open.entityId ?? ""}` : "None"}</KV>
-              <KV label="IP address" mono>{open.ip ?? "Not recorded"}</KV>
-              <KV label="Time">{dateTime(open.createdAt)}</KV>
+          <div className="space-y-5">
+            <dl className="grid grid-cols-2 gap-5">
+              <KV label="Who">{open.userName ?? "Automatic"}</KV>
+              <KV label="Their role">{roleLabel(open.role)}</KV>
+              <KV label="When">{dateTime(open.createdAt)}</KV>
+              <KV label="About">{about(open) || "PrintBar"}</KV>
             </dl>
-            <div>
-              <p className="mb-1 text-xs text-slate-500">Recorded details</p>
-              <pre className="scroll-thin max-h-72 overflow-auto rounded-md bg-slate-900 p-3 text-xs leading-relaxed text-slate-100" tabIndex={0}>{JSON.stringify(open.details ?? {}, null, 2)}</pre>
-            </div>
+            <MoreDetails>
+              <dl className="grid grid-cols-2 gap-4"><KV label="Action code" mono>{open.action}</KV><KV label="Internet address" mono>{open.ip ?? "Not recorded"}</KV></dl>
+              <pre className="scroll-thin mt-4 max-h-72 overflow-auto rounded-xl bg-paper p-3 text-[13.5px] leading-relaxed text-ink" tabIndex={0}>{JSON.stringify(open.details ?? {}, null, 2)}</pre>
+            </MoreDetails>
           </div>
         )}
       </Modal>

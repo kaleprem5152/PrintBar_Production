@@ -64,23 +64,24 @@ export function paperPercent(remaining: number | null | undefined, capacity: num
   return Math.max(0, Math.min(100, Math.round((remaining / cap) * 100)));
 }
 
+/** Plain words for owners and staff, not system states. */
 const KNOWN_JOB_LABELS: Record<string, string> = {
-  created: "Created",
-  uploaded: "Uploaded",
-  awaiting_payment: "Awaiting payment",
-  payment_successful: "Paid",
-  queued: "Queued",
-  claimed: "Claimed by kiosk",
-  processing: "Processing",
-  printing: "Printing",
-  completed: "Completed",
-  failed: "Failed",
-  partially_completed: "Partially completed",
+  created: "Not paid",
+  uploaded: "Not paid",
+  awaiting_payment: "Waiting for payment",
+  payment_successful: "Paid, not printed yet",
+  queued: "Paid, not printed yet",
+  claimed: "Getting ready",
+  processing: "Getting ready",
+  printing: "Printing now",
+  completed: "Printed",
+  failed: "Not printed",
+  partially_completed: "Partly printed",
   cancelled: "Cancelled",
-  refund_pending: "Refund pending",
-  refunded: "Refunded",
-  requires_manual_review: "Manual review",
-  manual_review: "Manual review",
+  refund_pending: "Refund on the way",
+  refunded: "Money returned",
+  requires_manual_review: "Needs checking",
+  manual_review: "Needs checking",
 };
 
 export function jobStatusLabel(s: string): string {
@@ -219,7 +220,7 @@ export function resolveManualReview(kpis: { manualReviewCount?: unknown } | null
 /** Tab label for the Manual review tab; plain label when the count is not known. */
 export function manualReviewTabLabel(statusCounts: Record<string, number> | null | undefined): string {
   const n = statusCounts?.manual_review;
-  return typeof n === "number" && Number.isFinite(n) ? `Manual review (${n})` : "Manual review";
+  return typeof n === "number" && Number.isFinite(n) && n > 0 ? `Needs checking (${n})` : "Needs checking";
 }
 
 /** Permission gate used for UI affordances only; the server enforces RBAC. */
@@ -230,4 +231,89 @@ export function canDo(perms: readonly string[] | null | undefined, p: string): b
 /** Next sort state when a column header is clicked. */
 export function nextSort(cur: { key: string; dir: "asc" | "desc" }, key: string): { key: string; dir: "asc" | "desc" } {
   return { key, dir: cur.key === key && cur.dir === "desc" ? "asc" : "desc" };
+}
+
+export type Todo = { id: string; tone: "bad" | "warn"; title: string; text: string; action: string; href: string };
+type TodoPrinter = { id: string; name: string; live: string; errorMessage?: string | null; paperRemaining?: number | null; paperCapacity?: number | null };
+type TodoKiosk = { id: string; name: string; enabled: boolean; online: boolean; lastHeartbeat?: string | null; printers: TodoPrinter[] };
+type TodoAlert = { id: number; type: string; severity: string; title: string; details?: string | null; suggestedAction?: string | null; kioskId?: string | null; printerId?: string | null };
+
+/** Alerts that say the same thing as a kiosk or printer state already listed. */
+const KIOSK_DOWN_ALERTS = ["kiosk_offline", "pi_offline"];
+const PRINTER_STATE_ALERTS: Record<string, string> = { printer_disconnected: "down", printer_error: "down", paper_jam: "down", paper_out: "paper", paper_low: "paper" };
+const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+
+/** What the owner should do now, most urgent first, in plain sentences. Pure: it only rephrases what the overview API returned. */
+export function buildTodos(d: { kiosks: TodoKiosk[]; alerts: TodoAlert[]; failed: number; review: number; nowMs: number; perms: readonly string[] | null | undefined }): Todo[] {
+  const out: Todo[] = [];
+  const covered = new Set<string>();
+  const can = (p: string) => canDo(d.perms, p);
+  const printersHref = can("printers.view") ? "/admin/printers" : "/admin/notifications";
+  for (const k of d.kiosks) {
+    if (!k.enabled) continue;
+    if (!k.online) {
+      covered.add(`kiosk:${k.id}`);
+      const { ageMs } = classifyFreshness(k.lastHeartbeat, d.nowMs);
+      out.push({ id: `kiosk-${k.id}`, tone: "bad", title: `${k.name} is not connected`, text: `Check that the kiosk has power and internet. ${ageMs === null ? "It has not connected yet." : `Last seen ${formatAge(ageMs)}.`}`, action: "See kiosk", href: can("kiosks.view") ? "/admin/kiosks" : "/admin/notifications" });
+      continue; // printer and paper values are old while the kiosk is away
+    }
+    for (const p of k.printers) {
+      if (p.live === "error" || p.live === "disconnected") {
+        covered.add(`down:${p.id}`);
+        out.push(p.live === "error"
+          ? { id: `printer-${p.id}`, tone: "bad", title: `${p.name} has a problem`, text: p.errorMessage || "Look at the printer screen, fix what it shows, then print a test page.", action: "See printer", href: printersHref }
+          : { id: `printer-${p.id}`, tone: "bad", title: `${p.name} is not connected`, text: "Check that the printer is switched on and its cable is plugged in.", action: "See printer", href: printersHref });
+      }
+      const paper = paperState(p.paperRemaining, p.paperCapacity);
+      if (p.live !== "disabled" && (paper === "out" || paper === "low")) {
+        covered.add(`paper:${p.id}`);
+        out.push(paper === "out"
+          ? { id: `paper-${p.id}`, tone: "bad", title: `${p.name} has no paper`, text: "Customers cannot print on it until you add paper.", action: "Add paper", href: printersHref }
+          : { id: `paper-${p.id}`, tone: "warn", title: `${p.name} is low on paper`, text: `About ${plural(p.paperRemaining ?? 0, "sheet", "sheets")} left. Add paper soon.`, action: "Add paper", href: printersHref });
+      }
+    }
+  }
+  for (const a of d.alerts) {
+    if (a.severity === "info") continue;
+    if (a.kioskId && covered.has(`kiosk:${a.kioskId}`) && (KIOSK_DOWN_ALERTS.includes(a.type) || a.type in PRINTER_STATE_ALERTS)) continue;
+    if (a.printerId && a.type in PRINTER_STATE_ALERTS && covered.has(`${PRINTER_STATE_ALERTS[a.type]}:${a.printerId}`)) continue;
+    out.push({ id: `alert-${a.id}`, tone: a.severity === "critical" ? "bad" : "warn", title: a.title, text: a.suggestedAction || a.details || "Open the alert to see what to do.", action: "See alert", href: "/admin/notifications" });
+  }
+  if (can("jobs.view")) {
+    // Orders to check are stored as failed too, so take them off the failed count.
+    const failed = Math.max(0, d.failed - d.review);
+    if (d.review > 0) out.push({ id: "review", tone: "warn", title: plural(d.review, "order needs checking", "orders need checking"), text: "The kiosk is not sure if the pages came out. Look at the order and tell PrintBar.", action: "Check now", href: "/admin/jobs?tab=manual" });
+    if (failed > 0) out.push({ id: "failed", tone: "warn", title: plural(failed, "order did not print", "orders did not print"), text: "Look at each one and return the money if the customer did not get the pages.", action: "See orders", href: "/admin/jobs?status=failed" });
+  }
+  return out.sort((a, b) => Number(b.tone === "bad") - Number(a.tone === "bad"));
+}
+
+/** 13 -> "1 pm to 2 pm" */
+export function hourRange(h: number): string {
+  const f = (x: number) => `${x % 12 || 12} ${x % 24 < 12 ? "am" : "pm"}`;
+  return `${f(h)} to ${f(h + 1)}`;
+}
+
+/* ───────── activity history: action codes in plain words ───────── */
+const AUDIT_TEXT: Record<string, string> = {
+  "auth.login": "Signed in", "auth.logout": "Signed out", "auth.login_failed": "Wrong password at sign in", "auth.password_change": "Changed their password", "auth.password_change_failed": "Tried to change password with a wrong one",
+  "job.retry": "Printed an order again", "job.cancel": "Cancelled an order", "job.reconcile": "Checked an order's payment", "job.resolve_review": "Answered if an order printed",
+  "refund.initiate": "Returned money for an order", "refund.reconcile": "Checked a refund with Cashfree", "refund.sync": "Checked all refunds with Cashfree", "reconciliation.run": "Checked payments with Cashfree",
+  "printer.config": "Changed printer settings", "printer.pause": "Stopped a printer", "printer.resume": "Started a printer", "printer.test_print": "Printed a test page", "printer.test": "Printed a test page", "printer.clear_queue": "Cleared waiting prints", "printer.refill": "Added paper", "printer.maintenance_log": "Wrote down a repair", "printer.maintenance": "Wrote down a repair",
+  "kiosk.config": "Changed kiosk settings", "kiosk.command": "Sent an instruction to a kiosk", "kiosk.maintenance": "Turned repair mode on or off",
+  "kiosk.pairing.created": "Made a code to connect a kiosk", "kiosk.pairing.used": "Connected a kiosk", "kiosk.pair.failed": "A kiosk could not connect", "kiosk.device.revoked": "Disconnected a kiosk", "kiosk.device.rotated": "Renewed a kiosk's connection", "kiosk.session.minted": "Kiosk screen got ready to open", "kiosk.session.started": "Kiosk screen opened", "kiosk.session.enter_failed": "Kiosk screen could not open",
+  "quick.test_all": "Printed a test page on every printer", "quick.pause_all": "Stopped all printing", "quick.resume_all": "Started all printing",
+  "pricing.publish": "Changed prices", "inventory.create": "Added a new store item", "inventory.threshold": "Changed a buy-more reminder", "inventory.purchase": "Added stock that was bought", "inventory.consume": "Took stock out", "inventory.adjust": "Corrected a stock count", "inventory.paper_refill": "Added paper",
+  "alert.acknowledge": "Said they are on an alert", "alert.resolve": "Marked an alert fixed", "alert.reopen": "Opened an alert again",
+  "settings.update": "Changed settings", "user.create": "Added a team member", "user.update": "Changed a team member", "role.assign": "Changed a team member's role", "role.permissions": "Changed what a role can do",
+  "session.revoke": "Signed out a device", "session.revoke_others": "Signed out their other devices", "session.revoke_user": "Signed out a team member", "session.revoke_all": "Signed everyone out",
+  "notifications.prefs": "Changed their alert choices", "push.subscribe": "Turned on phone alerts", "push.unsubscribe": "Turned off phone alerts", "profile.update": "Changed their name",
+  "report.export": "Downloaded a report", "selfie.delete": "Deleted a selfie", "demo.load": "Loaded sample data", "demo.clear": "Cleared all data", "demo.blocked": "Tried to change sample data",
+};
+/** An unknown code is still readable: "printer.do_thing" becomes "Printer do thing". */
+export function auditText(action: string): string {
+  const known = AUDIT_TEXT[action];
+  if (known) return known;
+  const words = action.replace(/[_.]+/g, " ").trim();
+  return words.charAt(0).toUpperCase() + words.slice(1);
 }

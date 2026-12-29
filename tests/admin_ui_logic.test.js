@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import {
   classifyFreshness, formatAge, paperConfidence, paperState, paperPercent, deriveStatusChips, jobStatusLabel,
   extractThermal, countManualReview, isManualReviewJob, canDo, nextSort, sumStatuses, LIVE_JOB_STATUSES,
-  buildFanOverrideBody, resolveManualReview, manualReviewTabLabel, FAN_OVERRIDE_MINUTES,
+  buildTodos, hourRange, auditText, buildFanOverrideBody, resolveManualReview, manualReviewTabLabel, FAN_OVERRIDE_MINUTES,
 } from "../src/components/admin/logic.ts";
 
 test("fan override body: seconds from minutes, confirm only for off, invalid rejected", () => {
@@ -23,9 +23,9 @@ test("manual review: server KPI preferred, fallback to latest-orders count only 
   assert.deepEqual(resolveManualReview({ manualReviewCount: 0 }, orders), { count: 0, exact: true });
   assert.deepEqual(resolveManualReview({}, orders), { count: 1, exact: false });
   assert.deepEqual(resolveManualReview(undefined, null), { count: null, exact: false });
-  assert.equal(manualReviewTabLabel({ manual_review: 3 }), "Manual review (3)");
-  assert.equal(manualReviewTabLabel({}), "Manual review");
-  assert.equal(manualReviewTabLabel(null), "Manual review");
+  assert.equal(manualReviewTabLabel({ manual_review: 3 }), "Needs checking (3)");
+  assert.equal(manualReviewTabLabel({}), "Needs checking");
+  assert.equal(manualReviewTabLabel(null), "Needs checking");
 });
 
 test("status chips ignore the overlapping manual_review count", () => {
@@ -128,4 +128,36 @@ test("canDo and nextSort", () => {
   assert.deepEqual(nextSort({ key: "created", dir: "desc" }, "created"), { key: "created", dir: "asc" });
   assert.deepEqual(nextSort({ key: "created", dir: "asc" }, "created"), { key: "created", dir: "desc" });
   assert.deepEqual(nextSort({ key: "created", dir: "asc" }, "amount"), { key: "amount", dir: "desc" });
+});
+
+const todoKiosk = (over = {}, printer = {}) => ({
+  id: "PB-K01", name: "Food court", enabled: true, online: true, lastHeartbeat: new Date(NOW).toISOString(),
+  printers: [{ id: "P1", name: "Kyocera", live: "online", paperRemaining: 200, paperCapacity: 250, errorMessage: null, ...printer }], ...over,
+});
+const todos = (d = {}) => buildTodos({ kiosks: [todoKiosk()], alerts: [], failed: 0, review: 0, nowMs: NOW, perms: ["printers.view", "kiosks.view", "jobs.view"], ...d });
+
+test("what to do now: nothing to do when all is well", () => assert.deepEqual(todos(), []));
+
+test("what to do now: one line per problem, urgent first, alerts that repeat a live problem are dropped", () => {
+  const list = todos({
+    kiosks: [todoKiosk({}, { paperRemaining: 0 })], failed: 3, review: 1,
+    alerts: [{ id: 5, type: "paper_out", severity: "critical", title: "No paper", printerId: "P1", kioskId: "PB-K01" }],
+  });
+  assert.deepEqual(list.map((t) => t.id), ["paper-P1", "review", "failed"]);
+  assert.match(list[2].title, /^2 orders did not print/); // the one to check is not counted twice
+});
+
+test("what to do now: an unconnected kiosk hides its stale printer and paper values", () => {
+  const list = todos({ kiosks: [todoKiosk({ online: false }, { live: "error", paperRemaining: 0 })] });
+  assert.deepEqual(list.map((t) => t.id), ["kiosk-PB-K01"]);
+});
+
+test("what to do now: orders are only listed for people who can open them", () => {
+  assert.deepEqual(todos({ failed: 2, review: 1, perms: [] }), []);
+});
+
+test("hours and activity codes read as plain words", () => {
+  assert.equal(hourRange(13), "1 pm to 2 pm");
+  assert.equal(auditText("pricing.publish"), "Changed prices");
+  assert.equal(auditText("printer.do_thing"), "Printer do thing");
 });
