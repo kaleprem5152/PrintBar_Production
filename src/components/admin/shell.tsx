@@ -137,7 +137,7 @@ function ShellInner({ children }: { children: ReactNode }) {
 
   return (
     <MeContext.Provider value={{ me: me ?? null, reloadMe: reload }}>
-      <div className="min-h-dvh bg-paper text-ink lg:pl-[264px] print:bg-white print:pl-0">
+      <div className="pb-admin min-h-dvh bg-paper text-ink lg:pl-[264px] print:bg-white print:pl-0">
         <a href="#admin-main" className="sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-3 focus:z-[70] focus:rounded-lg focus:bg-ink focus:px-4 focus:py-2 focus:text-paper">Skip to content</a>
 
         <aside className="fixed inset-y-0 left-0 z-30 hidden w-[264px] flex-col border-r border-line bg-paper lg:flex print:hidden">

@@ -315,7 +315,7 @@ export function Freshness({ at, nowMs, staleMs, serverOnline }: { at: string | n
 export function UpdatedAt({ updatedAt, refreshing, onRefresh, failed }: { updatedAt: number | null; refreshing: boolean; onRefresh: () => void; failed?: boolean }) {
   const now = useNow();
   return (
-    <button type="button" onClick={onRefresh} aria-label="Refresh data" className={cx("inline-flex min-h-11 items-center gap-2 rounded-full px-3 text-[14px] hover:bg-paper-2", failed ? "text-bad" : "text-mute", FOCUS)}>
+    <button type="button" onClick={onRefresh} aria-label="Refresh data" className={cx("-ml-3 inline-flex min-h-11 items-center gap-2 rounded-full px-3 text-[14px] md:ml-0 hover:bg-paper-2", failed ? "text-bad" : "text-mute", FOCUS)}>
       <span className="tabular">{refreshing ? "Updating…" : failed ? "Update failed" : updatedAt ? `Updated ${formatAge(now - updatedAt)}` : "Loading…"}</span>
       <Icon name="refresh" className={cx("h-3.5 w-3.5", refreshing && "animate-spin")} />
     </button>
@@ -331,7 +331,7 @@ export function Stat({ label, value, note, tone = "neutral", href, onClick }: { 
       {note && <span className="mt-2 block text-[14px] leading-snug text-mute">{note}</span>}
     </>
   );
-  const cls = cx("block min-w-0 rounded-[22px] border border-line bg-white p-4 text-left md:p-5", link && cx("transition-colors hover:border-ink/35", FOCUS));
+  const cls = cx("flex min-w-0 flex-col rounded-[22px] border border-line bg-white p-4 text-left md:p-5", link && cx("transition-colors hover:border-ink/35", FOCUS));
   if (href) return <Link href={href} className={cls}>{body}</Link>;
   if (onClick) return <button type="button" onClick={onClick} className={cx(cls, "w-full")}>{body}</button>;
   return <div className={cls}>{body}</div>;
@@ -657,7 +657,7 @@ export function Pagination({ page, size, total, onPage }: { page: number; size: 
 }
 
 export function RangePicker({ value, onChange, presets = ["today", "7d", "30d"] }: { value: Range; onChange: (r: Range) => void; presets?: Range["preset"][] }) {
-  const labels = { today: "Today", "7d": "7 days", "30d": "30 days", custom: "Choose dates" };
+  const labels = { today: "Today", "7d": "7 days", "30d": "30 days", custom: "Dates" };
   return (
     <div className="flex flex-wrap items-center gap-2">
       <Segmented label="Period" value={value.preset} onChange={(p) => onChange(p === "custom" ? { ...value, preset: "custom" } : presetRange(p))} options={[...presets, "custom" as const].map((p) => ({ value: p, label: labels[p] }))} />

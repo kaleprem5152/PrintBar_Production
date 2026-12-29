@@ -48,10 +48,10 @@ test("freshness: current, stale, unavailable are decided against the reference c
 test("formatAge is human readable and honest about missing data", () => {
   assert.equal(formatAge(null), "never");
   assert.equal(formatAge(3_000), "just now");
-  assert.equal(formatAge(45_000), "45s ago");
-  assert.equal(formatAge(5 * 60_000), "5m ago");
-  assert.equal(formatAge(3 * 3600_000), "3h ago");
-  assert.equal(formatAge(5 * 86400_000), "5d ago");
+  assert.equal(formatAge(45_000), "45 sec ago");
+  assert.equal(formatAge(5 * 60_000), "5 min ago");
+  assert.equal(formatAge(3 * 3600_000), "3 hours ago");
+  assert.equal(formatAge(5 * 86400_000), "5 days ago");
 });
 
 test("paper confidence labels map the stored source and never claim measurement without telemetry", () => {

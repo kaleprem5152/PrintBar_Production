@@ -54,7 +54,7 @@ export const POST = route<{ id: string }>(["jobs.manage", "refunds.manage"], asy
     if (!RETRY_ENABLED) throw new ApiError(409, RETRY_DISABLED_REASON);
     const r = await retryJob(id, user);
     await audit({ user, ip }, "job.retry", "job", id, r);
-    return { ok: true, message: `Retry queued on ${r.printerId}${r.failover ? " (failover printer)" : ""}. Waiting for the kiosk agent to pick it up — no new payment was created.` };
+    return { ok: true, message: `Printing again${r.failover ? " on the other printer" : ""}. The customer does not pay again.` };
   }
   if (action === "resolve_review") {
     const resolution = oneOf(b.resolution, "resolution", ["printed", "not_printed"] as const);

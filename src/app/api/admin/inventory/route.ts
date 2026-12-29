@@ -57,7 +57,7 @@ export const POST = route("inventory.manage", async ({ user, ip, body }) => {
       })
       .returning();
     await audit({ user, ip }, "inventory.create", "inventory", row.id, { sku: row.sku });
-    return { ok: true, message: "Item created" };
+    return { ok: true, message: "Item added" };
   }
   const itemId = int(b.itemId, "Item", { min: 1 });
   const [item] = await db.select().from(inventoryItems).where(eq(inventoryItems.id, itemId));
@@ -66,7 +66,7 @@ export const POST = route("inventory.manage", async ({ user, ip, body }) => {
     const t = int(b.reorderThreshold, "Reorder threshold", { min: 0 });
     await db.update(inventoryItems).set({ reorderThreshold: t }).where(eq(inventoryItems.id, itemId));
     await audit({ user, ip }, "inventory.threshold", "inventory", itemId, { from: item.reorderThreshold, to: t });
-    return { ok: true, message: "Threshold updated" };
+    return { ok: true, message: "Reminder saved" };
   }
   let qty = int(b.qty, "Quantity");
   if (action === "purchase") qty = Math.abs(qty);
@@ -88,5 +88,5 @@ export const POST = route("inventory.manage", async ({ user, ip, body }) => {
   if (item.stock + qty <= item.reorderThreshold && item.stock > item.reorderThreshold) {
     await notify({ type: "low_consumable", severity: "warning", title: `${item.name} below reorder level`, body: `${item.stock + qty} ${item.unit} left (threshold ${item.reorderThreshold})`, link: "/admin/inventory" });
   }
-  return { ok: true, message: `Stock updated: ${item.stock} → ${item.stock + qty} ${item.unit}` };
+  return { ok: true, message: `Saved. You have ${item.stock + qty} ${item.unit} now.` };
 });

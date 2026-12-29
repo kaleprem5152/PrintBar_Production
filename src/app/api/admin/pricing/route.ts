@@ -49,5 +49,5 @@ export const POST = route("pricing.manage", async ({ user, ip, body }) => {
     note: next.note,
   });
   await notify({ type: "refund_update", severity: "info", title: `Pricing published by ${user.name}`, body: `B&W ${inr(bw)} · Colour ${inr(color)} per sheet`, link: "/admin/pricing" });
-  return { ok: true, version: created, message: "Pricing published. The customer app reads it from /api/public/pricing and new jobs are quoted with it immediately." };
+  return { ok: true, version: created, message: "New prices are saved. New orders use them now." };
 });

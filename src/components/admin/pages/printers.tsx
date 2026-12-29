@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { api, useApi, useCan } from "@/lib/client";
-import { MAINTENANCE_TYPES } from "@/lib/constants";
+import { ALERT_TYPES, MAINTENANCE_TYPES } from "@/lib/constants";
 import { dateTime, inr, num, relTime } from "@/lib/format";
 import { CommandList, pagesText, PaperGauge, PrinterBadge, printerKind, type Row } from "../domain";
 import { Badge, Button, Card, EmptyState, ErrorState, Field, Freshness, Input, KV, Modal, MoreDetails, Notice, PageHeader, Select, Skeleton, StaleBanner, Tabs, Toggle, UpdatedAt, useNow, useUi } from "../ui";
@@ -126,7 +126,7 @@ export function PrinterDetail({ id, initialTab = "paper", onClose, onChanged }: 
       {error && !data ? <ErrorState error={error} retry={reload} /> : !p ? <Skeleton className="h-64" /> : (
         <div className="pb-2">
           <div className="mb-3 flex flex-wrap items-center gap-x-4 gap-y-1"><PrinterBadge s={p.live} /><span className="text-[15px] text-mute">{printerKind(p)}</span></div>
-          {data.alerts.length > 0 && <div className="mb-4 space-y-2">{data.alerts.map((a: Row) => <Notice key={a.id} tone={a.severity === "critical" ? "bad" : "warn"} title={a.title}>{a.suggestedAction ?? a.details}</Notice>)}</div>}
+          {data.alerts.length > 0 && <div className="mb-4 space-y-2">{data.alerts.map((a: Row) => <Notice key={a.id} tone={a.severity === "critical" ? "bad" : "warn"} title={a.title}>{ALERT_TYPES[a.type]?.action ?? a.suggestedAction ?? a.details}</Notice>)}</div>}
           <Tabs<Tab> label="Printer sections" value={tab} onChange={setTab} tabs={[{ value: "paper", label: "Paper" }, { value: "controls", label: "Controls" }, { value: "history", label: "Repairs" }, { value: "advanced", label: "For technicians" }]} />
 
           {tab === "paper" && (

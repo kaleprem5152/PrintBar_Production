@@ -45,7 +45,7 @@ export default function LoginForm({ next }: { next: string }) {
   }
 
   return (
-    <div className="hero-glow flex min-h-dvh flex-col">
+    <div className="pb-admin hero-glow flex min-h-dvh flex-col">
       <header className="mx-auto flex h-16 w-full max-w-7xl items-center justify-between px-5 lg:px-8">
         <Link href="/" aria-label="PrintBar home"><Logo /></Link>
         <Link href="/" className="inline-flex min-h-11 items-center text-[15px] font-medium text-ink/75 hover:text-ink">Back to website</Link>

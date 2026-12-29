@@ -107,7 +107,7 @@ export const PUT = route("users.manage", async ({ user, ip, body }) => {
   overrides[role] = perms;
   await setSetting("role_permissions", overrides, user.name);
   await audit({ user, ip }, "role.permissions", "role", role, { before, after: perms });
-  return { ok: true, message: `${ROLES[role]} permissions updated. Applies on the next request.` };
+  return { ok: true, message: `Saved. This changes what ${ROLES[role]} can do from now on.` };
 });
 
 void desc; void gt;

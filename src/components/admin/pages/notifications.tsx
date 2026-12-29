@@ -2,7 +2,7 @@
 
 import { useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useState } from "react";
-import { NOTIFICATION_TYPES, SEVERITY, type Severity } from "@/lib/constants";
+import { ALERT_TYPES, NOTIFICATION_TYPES, SEVERITY, type Severity } from "@/lib/constants";
 import { api, qs, useApi, useCan, useDebounced, useMe } from "@/lib/client";
 import { pushRegistration, subscribeDevice, withTimeout } from "@/lib/push-client";
 import { relTime } from "@/lib/format";
@@ -70,7 +70,7 @@ function Alerts({ initialSeverity }: { initialSeverity: string }) {
           {data.rows.map((a: Row) => (
             <li key={a.id}><Card>
               <AlertRow a={a}>
-                {a.status !== "resolved" && a.suggestedAction && <p className="mt-4 rounded-2xl bg-paper px-4 py-3 text-[15.5px] leading-relaxed text-ink"><b className="font-semibold">What to do: </b>{a.suggestedAction}</p>}
+                {a.status !== "resolved" && (ALERT_TYPES[a.type]?.action ?? a.suggestedAction) && <p className="mt-4 rounded-2xl bg-paper px-4 py-3 text-[15.5px] leading-relaxed text-ink"><b className="font-semibold">What to do: </b>{ALERT_TYPES[a.type]?.action ?? a.suggestedAction}</p>}
                 {a.status === "resolved" && <p className="mt-2 text-[14.5px] text-mute">Fixed by {a.resolvedBy}, {relTime(a.resolvedAt)}{a.resolutionNote ? `. ${a.resolutionNote}` : ""}</p>}
                 {a.status === "acknowledged" && <p className="mt-2 text-[14.5px] text-mute">{a.acknowledgedBy} is on it, since {relTime(a.acknowledgedAt)}</p>}
                 {can("alerts.manage") && (

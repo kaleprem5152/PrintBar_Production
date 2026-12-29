@@ -140,7 +140,7 @@ type FieldSpec = { key: string; label: string; type: "number" | "text" | "toggle
 const GROUPS: { group: string; title: string; desc: string; fields: FieldSpec[] }[] = [
   { group: "general", title: "Shop details", desc: "Customers see these on the kiosk and on receipts.", fields: [{ key: "businessName", label: "Business name", type: "text" }, { key: "supportPhone", label: "Help phone number", type: "text" }, { key: "supportEmail", label: "Help email", type: "text" }] },
   { group: "upload", title: "Customer files", desc: "What customers can upload.", fields: [{ key: "maxFileMB", label: "Biggest file", type: "number", suffix: "MB" }, { key: "maxPagesPerJob", label: "Most pages in one order", type: "number" }, { key: "allowedTypes", label: "Allowed file types", type: "list", hint: "Put a comma between them, for example pdf, docx, jpg" }] },
-  { group: "processing", title: "Printing", desc: "What to do when a print gets stuck.", fields: [{ key: "jobTimeoutSec", label: "A print is stuck after", type: "number", suffix: "seconds" }, { key: "maxRetries", label: "Times you can print an order again", type: "number" }, { key: "autoFailover", label: "Use the other printer if one stops working", type: "toggle" }, { key: "defaultPaperCapacity", label: "Sheets a full tray holds", type: "number", suffix: "sheets" }] },
+  { group: "processing", title: "Printing", desc: "What to do when a print gets stuck.", fields: [{ key: "jobTimeoutSec", label: "A print is stuck after", type: "number", suffix: "seconds" }, { key: "maxRetries", label: "Times you can print an order again", type: "number" }, { key: "autoFailover", label: "Use the other printer if one stops working", type: "toggle" }, { key: "defaultPaperCapacity", label: "Sheets a full tray holds", type: "number" }] },
   { group: "cleanup", title: "Privacy", desc: "Customer files are always deleted. Nobody can keep them.", fields: [{ key: "deleteDocumentsAfterMin", label: "Delete customer files after", type: "number", suffix: "minutes" }, { key: "purgeLogsAfterDays", label: "Delete old machine records after", type: "number", suffix: "days" }] },
   { group: "network", title: "Kiosk connection", desc: "When to say that a kiosk is not connected.", fields: [{ key: "heartbeatIntervalSec", label: "Kiosk reports every", type: "number", suffix: "seconds" }, { key: "staleAfterSec", label: "Say not connected after", type: "number", suffix: "seconds", hint: "Must be longer than the time above" }] },
   { group: "finance", title: "Rent and other monthly costs", desc: "Used to work out your profit in Reports.", fields: [{ key: "monthlyFixedCostsPaise", label: "Total for one month", type: "rupees", hint: "Add up rent, electricity, internet and salaries." }, { key: "fixedCostsNote", label: "Note", type: "text" }] },
@@ -205,7 +205,7 @@ function GroupForm({ spec, values, onSaved }: { spec: (typeof GROUPS)[number]; v
         ))}
       </div>
       {manage
-        ? <div className="mt-4 flex gap-2"><Button variant="primary" disabled={!changed.length || Object.keys(errors).length > 0} loading={busy} onClick={save}>Save</Button><Button disabled={!changed.length || busy} onClick={() => setV(init())}>Discard</Button></div>
+        ? <div className="mt-4 flex gap-2"><Button variant="primary" disabled={!changed.length || Object.keys(errors).length > 0} loading={busy} onClick={save}>Save</Button><Button disabled={!changed.length || busy} onClick={() => setV(init())}>Undo</Button></div>
         : <p className="mt-3 text-[14.5px] text-mute">Your account can see this but cannot change it.</p>}
     </Card>
   );
@@ -275,7 +275,7 @@ function Team() {
                   {Object.entries(ROLES).map(([k, l]) => <option key={k} value={k}>{l}</option>)}
                 </Select>
                 <Button size="sm" onClick={() => setReset(u)}>New password</Button>
-                {u.locked ? <Button size="sm" onClick={async () => { if (await confirm({ title: `Unlock ${u.name}?`, message: "They typed a wrong password too many times. After this they can try again.", confirmLabel: "Unlock", tone: "primary" })) void patch(u.id, { unlock: true }, "Account unlocked"); }}>Unlock</Button> : <span />}
+                {u.locked ? <Button size="sm" onClick={async () => { if (await confirm({ title: `Unlock ${u.name}?`, message: "They typed a wrong password too many times. After this they can try again.", confirmLabel: "Unlock", tone: "primary" })) void patch(u.id, { unlock: true }, "Account unlocked"); }}>Unlock</Button> : <span className="hidden sm:block" />}
                 <Button size="sm" variant={u.active ? "secondary" : "primary"} disabled={u.id === me?.user.id}
                   onClick={async () => { if (!u.active || (await confirm({ title: `Turn off ${u.name}?`, message: "They are signed out now and cannot sign in until you turn them on again.", confirmLabel: "Turn off", tone: "danger" }))) void patch(u.id, { active: !u.active }); }}>{u.active ? "Turn off" : "Turn on"}</Button>
               </div>
@@ -305,7 +305,7 @@ function Team() {
                         {perms.map(([k, label]) => <Toggle key={k} label={label} checked={m[r].includes(k)} disabled={r === "super_admin"} onChange={(on) => setMatrix({ ...m, [r]: on ? [...m[r], k] : m[r].filter((x) => x !== k) })} />)}
                       </div>
                     ))}
-                    {edited && <div className="flex gap-2"><Button variant="primary" loading={busy === "perm:" + r} onClick={() => savePerms(r)}>Save for {ROLES[r]}</Button><Button onClick={() => setMatrix(null)}>Discard</Button></div>}
+                    {edited && <div className="flex gap-2"><Button variant="primary" loading={busy === "perm:" + r} onClick={() => savePerms(r)}>Save for {ROLES[r]}</Button><Button onClick={() => setMatrix(null)}>Undo</Button></div>}
                   </div>
                 )}
               </li>

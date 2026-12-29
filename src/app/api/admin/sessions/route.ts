@@ -39,11 +39,11 @@ export const DELETE = route(null, async ({ user, ip, body }) => {
       if (!Number.isInteger(uid)) throw new ApiError(400, "userId is required");
       const n = await revokeSessions({ userId: uid, exceptSessionId: uid === user.id ? user.sessionId : undefined });
       await audit({ user, ip }, "session.revoke_user", "user", uid, { revoked: n });
-      return { ok: true, message: `${n} session(s) revoked` };
+      return { ok: true, message: `Signed out on ${n} ${n === 1 ? "device" : "devices"}` };
     }
     const n = await revokeSessions({ exceptSessionId: b.includeSelf === true ? undefined : user.sessionId });
     await audit({ user, ip }, "session.revoke_all", "session", "*", { revoked: n, includeSelf: b.includeSelf === true });
-    return { ok: true, message: `${n} session(s) revoked. Everyone else must sign in again.` };
+    return { ok: true, message: `Everyone else is signed out` };
   }
   const id = String(b.id ?? "");
   const [s] = await db.select().from(adminSessions).where(eq(adminSessions.id, id));
