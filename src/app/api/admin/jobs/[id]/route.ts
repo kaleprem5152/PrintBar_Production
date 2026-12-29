@@ -61,7 +61,7 @@ export const POST = route<{ id: string }>(["jobs.manage", "refunds.manage"], asy
     const note = str(b.note, "Note", { min: 10, max: 300 });
     const r = await resolveManualReview(id, user, resolution, note);
     await audit({ user, ip }, "job.resolve_review", "job", id, { resolution, note, status: r.status });
-    return { ok: true, status: r.status, message: resolution === "printed" ? "Marked as printed (completed)." : "Marked as not printed (failed). Issue a refund if appropriate - the job is never reprinted automatically." };
+    return { ok: true, status: r.status, message: resolution === "printed" ? "Saved. This order is now marked as printed." : "Saved. You can now return the money to the customer." };
   }
   if (action === "cancel") {
     const r = await cancelJob(id, user);

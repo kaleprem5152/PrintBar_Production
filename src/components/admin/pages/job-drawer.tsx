@@ -5,7 +5,7 @@ import { api, useApi, useCan } from "@/lib/client";
 import { dateTime, inr, relTime } from "@/lib/format";
 import { JobBadge, ModeText, PayBadge, pagesText, paymentBadge, RefundBadge, type Row } from "../domain";
 import { Badge, Button, Drawer, ErrorState, Field, Icon, Input, KV, MoreDetails, Notice, Skeleton, Textarea, useUi } from "../ui";
-import { isManualReviewJob, toMs } from "../logic";
+import { failureText, isManualReviewJob, toMs } from "../logic";
 
 type TimelineItem = { at: number; label: string; detail?: string; tone: "good" | "bad" | "warn" | "info" | "neutral"; kind: string };
 
@@ -100,7 +100,7 @@ export function JobDrawer({ id, onClose, onChanged }: { id: string | null; onClo
             <div className="flex flex-col items-start gap-1.5 sm:items-end"><JobBadge job={job} /><PayBadge s={data.payment ? paymentBadge(data.payment) : job.paymentStatus} /></div>
           </div>
 
-          {job.errorMessage && !inReview && <Notice tone="bad" title="What went wrong">{job.errorMessage}</Notice>}
+          {job.errorMessage && !inReview && <Notice tone="bad" title="What went wrong">{failureText(job.errorMessage)}</Notice>}
 
           {inReview && (
             <section aria-label="Did it print?" className="rounded-[22px] bg-warn-soft p-5">

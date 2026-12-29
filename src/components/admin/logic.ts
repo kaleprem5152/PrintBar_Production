@@ -317,3 +317,11 @@ export function auditText(action: string): string {
   const words = action.replace(/[_.]+/g, " ").trim();
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
+
+/** The stored failure reason as a sentence. Codes we know are explained; a printer's own message is kept as it is. */
+export function failureText(raw: string): string {
+  const review = /^manual_review: (not printed|printed) \((.*)\)$/.exec(raw);
+  if (review) return review[2];
+  const known: Record<string, string> = { expired_unpaid: "The customer did not pay in time.", cancelled_by_admin: "Your team cancelled this order." };
+  return known[raw] ?? raw;
+}

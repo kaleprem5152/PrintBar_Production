@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import {
   classifyFreshness, formatAge, paperConfidence, paperState, paperPercent, deriveStatusChips, jobStatusLabel,
   extractThermal, countManualReview, isManualReviewJob, canDo, nextSort, sumStatuses, LIVE_JOB_STATUSES,
-  buildTodos, hourRange, auditText, buildFanOverrideBody, resolveManualReview, manualReviewTabLabel, FAN_OVERRIDE_MINUTES,
+  buildTodos, failureText, hourRange, auditText, buildFanOverrideBody, resolveManualReview, manualReviewTabLabel, FAN_OVERRIDE_MINUTES,
 } from "../src/components/admin/logic.ts";
 
 test("fan override body: seconds from minutes, confirm only for off, invalid rejected", () => {
@@ -160,4 +160,10 @@ test("hours and activity codes read as plain words", () => {
   assert.equal(hourRange(13), "1 pm to 2 pm");
   assert.equal(auditText("pricing.publish"), "Changed prices");
   assert.equal(auditText("printer.do_thing"), "Printer do thing");
+});
+
+test("failure reasons: known codes are explained, a printer's own message is kept", () => {
+  assert.equal(failureText("manual_review: not printed (Tray was empty (checked).)"), "Tray was empty (checked).");
+  assert.equal(failureText("expired_unpaid"), "The customer did not pay in time.");
+  assert.equal(failureText("Paper jam in tray 1"), "Paper jam in tray 1");
 });
